@@ -1,0 +1,278 @@
+//! The ground, as aero-3's world/ground/terrain.ts builds it: a near patch (z10, 3×3 tiles,
+//! 256 subdivisions, z12 imagery = 3072 px) and a far ring (z8, 5×5, 160 subdivisions), both
+//! bent by Earth's curvature. Same tiles, same sizes, so the GPU load matches the A/B.
+//! Skipped vs aero-3: roads, the detail map, sea repaint, lamp sites. Scene frame: metres,
+//! x east, y up, z north, origin at sea level over the near patch's centre.
+
+use image::RgbaImage;
+use std::path::{Path, PathBuf};
+
+const TILE: u32 = 256;
+const EARTH_M: f64 = 6_371_000.0;
+const SINK_M: f64 = 600.0; // far-ring vertices under the near patch drop out of its way
+
+#[derive(Clone, Copy)]
+pub struct Grid {
+    pub z: u32,
+    pub x0: i64,
+    pub y0: i64,
+    pub span: i64,
+}
+
+pub fn merc_x(lon: f64) -> f64 {
+    (lon + 180.0) / 360.0
+}
+pub fn merc_y(lat: f64) -> f64 {
+    (1.0 - (lat.to_radians()).tan().asinh() / std::f64::consts::PI) / 2.0
+}
+
+/// mercator.ts gridsFor.
+pub fn grids_for(lat: f64, lon: f64) -> (Grid, Grid) {
+    let (cx, cy) = ((merc_x(lon) * 1024.0).floor() as i64, (merc_y(lat) * 1024.0).floor() as i64);
+    (
+        Grid { z: 10, x0: cx - 1, y0: cy - 1, span: 3 },
+        Grid { z: 8, x0: cx.div_euclid(4) - 2, y0: cy.div_euclid(4) - 2, span: 5 },
+    )
+}
+
+pub struct Dirs {
+    pub imagery: PathBuf,
+    pub terrain: PathBuf,
+    pub lights: PathBuf,
+}
+
+impl Dirs {
+    /// server.ts's env names and defaults, so one data checkout feeds both stacks.
+    pub fn from_env() -> Self {
+        let get = |k: &str, d: &str| PathBuf::from(std::env::var(k).unwrap_or_else(|_| d.into()));
+        Dirs {
+            imagery: get("IMAGERY_DIR", "../data/tiles/sentinel2"),
+            terrain: get("TERRAIN_DIR", "../aero-2/data/tiles/terrarium"),
+            lights: get("LIGHTS_DIR", "../aero-2/data/tiles/viirs"),
+        }
+    }
+}
+
+fn load(dir: &Path, z: u32, x: i64, y: i64, ext: &str) -> Option<RgbaImage> {
+    let p = dir.join(format!("{z}/{y}/{x}.{ext}"));
+    image::open(p).ok().map(|i| i.to_rgba8())
+}
+
+fn bilinear(img: &RgbaImage, u: f64, v: f64) -> [u8; 4] {
+    let (w, h) = (img.width() as i64, img.height() as i64);
+    let (fx, fy) = (u.floor(), v.floor());
+    let (tx, ty) = (u - fx, v - fy);
+    let px = |x: i64, y: i64| img.get_pixel(x.clamp(0, w - 1) as u32, y.clamp(0, h - 1) as u32).0;
+    let (a, b, c, d) = (px(fx as i64, fy as i64), px(fx as i64 + 1, fy as i64), px(fx as i64, fy as i64 + 1), px(fx as i64 + 1, fy as i64 + 1));
+    let mut o = [0u8; 4];
+    for k in 0..4 {
+        let top = a[k] as f64 + (b[k] as f64 - a[k] as f64) * tx;
+        let bot = c[k] as f64 + (d[k] as f64 - c[k] as f64) * tx;
+        o[k] = (top + (bot - top) * ty).round() as u8;
+    }
+    o
+}
+
+/// terrain.ts mosaic: stack `{z}/{y}/{x}` tiles onto one canvas at `out_z`, coarse zooms first.
+fn mosaic(dir: &Path, ext: &str, g: Grid, out_z: u32, zooms: &[u32], bg: [u8; 4], nodata_clear: bool) -> RgbaImage {
+    let side = g.span as u32 * 2u32.pow(out_z - g.z) * TILE;
+    let mut canvas = RgbaImage::from_pixel(side, side, image::Rgba(bg));
+    let (gx, gy, gw) = (g.x0 as f64 / 2f64.powi(g.z as i32), g.y0 as f64 / 2f64.powi(g.z as i32), g.span as f64 / 2f64.powi(g.z as i32));
+    let px_per_merc = 2f64.powi(out_z as i32) * TILE as f64;
+    for &z in zooms {
+        let f = 2f64.powi(z as i32);
+        let size = TILE as f64 * 2f64.powi(out_z as i32 - z as i32);
+        for y in (gy * f).floor() as i64..(((gy + gw) * f).ceil() as i64) {
+            for x in (gx * f).floor() as i64..(((gx + gw) * f).ceil() as i64) {
+                let Some(tile) = load(dir, z, x, y, ext) else { continue };
+                let (ox, oy) = ((x as f64 / f - gx) * px_per_merc, (y as f64 / f - gy) * px_per_merc);
+                let scale = TILE as f64 / size;
+                for py in (oy.max(0.0) as u32)..((oy + size).min(side as f64) as u32) {
+                    for px in (ox.max(0.0) as u32)..((ox + size).min(side as f64) as u32) {
+                        let p = if size == TILE as f64 {
+                            tile.get_pixel(px - ox as u32, py - oy as u32).0
+                        } else {
+                            bilinear(&tile, (px as f64 - ox + 0.5) * scale - 0.5, (py as f64 - oy + 0.5) * scale - 0.5)
+                        };
+                        // terrain.ts clearNoData: Sentinel-2's black no-data lets the coarser zoom show.
+                        if nodata_clear && (p[0] as u32 + p[1] as u32 + p[2] as u32) < 8 {
+                            continue;
+                        }
+                        canvas.put_pixel(px, py, image::Rgba(p));
+                    }
+                }
+            }
+        }
+    }
+    canvas
+}
+
+/// Terrarium heights for one grid, sampled at a global Mercator point.
+struct Heights {
+    img: RgbaImage,
+    g: Grid,
+}
+impl Heights {
+    fn new(dirs: &Dirs, g: Grid) -> Self {
+        // #800000 is terrarium's 0 m, so a missing tile reads as sea level.
+        Heights { img: mosaic(&dirs.terrain, "png", g, g.z, &[g.z], [128, 0, 0, 255], false), g }
+    }
+    fn at(&self, mx: f64, my: f64) -> f64 {
+        let w = self.img.width() as i64;
+        let s = 2f64.powi(self.g.z as i32);
+        let px = (((mx * s - self.g.x0 as f64) * TILE as f64).round() as i64).clamp(0, w - 1);
+        let py = (((my * s - self.g.y0 as f64) * TILE as f64).round() as i64).clamp(0, w - 1);
+        let p = self.img.get_pixel(px as u32, py as u32).0;
+        (p[0] as f64 * 256.0 + p[1] as f64 + p[2] as f64 / 256.0 - 32_768.0).max(0.0)
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct Vertex {
+    pub pos: [f32; 3],
+    pub normal: [f32; 3],
+    pub uv: [f32; 2],
+}
+
+pub struct Patch {
+    pub vertices: Vec<Vertex>,
+    pub indices: Vec<u32>,
+    pub imagery: RgbaImage,
+    pub lights: RgbaImage,
+    pub water: RgbaImage,
+}
+
+pub struct Ground {
+    pub near: Patch,
+    pub far: Patch,
+    /// The pin, scene metres (x, z).
+    pub pin: (f64, f64),
+    near_h: Heights,
+    far_h: Heights,
+    near_g: Grid,
+    mx0: f64,
+    my0: f64,
+    m_per_merc: f64,
+}
+
+fn drop(x: f64, z: f64) -> f64 {
+    (x * x + z * z) / (2.0 * EARTH_M)
+}
+
+/// maps.ts waterMask, simplified: dark and blue reads as water (glint), all else matt land.
+fn water_mask(img: &RgbaImage) -> RgbaImage {
+    RgbaImage::from_fn(img.width(), img.height(), |x, y| {
+        let [r, g, b, _] = img.get_pixel(x, y).0;
+        let wet = b > r && b as u32 * 10 >= g as u32 * 9 && (r as u32 + g as u32 + b as u32) < 270;
+        image::Rgba(if wet { [255, 40, 255, 255] } else { [0, 255, 0, 255] })
+    })
+}
+
+impl Ground {
+    pub fn load(dirs: &Dirs, lat: f64, lon: f64) -> Self {
+        let (near, far) = grids_for(lat, lon);
+        let s10 = 1024.0;
+        let (mx0, my0) = ((near.x0 as f64 + near.span as f64 / 2.0) / s10, (near.y0 as f64 + near.span as f64 / 2.0) / s10);
+        let m_per_merc = 40_075_017.0 * lat.to_radians().cos();
+        let (near_h, far_h) = (Heights::new(dirs, near), Heights::new(dirs, far));
+        let bg = [0x3a, 0x40, 0x48, 255];
+        let mut g = Ground {
+            near: empty_patch(),
+            far: empty_patch(),
+            pin: ((merc_x(lon) - mx0) * m_per_merc, -(merc_y(lat) - my0) * m_per_merc),
+            near_h,
+            far_h,
+            near_g: near,
+            mx0,
+            my0,
+            m_per_merc,
+        };
+        let near_img = mosaic(&dirs.imagery, "jpg", near, 12, &[11, 12], bg, true);
+        let far_img = mosaic(&dirs.imagery, "jpg", far, 8, &[7, 8], bg, true);
+        let near_lights = mosaic(&dirs.lights, "png", near, 12, &[8], [0, 0, 0, 255], false);
+        let far_lights = mosaic(&dirs.lights, "png", far, 8, &[8], [0, 0, 0, 255], false);
+        g.near = g.patch(near, 256, false, near_img, near_lights);
+        g.far = g.patch(far, 160, true, far_img, far_lights);
+        g
+    }
+
+    fn on_near(&self, mx: f64, my: f64) -> bool {
+        let n = self.near_g;
+        let (tx, ty) = (mx * 1024.0 - n.x0 as f64, my * 1024.0 - n.y0 as f64);
+        [tx, ty].iter().all(|t| *t >= -1e-3 && *t <= n.span as f64 + 1e-3)
+    }
+    fn in_near(&self, mx: f64, my: f64) -> bool {
+        let n = self.near_g;
+        let inside = |m: f64, o: i64| m * 1024.0 > o as f64 + 1e-3 && m * 1024.0 < (o + n.span) as f64 - 1e-3;
+        inside(mx, n.x0) && inside(my, n.y0)
+    }
+    fn height_merc(&self, mx: f64, my: f64) -> f64 {
+        if self.on_near(mx, my) { self.near_h.at(mx, my) } else { self.far_h.at(mx, my) }
+    }
+
+    /// Ground in scene metres under (x, z), curvature included.
+    pub fn ground_at(&self, x: f64, z: f64) -> f64 {
+        self.height_merc(self.mx0 + x / self.m_per_merc, self.my0 - z / self.m_per_merc) - drop(x, z)
+    }
+
+    fn patch(&self, g: Grid, sub: u32, sink: bool, imagery: RgbaImage, lights: RgbaImage) -> Patch {
+        let s = 2f64.powi(g.z as i32);
+        let (gx, gy, gw) = (g.x0 as f64 / s, g.y0 as f64 / s, g.span as f64 / s);
+        let n = sub + 1;
+        let mut pos = Vec::with_capacity((n * n) as usize);
+        for j in 0..n {
+            for i in 0..n {
+                let (mx, my) = (gx + gw * i as f64 / sub as f64, gy + gw * j as f64 / sub as f64);
+                let (x, z) = ((mx - self.mx0) * self.m_per_merc, -(my - self.my0) * self.m_per_merc);
+                let sunk = if sink && self.in_near(mx, my) { SINK_M } else { 0.0 };
+                pos.push([x, self.height_merc(mx, my) - drop(x, z) - sunk, z]);
+            }
+        }
+        let idx = |i: u32, j: u32| (j.min(sub) * n + i.min(sub)) as usize;
+        let mut vertices = Vec::with_capacity(pos.len());
+        for j in 0..n {
+            for i in 0..n {
+                let (l, r) = (pos[idx(i.saturating_sub(1), j)], pos[idx(i + 1, j)]);
+                let (u, d) = (pos[idx(i, j.saturating_sub(1))], pos[idx(i, j + 1)]);
+                // Across x and across z; j grows south, so (d - u) points south and the cross is flipped.
+                let ex = [r[0] - l[0], r[1] - l[1], r[2] - l[2]];
+                let ez = [u[0] - d[0], u[1] - d[1], u[2] - d[2]];
+                let nrm = [ez[1] * ex[2] - ez[2] * ex[1], ez[2] * ex[0] - ez[0] * ex[2], ez[0] * ex[1] - ez[1] * ex[0]];
+                let len = (nrm[0] * nrm[0] + nrm[1] * nrm[1] + nrm[2] * nrm[2]).sqrt().max(1e-9);
+                let p = pos[idx(i, j)];
+                vertices.push(Vertex {
+                    pos: [p[0] as f32, p[1] as f32, p[2] as f32],
+                    normal: [(nrm[0] / len) as f32, (nrm[1] / len) as f32, (nrm[2] / len) as f32],
+                    uv: [i as f32 / sub as f32, j as f32 / sub as f32],
+                });
+            }
+        }
+        let mut indices = Vec::with_capacity((sub * sub * 6) as usize);
+        for j in 0..sub {
+            for i in 0..sub {
+                let (a, b, c, d) = (j * n + i, j * n + i + 1, (j + 1) * n + i, (j + 1) * n + i + 1);
+                indices.extend_from_slice(&[a, c, b, b, c, d]);
+            }
+        }
+        let water = water_mask(&imagery);
+        Patch { vertices, indices, imagery, lights, water }
+    }
+}
+
+fn empty_patch() -> Patch {
+    Patch { vertices: vec![], indices: vec![], imagery: RgbaImage::new(1, 1), lights: RgbaImage::new(1, 1), water: RgbaImage::new(1, 1) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hyderabad_grid_matches_aero3() {
+        // aero-3 gridsFor(17.4435, 78.3772): centre tile 734/461 at z10 (checked against the tile pack).
+        let (near, far) = grids_for(17.4435, 78.3772);
+        assert_eq!((near.x0, near.y0, near.span), (733, 460, 3));
+        assert_eq!((far.x0, far.y0, far.span), (181, 113, 5));
+    }
+}

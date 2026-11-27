@@ -1,0 +1,558 @@
+//! aero-rs: the spike that asks whether a native renderer beats aero-3's Babylon-in-Chromium
+//! on a Pi 5. Same tiles, same flight path, same ground sizes; fps, CPU and SoC temperature
+//! logged once a second. See README.md for the A/B and the pass rule.
+//!
+//!   aero-rs [--place hyderabad] [--clock 12] [--alt 6500] [--sec <unix s>] [--windowed]
+//!           [--aa 0] [--novsync] [--seconds 600] [--csv out.csv]   window (Mac: Metal, Pi: Vulkan/GL)
+//!   aero-rs --shot out.png [--place ..] [--clock ..]  one 2560×1080 frame, no window
+//!   aero-rs --watch 600 [--csv out.csv]               meter only: run it beside aero-3
+
+mod flight;
+mod meter;
+mod terrain;
+
+use glam::{DQuat, DVec3, Mat4, Vec3, Vec4};
+use std::sync::Arc;
+use std::time::Instant;
+use wgpu::util::DeviceExt;
+use winit::application::ApplicationHandler;
+use winit::event::{ElementState, KeyEvent, WindowEvent};
+use winit::event_loop::{ActiveEventLoop, EventLoop};
+use winit::keyboard::{Key, NamedKey};
+use winit::window::{Fullscreen, Window, WindowId};
+
+const DEPTH: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
+const FOV_Y: f32 = 45.0 * std::f32::consts::PI / 180.0; // aero-3 main.ts camera.fov
+
+struct Args {
+    place: String,
+    clock: f64,
+    alt: Option<f64>,
+    sec: f64,
+    vsync: bool,
+    windowed: bool,
+    msaa: u32,
+    seconds: Option<f64>,
+    csv: Option<String>,
+    shot: Option<String>,
+    watch: Option<f64>,
+}
+
+fn args() -> Args {
+    let v: Vec<String> = std::env::args().collect();
+    let get = |k: &str| v.iter().position(|a| a == k).and_then(|i| v.get(i + 1)).cloned();
+    let num = |k: &str| get(k).and_then(|s| s.parse::<f64>().ok());
+    Args {
+        place: get("--place").unwrap_or_else(|| "hyderabad".into()),
+        clock: num("--clock").unwrap_or(12.0),
+        // aero-3's ?alt=: cruise in m over the place's ground. Pin it on both halves of an A/B.
+        alt: num("--alt"),
+        // A slot start, so a 600 s run is one visit (one seed, no mid-run altitude jump).
+        sec: num("--sec").unwrap_or(2_983_333.0 * flight::DWELL_SEC),
+        vsync: !v.iter().any(|a| a == "--novsync"),
+        windowed: v.iter().any(|a| a == "--windowed"),
+        msaa: if num("--aa") == Some(0.0) { 1 } else { 4 },
+        seconds: num("--seconds"),
+        csv: get("--csv"),
+        shot: get("--shot"),
+        watch: num("--watch"),
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct FrameUniform {
+    view_proj: [[f32; 4]; 4],
+    inv_view_proj: [[f32; 4]; 4],
+    eye: [f32; 4],
+    sun: [f32; 4],
+    look: [f32; 4],
+}
+
+/// The scene this run renders: the place, its ground, its flight, its sun.
+struct Scene {
+    ground: terrain::Ground,
+    track: flight::Track,
+    ground_m: f64,
+    alt: Option<f64>,
+    pitch: f64,
+    sun: Vec3,
+    night: f32,
+}
+
+impl Scene {
+    fn load(a: &Args) -> Scene {
+        let (lat, lon, ground_m, orbit_m) = flight::place(&a.place).unwrap_or_else(|| panic!("unknown --place {}", a.place));
+        let t = Instant::now();
+        let ground = terrain::Ground::load(&terrain::Dirs::from_env(), lat, lon);
+        eprintln!("aero-rs: {} ground loaded in {:.1}s", a.place, t.elapsed().as_secs_f64());
+        // ponytail: sun from the solar hour on a plain arc, not aero-3's ephemeris.
+        let ang = ((a.clock - 6.0) / 12.0 * std::f64::consts::PI) as f32;
+        let sun = Vec3::new(ang.cos(), ang.sin() * 0.85, -0.35).normalize();
+        let night = smoothstep(0.12, -0.12, sun.y);
+        Scene {
+            ground,
+            track: flight::track_at(a.sec, ground_m, orbit_m),
+            ground_m,
+            alt: a.alt,
+            pitch: flight::SEAT_PITCH + flight::pitch_deg(&a.place) * flight::RAD,
+            sun,
+            night,
+        }
+    }
+
+    /// The camera at a wall second: path.ts pose, aircraft then seat, as main.ts composes them.
+    fn frame(&self, sec: f64, aspect: f32) -> FrameUniform {
+        let p = self.track.pose(sec);
+        let (x, z) = (self.ground.pin.0 + p.x, self.ground.pin.1 + p.z);
+        let floor = self.ground.ground_at(x, z) + 2000.0;
+        let y = (self.ground_m + self.alt.unwrap_or(self.track.cruise_m + p.climb_m)).max(floor);
+        let aircraft = DQuat::from_rotation_y(p.heading) * DQuat::from_rotation_z(-p.bank);
+        let q = aircraft * DQuat::from_rotation_y(p.look) * DQuat::from_rotation_x(self.pitch);
+        let (fwd, up) = ((q * DVec3::Z).as_vec3(), (q * DVec3::Y).as_vec3());
+        let eye = Vec3::new(x as f32, y as f32, z as f32);
+        let vp = proj_reverse_lh(FOV_Y, aspect, 10.0) * view_lh(eye, fwd, up);
+        FrameUniform {
+            view_proj: vp.to_cols_array_2d(),
+            inv_view_proj: vp.inverse().to_cols_array_2d(),
+            eye: [eye.x, eye.y, eye.z, 1.0],
+            sun: [self.sun.x, self.sun.y, self.sun.z, self.night],
+            look: [1.6, 60_000.0, 0.45, 0.0],
+        }
+    }
+}
+
+/// Left-handed view (x right, y up, z forward), as Babylon's frame: z north, x east.
+fn view_lh(eye: Vec3, fwd: Vec3, up: Vec3) -> Mat4 {
+    let f = fwd.normalize();
+    let s = up.cross(f).normalize();
+    let u = f.cross(s);
+    Mat4::from_cols(
+        Vec4::new(s.x, u.x, f.x, 0.0),
+        Vec4::new(s.y, u.y, f.y, 0.0),
+        Vec4::new(s.z, u.z, f.z, 0.0),
+        Vec4::new(-s.dot(eye), -u.dot(eye), -f.dot(eye), 1.0),
+    )
+}
+
+/// Infinite far plane, reversed Z (depth 1 at `near`, 0 at infinity): 10 m to the horizon in f32.
+fn proj_reverse_lh(fov_y: f32, aspect: f32, near: f32) -> Mat4 {
+    let f = 1.0 / (fov_y / 2.0).tan();
+    Mat4::from_cols(Vec4::new(f / aspect, 0.0, 0.0, 0.0), Vec4::new(0.0, f, 0.0, 0.0), Vec4::new(0.0, 0.0, 0.0, 1.0), Vec4::new(0.0, 0.0, near, 0.0))
+}
+
+fn smoothstep(a: f32, b: f32, x: f32) -> f32 {
+    let t = ((x - a) / (b - a)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+struct PatchGpu {
+    vb: wgpu::Buffer,
+    ib: wgpu::Buffer,
+    count: u32,
+    bind: wgpu::BindGroup,
+}
+
+/// Everything on the GPU: pipelines, the ground, and the targets for one output size.
+struct Renderer {
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+    format: wgpu::TextureFormat,
+    msaa: u32,
+    uniform: wgpu::Buffer,
+    frame_bind: wgpu::BindGroup,
+    sky: wgpu::RenderPipeline,
+    ground: wgpu::RenderPipeline,
+    patches: Vec<PatchGpu>,
+    color: Option<wgpu::TextureView>,
+    depth: wgpu::TextureView,
+}
+
+/// Pi 5 limits on every machine: the Mac must not accept what V3D refuses.
+fn pi_limits() -> wgpu::Limits {
+    wgpu::Limits { max_texture_dimension_2d: 4096, ..wgpu::Limits::downlevel_defaults() }
+}
+
+async fn adapter_device(instance: &wgpu::Instance, surface: Option<&wgpu::Surface<'_>>) -> (wgpu::Adapter, wgpu::Device, wgpu::Queue) {
+    let adapter = instance
+        .request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            compatible_surface: surface,
+            force_fallback_adapter: false,
+            apply_limit_buckets: false,
+        })
+        .await
+        .expect("no GPU adapter");
+    let info = adapter.get_info();
+    eprintln!("aero-rs: {} ({:?}) via {:?}", info.name, info.device_type, info.backend);
+    // lavapipe or llvmpipe would bench the CPU, not the V3D: refuse rather than report it.
+    if info.device_type == wgpu::DeviceType::Cpu && std::env::var("AERO_ALLOW_CPU").is_err() {
+        panic!("software adapter {}: not a GPU result (AERO_ALLOW_CPU=1 to run anyway)", info.name);
+    }
+    let (device, queue) = adapter
+        .request_device(&wgpu::DeviceDescriptor { label: Some("aero-rs"), required_limits: pi_limits(), ..Default::default() })
+        .await
+        .expect("device: the Pi limits were refused");
+    (adapter, device, queue)
+}
+
+/// Vulkan or GL on the Pi, Metal on the Mac. GL on Linux needs the display handle.
+fn instance(display: Option<winit::event_loop::OwnedDisplayHandle>) -> wgpu::Instance {
+    let mut d = match display {
+        Some(h) => wgpu::InstanceDescriptor::new_with_display_handle(Box::new(h)),
+        None => wgpu::InstanceDescriptor::new_without_display_handle(),
+    };
+    d.backends = wgpu::Backends::PRIMARY | wgpu::Backends::GL;
+    wgpu::Instance::new(d.with_env())
+}
+
+/// A full mip chain on the CPU (wgpu has no generateMipmap); Babylon mips its textures too.
+fn texture(device: &wgpu::Device, queue: &wgpu::Queue, img: &image::RgbaImage, srgb: bool) -> wgpu::TextureView {
+    let levels = 32 - img.width().max(img.height()).leading_zeros();
+    let tex = device.create_texture(&wgpu::TextureDescriptor {
+        label: None,
+        size: wgpu::Extent3d { width: img.width(), height: img.height(), depth_or_array_layers: 1 },
+        mip_level_count: levels,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: if srgb { wgpu::TextureFormat::Rgba8UnormSrgb } else { wgpu::TextureFormat::Rgba8Unorm },
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    let mut level = img.clone();
+    for mip in 0..levels {
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo { texture: &tex, mip_level: mip, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+            &level,
+            wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(4 * level.width()), rows_per_image: Some(level.height()) },
+            wgpu::Extent3d { width: level.width(), height: level.height(), depth_or_array_layers: 1 },
+        );
+        let (w, h) = ((level.width() / 2).max(1), (level.height() / 2).max(1));
+        level = image::imageops::resize(&level, w, h, image::imageops::FilterType::Triangle);
+    }
+    tex.create_view(&Default::default())
+}
+
+impl Renderer {
+    fn new(device: wgpu::Device, queue: wgpu::Queue, format: wgpu::TextureFormat, msaa: u32, scene: &Scene, w: u32, h: u32) -> Renderer {
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: None, source: wgpu::ShaderSource::Wgsl(include_str!("shader.wgsl").into()) });
+        let uniform = device.create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size: std::mem::size_of::<FrameUniform>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let vis = wgpu::ShaderStages::VERTEX_FRAGMENT;
+        let frame_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: None,
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: vis,
+                ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None },
+                count: None,
+            }],
+        });
+        let tex_entry = |binding| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: true }, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false },
+            count: None,
+        };
+        let patch_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: None,
+            entries: &[
+                tex_entry(0),
+                tex_entry(1),
+                tex_entry(2),
+                wgpu::BindGroupLayoutEntry { binding: 3, visibility: wgpu::ShaderStages::FRAGMENT, ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering), count: None },
+            ],
+        });
+        let frame_bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: None,
+            layout: &frame_layout,
+            entries: &[wgpu::BindGroupEntry { binding: 0, resource: uniform.as_entire_binding() }],
+        });
+        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::MipmapFilterMode::Linear,
+            ..Default::default()
+        });
+        let patches = [&scene.ground.near, &scene.ground.far]
+            .iter()
+            .map(|p| {
+                let (img, lights, water) = (texture(&device, &queue, &p.imagery, true), texture(&device, &queue, &p.lights, false), texture(&device, &queue, &p.water, false));
+                PatchGpu {
+                    vb: device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: None, contents: bytemuck::cast_slice(&p.vertices), usage: wgpu::BufferUsages::VERTEX }),
+                    ib: device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: None, contents: bytemuck::cast_slice(&p.indices), usage: wgpu::BufferUsages::INDEX }),
+                    count: p.indices.len() as u32,
+                    bind: device.create_bind_group(&wgpu::BindGroupDescriptor {
+                        label: None,
+                        layout: &patch_layout,
+                        entries: &[
+                            wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&img) },
+                            wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&lights) },
+                            wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&water) },
+                            wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::Sampler(&sampler) },
+                        ],
+                    }),
+                }
+            })
+            .collect();
+
+        let sky_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: None, bind_group_layouts: &[Some(&frame_layout)], ..Default::default() });
+        let ground_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: None, bind_group_layouts: &[Some(&frame_layout), Some(&patch_layout)], ..Default::default() });
+        let pipeline = |layout: &wgpu::PipelineLayout, vs: &str, fs: &str, buffers: &[wgpu::VertexBufferLayout], depth_write: bool, compare: wgpu::CompareFunction| {
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: None,
+                layout: Some(layout),
+                vertex: wgpu::VertexState { module: &shader, entry_point: Some(vs), buffers: &buffers.iter().cloned().map(Some).collect::<Vec<_>>(), compilation_options: Default::default() },
+                fragment: Some(wgpu::FragmentState {
+                    module: &shader,
+                    entry_point: Some(fs),
+                    targets: &[Some(format.into())],
+                    compilation_options: Default::default(),
+                }),
+                primitive: wgpu::PrimitiveState { cull_mode: None, ..Default::default() },
+                depth_stencil: Some(wgpu::DepthStencilState {
+                    format: DEPTH,
+                    depth_write_enabled: Some(depth_write),
+                    depth_compare: Some(compare),
+                    stencil: Default::default(),
+                    bias: Default::default(),
+                }),
+                multisample: wgpu::MultisampleState { count: msaa, ..Default::default() },
+                multiview_mask: None,
+                cache: None,
+            })
+        };
+        let vertex = wgpu::VertexBufferLayout {
+            array_stride: std::mem::size_of::<terrain::Vertex>() as u64,
+            step_mode: wgpu::VertexStepMode::Vertex,
+            attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32x2],
+        };
+        let sky = pipeline(&sky_layout, "sky_vs", "sky_fs", &[], false, wgpu::CompareFunction::Always);
+        // Reversed Z: cleared to 0, nearer is greater.
+        let ground = pipeline(&ground_layout, "ground_vs", "ground_fs", &[vertex], true, wgpu::CompareFunction::Greater);
+        let (color, depth) = targets(&device, format, msaa, w, h);
+        Renderer { device, queue, format, msaa, uniform, frame_bind, sky, ground, patches, color, depth }
+    }
+
+    fn resize(&mut self, w: u32, h: u32) {
+        (self.color, self.depth) = targets(&self.device, self.format, self.msaa, w, h);
+    }
+
+    fn draw(&self, out: &wgpu::TextureView, frame: &FrameUniform) {
+        self.queue.write_buffer(&self.uniform, 0, bytemuck::bytes_of(frame));
+        let mut enc = self.device.create_command_encoder(&Default::default());
+        {
+            let (view, resolve) = match &self.color {
+                Some(ms) => (ms, Some(out)),
+                None => (out, None),
+            };
+            let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: None,
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view,
+                    depth_slice: None,
+                    resolve_target: resolve,
+                    ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Discard },
+                })],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &self.depth,
+                    depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(0.0), store: wgpu::StoreOp::Discard }),
+                    stencil_ops: None,
+                }),
+                ..Default::default()
+            });
+            pass.set_bind_group(0, &self.frame_bind, &[]);
+            pass.set_pipeline(&self.sky);
+            pass.draw(0..3, 0..1);
+            pass.set_pipeline(&self.ground);
+            for p in &self.patches {
+                pass.set_bind_group(1, &p.bind, &[]);
+                pass.set_vertex_buffer(0, p.vb.slice(..));
+                pass.set_index_buffer(p.ib.slice(..), wgpu::IndexFormat::Uint32);
+                pass.draw_indexed(0..p.count, 0, 0..1);
+            }
+        }
+        self.queue.submit([enc.finish()]);
+    }
+}
+
+/// Without MSAA the colour is written straight to the output, so it must be stored.
+fn targets(device: &wgpu::Device, format: wgpu::TextureFormat, msaa: u32, w: u32, h: u32) -> (Option<wgpu::TextureView>, wgpu::TextureView) {
+    let make = |format, usage| {
+        device
+            .create_texture(&wgpu::TextureDescriptor {
+                label: None,
+                size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: msaa,
+                dimension: wgpu::TextureDimension::D2,
+                format,
+                usage,
+                view_formats: &[],
+            })
+            .create_view(&Default::default())
+    };
+    let color = (msaa > 1).then(|| make(format, wgpu::TextureUsages::RENDER_ATTACHMENT));
+    (color, make(DEPTH, wgpu::TextureUsages::RENDER_ATTACHMENT))
+}
+
+/// --shot: one 2560×1080 frame (the wall's mode) to a PNG, no window.
+fn shot(a: &Args, path: &str) {
+    let scene = Scene::load(a);
+    let inst = instance(None);
+    let (_adapter, device, queue) = pollster::block_on(adapter_device(&inst, None));
+    let (w, h) = (2560u32, 1080u32);
+    let format = wgpu::TextureFormat::Rgba8UnormSrgb;
+    let r = Renderer::new(device, queue, format, a.msaa, &scene, w, h);
+    let out = r.device.create_texture(&wgpu::TextureDescriptor {
+        label: None,
+        size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    });
+    r.draw(&out.create_view(&Default::default()), &scene.frame(a.sec, w as f32 / h as f32));
+    let buf = r.device.create_buffer(&wgpu::BufferDescriptor { label: None, size: (w * h * 4) as u64, usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ, mapped_at_creation: false });
+    let mut enc = r.device.create_command_encoder(&Default::default());
+    // 2560 × 4 bytes is a multiple of 256, so rows need no padding.
+    enc.copy_texture_to_buffer(
+        out.as_image_copy(),
+        wgpu::TexelCopyBufferInfo { buffer: &buf, layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(w * 4), rows_per_image: Some(h) } },
+        wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+    );
+    r.queue.submit([enc.finish()]);
+    buf.slice(..).map_async(wgpu::MapMode::Read, |res| res.expect("map"));
+    r.device.poll(wgpu::PollType::wait_indefinitely()).expect("poll");
+    let data = buf.slice(..).get_mapped_range().expect("mapped").to_vec();
+    image::RgbaImage::from_raw(w, h, data).expect("frame").save(path).expect("write png");
+    eprintln!("aero-rs: wrote {path}");
+}
+
+/// The windowed run: the kiosk on a Pi, a window on the Mac.
+struct App {
+    args: Args,
+    scene: Option<Scene>,
+    window: Option<Arc<Window>>,
+    surface: Option<wgpu::Surface<'static>>,
+    config: Option<wgpu::SurfaceConfiguration>,
+    renderer: Option<Renderer>,
+    meter: meter::Meter,
+    start: Instant,
+}
+
+impl ApplicationHandler for App {
+    fn resumed(&mut self, el: &ActiveEventLoop) {
+        if self.window.is_some() {
+            return;
+        }
+        let mut attrs = Window::default_attributes().with_title("aero-rs");
+        if !self.args.windowed {
+            // The Pi's X has no window manager (aero-xserver.service: xinit, sleep infinity), so
+            // fullscreen is not honoured there: size the window to the monitor ourselves.
+            let monitor = el.primary_monitor().or_else(|| el.available_monitors().next());
+            if let Some(m) = &monitor {
+                attrs = attrs.with_inner_size(m.size()).with_position(m.position()).with_decorations(false);
+            }
+            attrs = attrs.with_fullscreen(Some(Fullscreen::Borderless(monitor)));
+        }
+        let window = Arc::new(el.create_window(attrs).expect("window"));
+        window.set_cursor_visible(self.args.windowed);
+        let scene = Scene::load(&self.args);
+        let inst = instance(Some(el.owned_display_handle()));
+        let surface = inst.create_surface(window.clone()).expect("surface");
+        let (adapter, device, queue) = pollster::block_on(adapter_device(&inst, Some(&surface)));
+        let size = window.inner_size();
+        let caps = surface.get_capabilities(&adapter);
+        let format = caps.formats.iter().copied().find(|f| f.is_srgb()).unwrap_or(caps.formats[0]);
+        let config = wgpu::SurfaceConfiguration {
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            format,
+            width: size.width.max(1),
+            height: size.height.max(1),
+            // vsync, as Chromium runs it; --novsync shows headroom a 60 Hz cap would hide.
+            present_mode: if self.args.vsync { wgpu::PresentMode::Fifo } else { wgpu::PresentMode::AutoNoVsync },
+            desired_maximum_frame_latency: 2,
+            alpha_mode: caps.alpha_modes[0],
+            view_formats: vec![],
+            color_space: Default::default(),
+        };
+        surface.configure(&device, &config);
+        let info = adapter.get_info();
+        self.meter.label = format!(
+            "gpu=\"{}\" type={:?} backend={:?} size={}x{} present={:?} msaa={} place={} clock={} alt={}",
+            info.name, info.device_type, info.backend, config.width, config.height, config.present_mode, self.args.msaa,
+            self.args.place, self.args.clock, self.args.alt.map_or("visit".into(), |a| a.to_string())
+        );
+        println!("RUN {}", self.meter.label);
+        self.renderer = Some(Renderer::new(device, queue, format, self.args.msaa, &scene, config.width, config.height));
+        self.scene = Some(scene);
+        self.surface = Some(surface);
+        self.config = Some(config);
+        self.window = Some(window.clone());
+        self.start = Instant::now();
+        window.request_redraw();
+    }
+
+    fn window_event(&mut self, el: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
+        match event {
+            WindowEvent::CloseRequested
+            | WindowEvent::KeyboardInput { event: KeyEvent { logical_key: Key::Named(NamedKey::Escape), state: ElementState::Pressed, .. }, .. } => {
+                self.meter.summary();
+                el.exit();
+            }
+            WindowEvent::Resized(s) if s.width > 0 && s.height > 0 => {
+                let (Some(cfg), Some(surface), Some(r)) = (self.config.as_mut(), self.surface.as_ref(), self.renderer.as_mut()) else { return };
+                (cfg.width, cfg.height) = (s.width, s.height);
+                surface.configure(&r.device, cfg);
+                r.resize(s.width, s.height);
+            }
+            WindowEvent::RedrawRequested => {
+                let (Some(surface), Some(r), Some(scene), Some(cfg), Some(window)) = (&self.surface, &self.renderer, &self.scene, &self.config, &self.window) else { return };
+                let frame = match surface.get_current_texture() {
+                    wgpu::CurrentSurfaceTexture::Success(t) | wgpu::CurrentSurfaceTexture::Suboptimal(t) => t,
+                    _ => {
+                        surface.configure(&r.device, cfg);
+                        window.request_redraw();
+                        return;
+                    }
+                };
+                // CPU ms: from a free swapchain image to submitted work, vsync wait excluded.
+                let cpu = Instant::now();
+                let sec = self.args.sec + self.start.elapsed().as_secs_f64();
+                r.draw(&frame.texture.create_view(&Default::default()), &scene.frame(sec, cfg.width as f32 / cfg.height as f32));
+                let cpu_ms = cpu.elapsed().as_secs_f64() * 1000.0;
+                window.pre_present_notify();
+                r.queue.present(frame);
+                self.meter.frame(cpu_ms);
+                if self.args.seconds.is_some_and(|s| self.start.elapsed().as_secs_f64() >= s) {
+                    self.meter.summary();
+                    el.exit();
+                    return;
+                }
+                window.request_redraw();
+            }
+            _ => {}
+        }
+    }
+}
+
+fn main() {
+    let a = args();
+    if let Some(path) = a.shot.clone() {
+        return shot(&a, &path);
+    }
+    if let Some(secs) = a.watch {
+        return meter::watch(secs, a.csv.as_deref());
+    }
+    let meter = meter::Meter::new(a.csv.as_deref());
+    let el = EventLoop::new().expect("event loop");
+    let mut app = App { args: a, scene: None, window: None, surface: None, config: None, renderer: None, meter, start: Instant::now() };
+    el.run_app(&mut app).expect("run");
+}

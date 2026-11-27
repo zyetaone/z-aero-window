@@ -1,0 +1,92 @@
+// One frame's light: a sky gradient with a sun, and the ground lit by it by day and by the
+// city's own lights by night, fogged toward the horizon. Linear in, sRGB surface out.
+
+struct Frame {
+    view_proj: mat4x4<f32>,
+    inv_view_proj: mat4x4<f32>,
+    eye: vec4<f32>,
+    sun: vec4<f32>,      // xyz direction, w = night 0..1
+    look: vec4<f32>,     // x exposure, y fog distance m, z lamp gain
+};
+@group(0) @binding(0) var<uniform> f: Frame;
+
+@group(1) @binding(0) var imagery: texture_2d<f32>;
+@group(1) @binding(1) var lights: texture_2d<f32>;
+@group(1) @binding(2) var water: texture_2d<f32>;
+@group(1) @binding(3) var samp: sampler;
+
+fn sky(dir: vec3<f32>) -> vec3<f32> {
+    let sun = f.sun.xyz;
+    let night = f.sun.w;
+    let up = clamp(dir.y, -1.0, 1.0);
+    let t = pow(1.0 - max(up, 0.0), 5.0);
+    let day = mix(vec3(0.16, 0.32, 0.72), vec3(0.62, 0.74, 0.9), t);
+    let dark = mix(vec3(0.0006, 0.001, 0.003), vec3(0.004, 0.006, 0.012), t);
+    var c = mix(day, dark, night);
+    let s = max(dot(dir, sun), 0.0);
+    let low = pow(1.0 - abs(sun.y), 6.0);
+    c += vec3(1.0, 0.45, 0.18) * pow(s, 6.0) * low * 0.7 * (1.0 - 0.7 * night);
+    c += vec3(1.0, 0.95, 0.85) * smoothstep(0.99955, 0.9998, s) * 30.0 * (1.0 - night);
+    return c;
+}
+
+fn tone(c: vec3<f32>) -> vec3<f32> {
+    return 1.0 - exp(-c * f.look.x);
+}
+
+// Sky: one triangle over the screen, a ray per pixel from the inverse camera.
+struct SkyOut { @builtin(position) pos: vec4<f32>, @location(0) ndc: vec2<f32> };
+
+@vertex
+fn sky_vs(@builtin(vertex_index) i: u32) -> SkyOut {
+    let p = vec2(f32((i << 1u) & 2u), f32(i & 2u)) * 2.0 - 1.0;
+    return SkyOut(vec4(p, 0.0, 1.0), p);
+}
+
+@fragment
+fn sky_fs(in: SkyOut) -> @location(0) vec4<f32> {
+    let far = f.inv_view_proj * vec4(in.ndc, 0.5, 1.0);
+    let dir = normalize(far.xyz / far.w - f.eye.xyz);
+    return vec4(tone(sky(dir)), 1.0);
+}
+
+struct GroundOut {
+    @builtin(position) pos: vec4<f32>,
+    @location(0) world: vec3<f32>,
+    @location(1) normal: vec3<f32>,
+    @location(2) uv: vec2<f32>,
+};
+
+@vertex
+fn ground_vs(@location(0) pos: vec3<f32>, @location(1) normal: vec3<f32>, @location(2) uv: vec2<f32>) -> GroundOut {
+    return GroundOut(f.view_proj * vec4(pos, 1.0), pos, normal, uv);
+}
+
+@fragment
+fn ground_fs(in: GroundOut) -> @location(0) vec4<f32> {
+    let sun = f.sun.xyz;
+    let night = f.sun.w;
+    let albedo = textureSample(imagery, samp, in.uv).rgb;
+    let lamp = textureSample(lights, samp, in.uv).r;
+    let wet = textureSample(water, samp, in.uv).b;
+    let n = normalize(in.normal);
+    let to_eye = f.eye.xyz - in.world;
+    let dist = length(to_eye);
+    let v = to_eye / dist;
+
+    let ndl = max(dot(n, sun), 0.0);
+    let sun_col = mix(vec3(1.0, 0.96, 0.9), vec3(1.0, 0.55, 0.3), pow(1.0 - max(sun.y, 0.0), 4.0));
+    var c = albedo * (ndl * sun_col * 1.5 + vec3(0.32, 0.38, 0.48) * 0.5) * (1.0 - night);
+    c += sun_col * pow(max(dot(reflect(-sun, n), v), 0.0), 120.0) * wet * 2.0 * (1.0 - night);
+    // Night: aero-3's nightGround (maps.ts), in the shader instead of baked at boot. Raw VIIRS
+    // over a city is mid-bright almost everywhere, so the knee sits at 0.35..0.75: a faint
+    // amber carpet (GLOW 0.12) and the real ground showing warm where a district is lit (REVEAL 0.3).
+    let k = smoothstep(0.35, 0.75, lamp) * (0.25 + 0.6 * lamp * lamp) * 0.12;
+    let lit = smoothstep(0.3, 0.8, lamp) * 0.3;
+    c += (vec3(1.0, 0.31, 0.042) * k + albedo * vec3(1.0, 0.64, 0.36) * lit) * f.look.z * night;
+    c += albedo * vec3(0.05, 0.06, 0.09) * 0.25 * night;
+
+    let fog = 1.0 - exp(-dist / f.look.y);
+    c = mix(c, sky(-v), fog * 0.9);
+    return vec4(tone(c), 1.0);
+}

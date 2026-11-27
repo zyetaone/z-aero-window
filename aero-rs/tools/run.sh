@@ -1,0 +1,65 @@
+#!/usr/bin/env bash
+# Runs ON the Pi, as the kiosk's user. Copied by tools/kit.sh; results land beside this file.
+#
+#   bash aero-bench-rs/run.sh rust     [--place hyderabad] [--clock 12] [--alt 6500] [--seconds 600] [--uncapped]
+#   bash aero-bench-rs/run.sh aero3    (same options): aero-3 with aero-rs's layers only (no clouds/trees/wing/moon/glow/frame)
+#   bash aero-bench-rs/run.sh aero3full (same options): aero-3 as the wall shows it, every layer on
+#
+# Same Pi, same place, same hour, same length; one after the other with a cool-down between.
+# `rust` logs fps, p95 frame, CPU ms/frame, SoC temp and CPU% each second. `aero3` runs aero-3
+# in the kiosk's own Chromium (flags from aero-3/tools/bench-kit.ts) with this binary's
+# --watch beside it for temp and CPU, and samples aero-3's own fps from /api/status.
+# Needs: tools/ship-pack.ts run once (the tiles), and for `aero3` the aero-3 bench kit in ~/aero-bench.
+set -euo pipefail
+KIT="$(cd "$(dirname "$0")" && pwd)"
+MODE="${1:?usage: run.sh rust|aero3|aero3full [--place P] [--clock H] [--alt M] [--seconds S] [--uncapped]}"; shift
+PLACE=hyderabad CLOCK=12 ALT=6500 SECS=600 UNCAPPED=
+while [[ $# -gt 0 ]]; do
+	case "$1" in
+		--place) PLACE="$2"; shift 2 ;;
+		--clock) CLOCK="$2"; shift 2 ;;
+		--alt) ALT="$2"; shift 2 ;;
+		--seconds) SECS="$2"; shift 2 ;;
+		--uncapped) UNCAPPED=1; shift ;;
+		*) echo "unknown $1" >&2; exit 1 ;;
+	esac
+done
+APP="${AERO_DIR:-/opt/aero-window}/aero-3" # ship-pack's layout: ../data and ../aero-2/data resolve from here
+STAMP="$(hostname)-$MODE-$PLACE-h$CLOCK-a$ALT${UNCAPPED:+-uncapped}-$(date +%Y%m%d-%H%M)"
+[[ -d "$APP/../data/tiles/sentinel2" ]] || { echo "no tiles under $APP/..: run aero-3/tools/ship-pack.ts first" >&2; exit 1; }
+
+restore() {
+	kill ${BROWSER:-} ${SERVER:-} ${WATCH:-} 2>/dev/null || true
+	sudo systemctl start aero-kiosk aero-updater.timer
+	echo "kiosk and updater timer restored"
+}
+trap restore EXIT
+sudo systemctl stop aero-updater.timer aero-kiosk
+echo "start $(vcgencmd measure_temp 2>/dev/null || true) $(vcgencmd get_throttled 2>/dev/null || true)"
+cd "$APP"
+
+[[ "$MODE" =~ ^(rust|aero3|aero3full)$ ]] || { echo "mode: rust, aero3 or aero3full" >&2; exit 1; }
+if [[ "$MODE" == rust ]]; then
+	DISPLAY=:0 "$KIT/aero-rs" --place "$PLACE" --clock "$CLOCK" --alt "$ALT" --seconds "$SECS" ${UNCAPPED:+--novsync} \
+		--csv "$KIT/$STAMP.csv" | tee "$KIT/$STAMP.txt"
+else
+	[[ -x "$HOME/aero-bench/aero-3-server" ]] || { echo "no ~/aero-bench/aero-3-server: run aero-3/tools/bench-kit.ts <user>@<pi>" >&2; exit 1; }
+	PORT=3300 NODE_ENV=production "$HOME/aero-bench/aero-3-server" > "$KIT/server.log" 2>&1 & SERVER=$!
+	for _ in $(seq 1 90); do curl -sf http://127.0.0.1:3300/api/status > /dev/null && break; sleep 2; done
+	LAYERS='&clouds=0&trees=0&wing=0&moon=0&glow=0&frame=0'
+	[[ "$MODE" == aero3full ]] && LAYERS=''
+	DISPLAY=:0 chromium --kiosk ${UNCAPPED:+--disable-gpu-vsync --disable-frame-rate-limit} --use-gl=angle --use-angle=gles --enable-webgl --ignore-gpu-blocklist \
+		--enable-gpu-rasterization --enable-zero-copy --incognito --no-first-run --noerrdialogs \
+		--disable-session-crashed-bubble \
+		"http://127.0.0.1:3300/?place=$PLACE&clock=$CLOCK&blind=0&hud=0&audio=0&alt=$ALT$LAYERS" \
+		> "$KIT/chromium.log" 2>&1 & BROWSER=$!
+	"$KIT/aero-rs" --watch "$SECS" --csv "$KIT/$STAMP.csv" > "$KIT/$STAMP.txt" & WATCH=$!
+	# aero-3's page posts Babylon's engine.getFps() (a rolling mean, not a median) every 30 s; keep every reading.
+	for _ in $(seq 1 $((SECS / 30))); do
+		sleep 30
+		echo "$(date +%T) $(curl -s http://127.0.0.1:3300/api/status)" | tee -a "$KIT/$STAMP-fps.txt"
+	done
+	wait $WATCH || true
+	tail -1 "$KIT/$STAMP.txt"
+fi
+echo "results: $KIT/$STAMP.*"

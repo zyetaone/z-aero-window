@@ -1,0 +1,167 @@
+//! aero-3's flight, ported line for line: places.ts (PLACES), path.ts (pathFor) and the seed
+//! from plan.ts. Pure in (seed, second), like the original, so a pinned second is a pinned scene.
+//! If aero-3's path changes, this file is the one to re-port.
+
+use std::f64::consts::PI;
+
+pub const RAD: f64 = PI / 180.0;
+pub const DWELL_SEC: f64 = 600.0;
+const ORBIT_M: f64 = 9000.0;
+
+/// [lat, lon, ground elevation m, orbit radius m] at each place's pin (places.ts).
+pub fn place(id: &str) -> Option<(f64, f64, f64, f64)> {
+    Some(match id {
+        "hyderabad" => (17.4435, 78.3772, 500.0, ORBIT_M),
+        "mumbai" => (19.076, 72.8777, 10.0, ORBIT_M),
+        "dubai" => (25.15, 55.19, 5.0, 13_000.0),
+        "dallas" => (32.7767, -96.797, 150.0, ORBIT_M),
+        "phoenix" => (33.4352, -112.0101, 340.0, ORBIT_M),
+        "las_vegas" => (36.1699, -115.1398, 620.0, ORBIT_M),
+        "denver" => (39.8561, -104.6737, 1600.0, ORBIT_M),
+        "chicago_midway" => (41.7868, -87.7522, 190.0, ORBIT_M),
+        "himalayas" => (27.9881, 86.925, 5000.0, 24_000.0),
+        _ => return None,
+    })
+}
+
+/// The mood's window pitch per place, deg (places.ts MOODS.pitchDeg).
+pub fn pitch_deg(id: &str) -> f64 {
+    match id {
+        "hyderabad" | "dallas" => -2.0,
+        "mumbai" | "chicago_midway" => 1.0,
+        "dubai" => 2.0,
+        "phoenix" | "las_vegas" => -1.0,
+        "himalayas" => -4.0,
+        _ => 0.0,
+    }
+}
+
+/// JS ToInt32 bits of a double: what `^` and `Math.imul` see in math.ts.
+fn bits(x: f64) -> u32 {
+    x.trunc().rem_euclid(4_294_967_296.0) as u32
+}
+
+/// math.ts `hash` (lowbias32) to [0, 1).
+pub fn hash(n: f64) -> f64 {
+    let mut n = bits(n);
+    n ^= n >> 16;
+    n = n.wrapping_mul(0x7feb352d);
+    n ^= n >> 15;
+    n = n.wrapping_mul(0x846ca68b);
+    n ^= n >> 16;
+    n as f64 / 4_294_967_296.0
+}
+
+/// math.ts `noise1`: smooth 1D value noise in [0, 1).
+fn noise1(seed: f64, x: f64) -> f64 {
+    let i = x.floor();
+    let t = x - i;
+    let lattice = |k: f64| hash((bits(seed) ^ (bits(k) as i32).wrapping_mul(0x27d4eb2d) as u32) as f64);
+    let (a, b) = (lattice(i), lattice(i + 1.0));
+    a + (b - a) * t * t * (3.0 - 2.0 * t)
+}
+
+const SPEED_M_S: f64 = 230.0;
+const CLIMB_M: f64 = 350.0;
+const BANDS: [(f64, f64); 3] = [(0.25, 3_500.0), (0.45, 6_500.0), (0.3, 10_000.0)];
+const STEP_M: f64 = 2_000.0;
+const BANK_GAIN: f64 = 0.25;
+pub const SEAT_PITCH: f64 = 7.0 * RAD;
+
+pub struct Pose {
+    pub x: f64,
+    pub z: f64,
+    pub climb_m: f64,
+    pub heading: f64,
+    pub bank: f64,
+    pub look: f64,
+}
+
+pub struct Track {
+    seed: f64,
+    orbit_m: f64,
+    dir: f64,
+    phase: f64,
+    aspect: f64,
+    cos_t: f64,
+    sin_t: f64,
+    pub cruise_m: f64,
+    step: f64,
+}
+
+/// plan.ts: the visit's seed from its slot and the place's ground.
+pub fn track_at(wall_sec: f64, ground_m: f64, orbit_m: f64) -> Track {
+    let slot = (wall_sec / DWELL_SEC).floor();
+    let seed = (hash(slot * 0x2545f491u32 as f64 + ground_m) * 2f64.powi(31)).floor();
+    path_for(seed, orbit_m)
+}
+
+pub fn path_for(seed: f64, orbit_m: f64) -> Track {
+    let dir = if hash(seed) < 0.5 { 1.0 } else { -1.0 };
+    let tilt = hash(seed + 3.0) * PI;
+    let mut band = hash(seed + 4.0);
+    let cruise = BANDS.iter().find(|(w, _)| { band -= w; band < 0.0 }).map_or(BANDS[2].1, |b| b.1);
+    Track {
+        seed,
+        orbit_m,
+        dir,
+        phase: hash(seed + 1.0) * 2.0 * PI,
+        aspect: 1.0 + 0.3 * hash(seed + 2.0),
+        cos_t: tilt.cos(),
+        sin_t: tilt.sin(),
+        cruise_m: cruise * (0.85 + 0.3 * hash(seed + 5.0)),
+        step: (2.0 * hash(seed + 6.0) - 1.0) * STEP_M,
+    }
+}
+
+impl Track {
+    /// Offset from the pin, m (x east, z north).
+    fn at(&self, sec: f64) -> (f64, f64) {
+        let theta = self.phase + self.dir * sec * SPEED_M_S / self.orbit_m;
+        let r = self.orbit_m * (1.0 + 0.06 * (3.0 * theta + self.phase).sin());
+        let (ex, ez) = (r * self.aspect * theta.cos(), r * theta.sin());
+        (ex * self.cos_t - ez * self.sin_t, ex * self.sin_t + ez * self.cos_t)
+    }
+
+    pub fn pose(&self, sec: f64) -> Pose {
+        let ((x0, z0), (x, z), (x1, z1)) = (self.at(sec - 1.0), self.at(sec), self.at(sec + 1.0));
+        let (h0, h1) = ((x - x0).atan2(z - z0), (x1 - x).atan2(z1 - z));
+        let turn = (h1 - h0).sin().atan2((h1 - h0).cos());
+        let max_bank = 10.0 * RAD;
+        let bank = ((SPEED_M_S * turn / 9.81).atan() * BANK_GAIN).clamp(-max_bank, max_bank);
+        let t = sec.rem_euclid(DWELL_SEC) / DWELL_SEC;
+        let climb_m = self.step * (t * t * (3.0 - 2.0 * t) - 0.5)
+            + CLIMB_M * (2.0 * PI * sec / (2.0 * DWELL_SEC) + self.phase).sin()
+            + 150.0 * (2.0 * noise1(self.seed, sec / 240.0) - 1.0);
+        let sweep = 18.0 * RAD * (2.0 * PI * sec.rem_euclid(DWELL_SEC) / DWELL_SEC).cos();
+        let side = if turn != 0.0 { turn.signum() } else { self.dir };
+        Pose { x, z, climb_m, heading: (x1 - x0).atan2(z1 - z0), bank, look: side * 90.0 * RAD + sweep }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Values from aero-3's math.ts under Bun, so the port cannot drift silently.
+    #[test]
+    fn hash_matches_js() {
+        assert_eq!(hash(0.0), 0.0);
+        assert!((hash(1.0) - 0.40834908187389374).abs() < 1e-15, "{}", hash(1.0));
+    }
+
+    // `bun -e` on aero-3: pathFor(12345, 9000).cruiseM and .pose(100).
+    #[test]
+    fn path_matches_aero3() {
+        let t = path_for(12345.0, ORBIT_M);
+        let p = t.pose(100.0);
+        let close = |a: f64, b: f64| assert!((a - b).abs() < 1e-6, "{a} vs {b}");
+        close(t.cruise_m, 6821.872100967449);
+        close(p.x, 140.29738386177542);
+        close(p.z, -9232.6864029901);
+        close(p.climb_m, -633.4465754687104);
+        close(p.heading, -1.7159780913673652);
+        close(p.bank, 0.0676113436777164);
+        close(p.look, 1.7278759594743862);
+    }
+}

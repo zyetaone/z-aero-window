@@ -1,0 +1,90 @@
+# aero-rs
+
+A spike, not the ship path. One question: **does a native renderer (Rust + wgpu) beat aero-3
+(Babylon in Chromium) on a Pi 5, in frame rate or in heat?** Nothing here touches `deploy/` or
+the fleet. aero-1 measured 1.9–3.1 fps on a Pi 5, and that cost was CPU-side work each frame,
+not fill rate (`docs/PERF-2026-07-27-fps-investigation.md`). That CPU-side work is what a
+native renderer removes.
+
+## What it draws
+
+It draws aero-3's ground with the same tiles, grids, sizes and flight:
+
+- **Near patch:** z10 3×3, 256 subdivisions, 3072 px z12 imagery.
+- **Far ring:** z8 5×5, 160 subdivisions.
+- **Earth curvature:** both patches are bent by it.
+- **Flight:** `path.ts`, ported line for line. `cargo test` checks it against aero-3's own numbers.
+- **Night:** `maps.ts` nightGround.
+- **MSAA:** 4×, mipmaps, vsync.
+
+**It does not draw:** clouds, buildings, trees, wing, stars, moon, the cabin, or the Babylon
+atmosphere. **Its number is a ceiling for terrain and sky, not a verdict.** `run.sh aero3`
+turns the matching layers off (`clouds=0&trees=0&wing=0&moon=0&glow=0&frame=0`). aero-3 still
+draws buildings, lamps, stars, its atmosphere and its post chain, which aero-rs does not.
+
+| file | reason to change |
+|---|---|
+| `src/flight.rs` | aero-3's flight changed (re-port; the test pins it) |
+| `src/terrain.rs` | which tiles and meshes make the ground |
+| `src/shader.wgsl` | how it looks |
+| `src/meter.rs` | how it is measured (aero-1's fixed meter: 1000 / median period) |
+| `src/main.rs` | wiring: window, GPU, `--shot` |
+
+## Dev loop (Mac)
+
+```sh
+cargo test
+cargo run --release -- --windowed                       # Metal; Esc quits
+cargo run --release -- --shot day.png --clock 12        # one 2560×1080 frame, no window
+cargo run --release -- --windowed --place dubai --clock 21
+```
+
+The device is requested with the **Pi's limits** (`downlevel_defaults` and 4096 px textures),
+so code that only works on Metal fails on the Mac too. Tiles are read from disk with
+server.ts's env names (`IMAGERY_DIR`, `TERRAIN_DIR`, `LIGHTS_DIR`) and defaults, so run it
+from `aero-rs/` or `aero-3/`.
+
+## The Pi A/B (one site visit)
+
+```sh
+bash aero-rs/tools/kit.sh <kiosk-user>@<pi>            # cross-built here, no Rust on the Pi
+bun aero-3/tools/bench-kit.ts <kiosk-user>@<pi>        # aero-3's half
+bun aero-3/tools/ship-pack.ts <kiosk-user>@<pi>        # the tiles, once
+ssh -t <kiosk-user>@<pi> bash aero-bench-rs/run.sh aero3full --clock 12   # aero-3 as shipped
+ssh -t <kiosk-user>@<pi> bash aero-bench-rs/run.sh aero3     --clock 12   # aero-3, same layers as aero-rs
+ssh -t <kiosk-user>@<pi> bash aero-bench-rs/run.sh rust      --clock 12
+ssh -t <kiosk-user>@<pi> bash aero-bench-rs/run.sh rust      --clock 12 --uncapped --seconds 120
+```
+
+- **Cool-down:** between runs, wait until `vcgencmd measure_temp` is back to the start temperature.
+- **Night:** repeat with `--clock 21`.
+- **Run length:** 10 minutes each, except the short uncapped run. That run turns vsync off, so
+  any headroom past the 60 Hz cap shows.
+- **Same flight:** every run pins `--alt 6500` (aero-3's `&alt=`), so both halves fly at the
+  same height over the same place. The orbit's direction still differs, because aero-3 seeds
+  it from the live slot.
+- **Same meter:** temperature and CPU come from one binary on both halves (`--watch` beside aero-3).
+- **What rendered:** each Rust run prints a `RUN` line and a `SUMMARY` line naming the GPU,
+  backend, surface size and present mode. The run refuses a software adapter.
+- **aero-3 fps:** read from its own `/api/status`. That figure is Babylon's
+  `engine.getFps()`, a rolling mean, not a median.
+- **The `aero3full` number** answers the original gate on its own. At ≥ 20 fps, keep
+  aero-3 and stop here.
+
+## Pass rule (written before any Pi number exists)
+
+This visit can **kill** Rust, but it cannot crown it, because aero-rs draws less than aero-3.
+
+- **Rust is dead:** if `rust` is not ≥ 2× `aero3` in fps (or ≥ 10 °C cooler at equal fps)
+  with the same layers off. Port aero-1's features into aero-3.
+- **Rust earns the next step:** if it clears that bar. Port clouds and buildings into aero-rs
+  (the expensive layers), then rerun against `aero3full`. Only that rerun can send the feature
+  port to Rust.
+- **Throttle flags:** a run with them set (`throttled` ≠ `0x0`) is not a result. Rerun it.
+
+## Not built yet
+
+- The Bun server handing over `planFlight` and the wall. The scene is pinned by `--place`,
+  `--clock` and `--sec` for now.
+- Clouds, buildings, wing and post passes. Add them before reading a win as a verdict.
+- Ephemeris sun and moon. The sun follows a plain arc from `--clock`.
