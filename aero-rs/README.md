@@ -27,7 +27,7 @@ draws buildings, lamps, stars, its atmosphere and its post chain, which aero-rs 
 | `src/flight.rs` | aero-3's flight changed (re-port; the test pins it) |
 | `src/terrain.rs` | which tiles and meshes make the ground |
 | `src/shader.wgsl` | how it looks |
-| `src/meter.rs` | how it is measured (aero-1's fixed meter: 1000 / median period) |
+| `src/meter.rs` | how it is measured (aero-1's fixed meter: 1000 / median period; plus fan and power) |
 | `src/main.rs` | wiring: window, GPU, `--shot` |
 
 ## Dev loop (Mac)
@@ -53,13 +53,22 @@ bun aero-3/tools/ship-pack.ts <kiosk-user>@<pi>        # the tiles, once
 ssh -t <kiosk-user>@<pi> bash aero-bench-rs/run.sh aero3full --clock 12   # aero-3 as shipped
 ssh -t <kiosk-user>@<pi> bash aero-bench-rs/run.sh aero3     --clock 12   # aero-3, same layers as aero-rs
 ssh -t <kiosk-user>@<pi> bash aero-bench-rs/run.sh rust      --clock 12
-ssh -t <kiosk-user>@<pi> bash aero-bench-rs/run.sh rust      --clock 12 --uncapped --seconds 120
+ssh -t <kiosk-user>@<pi> bash aero-bench-rs/run.sh rust      --clock 12 --uncapped --seconds 360
+ssh -t <kiosk-user>@<pi> bash aero-bench-rs/run.sh aero3     --clock 12 --uncapped --seconds 360
 ```
 
 - **Cool-down:** between runs, wait until `vcgencmd measure_temp` is back to the start temperature.
 - **Night:** repeat with `--clock 21`.
-- **Run length:** 10 minutes each, except the short uncapped run. That run turns vsync off, so
-  any headroom past the 60 Hz cap shows.
+- **Run length:** 10 minutes each, except the two 6-minute uncapped runs. They turn vsync off,
+  so headroom past the 60 Hz cap shows. Without them, a 2× win is impossible once aero3 reaches 30 fps.
+- **Warm-up:** every `SUMMARY` skips the first 180 s (aero-3 builds its scene for a minute or more
+  on a Pi). The per-second log keeps them. For aero-3's fps, ignore the `/api/status` readings in
+  those first 180 s too.
+- **Same pixels:** the aero-3 server starts without the kiosk's `wall.json` and thermal state, so a
+  pushed render `scale` or a mid-run thermal shed cannot lower its resolution.
+- **Heat:** each second logs SoC °C, CPU %, fan rpm (Pi 5 active cooler) and board power in W
+  (`vcgencmd pmic_read_adc`, the rail sum). A fan holds the temperature down, so with one, heat
+  shows as rpm and watts first.
 - **Same flight:** every run pins `--alt 6500` (aero-3's `&alt=`), so both halves fly at the
   same height over the same place. The orbit's direction still differs, because aero-3 seeds
   it from the live slot.
@@ -75,8 +84,8 @@ ssh -t <kiosk-user>@<pi> bash aero-bench-rs/run.sh rust      --clock 12 --uncapp
 
 This visit can **kill** Rust, but it cannot crown it, because aero-rs draws less than aero-3.
 
-- **Rust is dead:** if `rust` is not ≥ 2× `aero3` in fps (or ≥ 10 °C cooler at equal fps)
-  with the same layers off. Port aero-1's features into aero-3.
+- **Rust is dead:** if `rust` is not ≥ 2× `aero3` in fps (uncapped, if aero3 is at 30 fps or
+  more), or at equal fps ≥ 10 °C cooler or ≥ 20 % less board power, with the same layers off. Port aero-1's features into aero-3.
 - **Rust earns the next step:** if it clears that bar. Port clouds and buildings into aero-rs
   (the expensive layers), then rerun against `aero3full`. Only that rerun can send the feature
   port to Rust.

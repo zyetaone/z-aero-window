@@ -1,11 +1,17 @@
 //! The meter, defined as aero-1's fixed one (docs/PERF-2026-07-27 §1): fps = 1000 / median
 //! frame period, p95 period for the stutter floor, never a per-second frame count. Plus what
-//! the browser cannot see: SoC temperature and whole-machine CPU, so `--watch` beside aero-3
-//! reads that stack with the same instrument.
+//! the browser cannot see: SoC temperature, whole-machine CPU, fan speed and board power, so
+//! `--watch` beside aero-3 reads that stack with the same instrument.
+//!
+//! The summary skips the first WARMUP_S: aero-3 builds its scene for a minute or more on a Pi
+//! and aero-rs loads its ground, and neither is the steady state the A/B compares.
 
+use std::collections::HashMap;
 use std::fs::File;
 use std::io::Write;
 use std::time::{Duration, Instant};
+
+pub const WARMUP_S: f64 = 180.0;
 
 fn temp_c() -> Option<f64> {
     let s = std::fs::read_to_string("/sys/class/thermal/thermal_zone0/temp").ok()?;
@@ -19,6 +25,39 @@ fn cpu_jiffies() -> Option<(u64, u64)> {
     let total: u64 = v.iter().take(8).sum();
     let idle = v.get(3)? + v.get(4).unwrap_or(&0);
     Some((total - idle, total))
+}
+
+/// The Pi 5 active cooler's speed. With a fan, heat shows as rpm before it shows as °C.
+fn fan_rpm() -> Option<f64> {
+    std::fs::read_dir("/sys/devices/platform/cooling_fan/hwmon")
+        .ok()?
+        .flatten()
+        .find_map(|e| std::fs::read_to_string(e.path().join("fan1_input")).ok()?.trim().parse().ok())
+}
+
+/// Board power in W from the Pi 5 PMIC (`vcgencmd pmic_read_adc`).
+/// ponytail: one process spawn a second, on the render thread (a few ms, one frame in 60);
+/// move it to a thread if p95 shows a once-a-second spike.
+fn power_w() -> Option<f64> {
+    let o = std::process::Command::new("vcgencmd").arg("pmic_read_adc").output().ok()?;
+    rail_power(&String::from_utf8_lossy(&o.stdout))
+}
+
+/// Sum of current × voltage over the rails that report both (`X_A current(n)=…A`, `X_V volt(n)=…V`).
+/// ponytail: the rail sum, not the 5 V input; it misses conversion losses but tracks load,
+/// which is what the A/B compares.
+fn rail_power(s: &str) -> Option<f64> {
+    let (mut amps, mut volts) = (HashMap::new(), HashMap::new());
+    for line in s.lines() {
+        let Some((name, rest)) = line.trim().split_once(' ') else { continue };
+        let Some(Ok(x)) = rest.split_once('=').map(|(_, v)| v.trim_end_matches(['A', 'V']).parse::<f64>()) else { continue };
+        if let Some(rail) = name.strip_suffix("_A") {
+            amps.insert(rail.to_string(), x);
+        } else if let Some(rail) = name.strip_suffix("_V") {
+            volts.insert(rail.to_string(), x);
+        }
+    }
+    (!amps.is_empty()).then(|| amps.iter().filter_map(|(k, a)| volts.get(k).map(|v| a * v)).sum())
 }
 
 /// The Pi's throttle flags (vcgencmd get_throttled), so a throttled run is never read as a result.
@@ -39,6 +78,10 @@ fn pct(v: &mut [f64], q: f64) -> f64 {
     v[((v.len() - 1) as f64 * q).round() as usize]
 }
 
+fn mean(v: &[f64]) -> Option<f64> {
+    (!v.is_empty()).then(|| v.iter().sum::<f64>() / v.len() as f64)
+}
+
 fn fmt(x: Option<f64>) -> String {
     x.map_or("n/a".into(), |v| format!("{v:.1}"))
 }
@@ -53,6 +96,8 @@ pub struct Meter {
     all_cpu: Vec<f64>,
     temps: Vec<f64>,
     loads: Vec<f64>,
+    fans: Vec<f64>,
+    powers: Vec<f64>,
     report_at: Instant,
     jiffies: Option<(u64, u64)>,
     start: Instant,
@@ -63,9 +108,9 @@ impl Meter {
     pub fn new(csv: Option<&str>) -> Meter {
         let mut csv = csv.map(|p| File::create(p).expect("csv"));
         if let Some(f) = csv.as_mut() {
-            writeln!(f, "t_s,fps,p95_ms,cpu_ms,temp_c,cpu_pct").ok();
+            writeln!(f, "t_s,fps,p95_ms,cpu_ms,temp_c,cpu_pct,fan_rpm,power_w").ok();
         }
-        println!("t_s fps p95_ms cpu_ms temp_c cpu_pct");
+        println!("t_s fps p95_ms cpu_ms temp_c cpu_pct fan_rpm power_w");
         Meter {
             label: String::new(),
             last: None,
@@ -75,6 +120,8 @@ impl Meter {
             all_cpu: vec![],
             temps: vec![],
             loads: vec![],
+            fans: vec![],
+            powers: vec![],
             report_at: Instant::now() + Duration::from_secs(1),
             jiffies: cpu_jiffies(),
             start: Instant::now(),
@@ -82,38 +129,50 @@ impl Meter {
         }
     }
 
+    fn warm(&self) -> bool {
+        self.start.elapsed().as_secs_f64() >= WARMUP_S
+    }
+
     pub fn frame(&mut self, cpu_ms: f64) {
         let now = Instant::now();
+        let warm = self.warm();
         if let Some(l) = self.last {
             let p = (now - l).as_secs_f64() * 1000.0;
             self.periods.push(p);
-            self.all_periods.push(p);
+            if warm {
+                self.all_periods.push(p);
+            }
         }
         self.last = Some(now);
         self.cpu.push(cpu_ms);
-        self.all_cpu.push(cpu_ms);
+        if warm {
+            self.all_cpu.push(cpu_ms);
+        }
         if now >= self.report_at {
             self.report();
         }
     }
 
-    /// One line a second; the frame columns stay empty under --watch.
+    /// One line a second, warm-up included; the frame columns stay empty under --watch.
     fn report(&mut self) {
         self.report_at = Instant::now() + Duration::from_secs(1);
         let fps = (!self.periods.is_empty()).then(|| 1000.0 / pct(&mut self.periods, 0.5));
         let p95 = (!self.periods.is_empty()).then(|| pct(&mut self.periods, 0.95));
         let cpu = (!self.cpu.is_empty()).then(|| pct(&mut self.cpu, 0.5));
-        let temp = temp_c();
+        let (temp, fan, power) = (temp_c(), fan_rpm(), power_w());
         let now = cpu_jiffies();
         let load = match (self.jiffies, now) {
             (Some((b0, t0)), Some((b1, t1))) if t1 > t0 => Some(100.0 * (b1 - b0) as f64 / (t1 - t0) as f64),
             _ => None,
         };
         self.jiffies = now;
-        temp.map(|t| self.temps.push(t));
-        load.map(|l| self.loads.push(l));
+        if self.warm() {
+            for (v, x) in [(&mut self.temps, temp), (&mut self.loads, load), (&mut self.fans, fan), (&mut self.powers, power)] {
+                v.extend(x);
+            }
+        }
         let t = self.start.elapsed().as_secs_f64();
-        let line = [Some(t), fps, p95, cpu, temp, load].map(fmt);
+        let line = [Some(t), fps, p95, cpu, temp, load, fan, power].map(fmt);
         println!("{}", line.join(" "));
         if let Some(f) = self.csv.as_mut() {
             writeln!(f, "{}", line.join(",").replace("n/a", "")).ok();
@@ -122,27 +181,31 @@ impl Meter {
         self.cpu.clear();
     }
 
+    /// Steady state only: everything after WARMUP_S. A run shorter than that summarises as n/a.
     pub fn summary(&mut self) {
         let fps = (!self.all_periods.is_empty()).then(|| 1000.0 / pct(&mut self.all_periods, 0.5));
         let p95 = (!self.all_periods.is_empty()).then(|| pct(&mut self.all_periods, 0.95));
         let cpu = (!self.all_cpu.is_empty()).then(|| pct(&mut self.all_cpu, 0.5));
         let tmax = self.temps.iter().copied().reduce(f64::max);
-        let load = (!self.loads.is_empty()).then(|| self.loads.iter().sum::<f64>() / self.loads.len() as f64);
         println!(
-            "SUMMARY {:.0}s fps={} p95_ms={} cpu_ms={} temp_max_c={} cpu_avg_pct={} throttled={} {}",
+            "SUMMARY {:.0}s after_warmup={:.0}s fps={} p95_ms={} cpu_ms={} temp_avg_c={} temp_max_c={} cpu_avg_pct={} fan_avg_rpm={} power_avg_w={} throttled={} {}",
             self.start.elapsed().as_secs_f64(),
+            WARMUP_S,
             fmt(fps),
             fmt(p95),
             fmt(cpu),
+            fmt(mean(&self.temps)),
             fmt(tmax),
-            fmt(load),
+            fmt(mean(&self.loads)),
+            fmt(mean(&self.fans)),
+            fmt(mean(&self.powers)),
             throttled(),
             self.label
         );
     }
 }
 
-/// --watch: temperature and CPU only, for the aero-3 half of the A/B.
+/// --watch: temperature, CPU, fan and power only, for the aero-3 half of the A/B.
 pub fn watch(secs: f64, csv: Option<&str>) {
     let mut m = Meter::new(csv);
     let end = Instant::now() + Duration::from_secs_f64(secs);
@@ -151,4 +214,19 @@ pub fn watch(secs: f64, csv: Option<&str>) {
         m.report();
     }
     m.summary();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rail_power_pairs_current_with_voltage() {
+        // The shape of a Pi 5's `vcgencmd pmic_read_adc`; EXT5V has a voltage but no current.
+        let s = "     3V7_WL_SW_A current(0)=0.50000000A\n     VDD_CORE_A current(7)=2.00000000A\n\
+                 3V7_WL_SW_V volt(8)=3.70000000V\n     VDD_CORE_V volt(15)=0.80000000V\n     EXT5V_V volt(24)=5.10000000V\n";
+        let w = rail_power(s).unwrap();
+        assert!((w - (0.5 * 3.7 + 2.0 * 0.8)).abs() < 1e-9, "{w}");
+        assert_eq!(rail_power(""), None);
+    }
 }

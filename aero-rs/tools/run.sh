@@ -44,7 +44,11 @@ if [[ "$MODE" == rust ]]; then
 		--csv "$KIT/$STAMP.csv" | tee "$KIT/$STAMP.txt"
 else
 	[[ -x "$HOME/aero-bench/aero-3-server" ]] || { echo "no ~/aero-bench/aero-3-server: run aero-3/tools/bench-kit.ts <user>@<pi>" >&2; exit 1; }
-	PORT=3300 NODE_ENV=production "$HOME/aero-bench/aero-3-server" > "$KIT/server.log" 2>&1 & SERVER=$!
+	# No live kiosk state: the kiosk's pushed wall.json may carry a render `scale` (fewer pixels than
+	# aero-rs draws), and health-check's thermal.json can shed resolution mid-run (kiosk.ts). Both
+	# point at files that do not exist, so the server serves its defaults: scale 1, no shed.
+	WALL_FILE="$KIT/no-wall.json" AERO_THERMAL_STATE_PATH="$KIT/no-thermal.json" \
+		PORT=3300 NODE_ENV=production "$HOME/aero-bench/aero-3-server" > "$KIT/server.log" 2>&1 & SERVER=$!
 	for _ in $(seq 1 90); do curl -sf http://127.0.0.1:3300/api/status > /dev/null && break; sleep 2; done
 	LAYERS='&clouds=0&trees=0&wing=0&moon=0&glow=0&frame=0'
 	[[ "$MODE" == aero3full ]] && LAYERS=''
