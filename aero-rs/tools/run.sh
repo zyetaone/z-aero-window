@@ -26,22 +26,34 @@ while [[ $# -gt 0 ]]; do
 done
 APP="${AERO_DIR:-/opt/aero-window}/aero-3" # ship-pack's layout: ../data and ../aero-2/data resolve from here
 STAMP="$(hostname)-$MODE-$PLACE-h$CLOCK-a$ALT${UNCAPPED:+-uncapped}-$(date +%Y%m%d-%H%M)"
+[[ "$MODE" =~ ^(rust|aero3|aero3full)$ ]] || { echo "mode: rust, aero3 or aero3full" >&2; exit 1; }
 [[ -d "$APP/../data/tiles/sentinel2" ]] || { echo "no tiles under $APP/..: run aero-3/tools/ship-pack.ts first" >&2; exit 1; }
+# Checked before the kiosk stops. install.sh installs with --no-install-recommends, so neither is
+# certain: winit panics without xkbcommon-x11, and wgpu without libvulkan falls back to GL quietly.
+for lib in libxkbcommon-x11.so.0:libxkbcommon-x11-0 libvulkan.so.1:libvulkan1; do
+	/sbin/ldconfig -p | grep -q "${lib%%:*}" || { echo "missing ${lib%%:*}: sudo apt install ${lib##*:}" >&2; exit 1; }
+done
 
-# aero.sudoers does not cover stopping the kiosk, so this asks for the kiosk user's password once,
-# before anything stops. sudo's 15-minute cache covers the restore at the end of a 10-minute run.
+# aero.sudoers does not cover stopping the kiosk, so this asks for the kiosk user's password once.
+# The trap restores the kiosk at the end; if sudo cannot (cache expired, ssh dropped with the tty),
+# a root timer started now restores it anyway, so the pane is never left dark until the 04:00 reboot.
 sudo -v || { echo "needs the kiosk user's sudo password: aero.sudoers does not allow systemctl stop" >&2; exit 1; }
+SAFETY="aero-bench-restore-$$"
+sudo systemd-run --quiet --unit "$SAFETY" --on-active="$((SECS + 900))" /bin/systemctl start aero-kiosk aero-updater.timer
 restore() {
 	kill ${BROWSER:-} ${SERVER:-} ${WATCH:-} 2>/dev/null || true
-	sudo systemctl start aero-kiosk aero-updater.timer
-	echo "kiosk and updater timer restored"
+	if sudo -n systemctl start aero-kiosk aero-updater.timer; then
+		sudo -n systemctl stop "$SAFETY.timer" 2>/dev/null || true
+		echo "kiosk and updater timer restored"
+	else
+		echo "could not sudo: the kiosk comes back by itself in $(((SECS + 900) / 60)) min of the start ($SAFETY)" >&2
+	fi
 }
 trap restore EXIT
 sudo systemctl stop aero-updater.timer aero-kiosk
 echo "start $(vcgencmd measure_temp 2>/dev/null || true) $(vcgencmd get_throttled 2>/dev/null || true)"
 cd "$APP"
 
-[[ "$MODE" =~ ^(rust|aero3|aero3full)$ ]] || { echo "mode: rust, aero3 or aero3full" >&2; exit 1; }
 if [[ "$MODE" == rust ]]; then
 	DISPLAY=:0 "$KIT/aero-rs" --place "$PLACE" --clock "$CLOCK" --alt "$ALT" --seconds "$SECS" ${UNCAPPED:+--novsync} \
 		--csv "$KIT/$STAMP.csv" | tee "$KIT/$STAMP.txt"
@@ -52,7 +64,10 @@ else
 	# point at files that do not exist, so the server serves its defaults: scale 1, no shed.
 	WALL_FILE="$KIT/no-wall.json" AERO_THERMAL_STATE_PATH="$KIT/no-thermal.json" \
 		PORT=3300 NODE_ENV=production "$HOME/aero-bench/aero-3-server" > "$KIT/server.log" 2>&1 & SERVER=$!
-	for _ in $(seq 1 90); do curl -sf http://127.0.0.1:3300/api/status > /dev/null && break; sleep 2; done
+	# /api/status is 503 until the server has bundled the page; a server that never gets there is no run.
+	READY=
+	for _ in $(seq 1 90); do curl -sf http://127.0.0.1:3300/api/status > /dev/null && { READY=1; break; }; sleep 2; done
+	[[ -n "$READY" ]] || { echo "aero-3 server not ready after 180 s: see $KIT/server.log" >&2; exit 1; }
 	LAYERS='&clouds=0&trees=0&wing=0&moon=0&glow=0&frame=0'
 	[[ "$MODE" == aero3full ]] && LAYERS=''
 	DISPLAY=:0 chromium --kiosk ${UNCAPPED:+--disable-gpu-vsync --disable-frame-rate-limit} --use-gl=angle --use-angle=gles --enable-webgl --ignore-gpu-blocklist \

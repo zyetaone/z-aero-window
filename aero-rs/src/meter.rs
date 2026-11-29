@@ -61,13 +61,22 @@ fn rail_power(s: &str) -> Option<f64> {
 }
 
 /// The Pi's throttle flags (vcgencmd get_throttled), so a throttled run is never read as a result.
+/// Bits 16-19 stay set from the first event since boot, so one hot run would mark every later
+/// one: `now` is bits 0-3 (under-voltage, capped, throttled, soft limit at this moment).
 fn throttled() -> String {
     std::process::Command::new("vcgencmd")
         .arg("get_throttled")
         .output()
         .ok()
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim().trim_start_matches("throttled=").to_string())
+        .map(|o| throttle_flags(String::from_utf8_lossy(&o.stdout).trim().trim_start_matches("throttled=")))
         .unwrap_or_else(|| "n/a".into())
+}
+
+fn throttle_flags(raw: &str) -> String {
+    match u32::from_str_radix(raw.trim_start_matches("0x"), 16) {
+        Ok(v) => format!("{raw} throttled_now=0x{:x}", v & 0xf),
+        Err(_) => raw.to_string(),
+    }
 }
 
 fn pct(v: &mut [f64], q: f64) -> f64 {
@@ -184,14 +193,18 @@ impl Meter {
     /// Steady state only: everything after WARMUP_S. A run shorter than that summarises as n/a.
     pub fn summary(&mut self) {
         let fps = (!self.all_periods.is_empty()).then(|| 1000.0 / pct(&mut self.all_periods, 0.5));
+        // aero-3's figure is Babylon's getFps(), a rolling mean: stutter pulls a mean down and barely
+        // moves a median, so the A/B compares this one with it.
+        let fps_mean = mean(&self.all_periods).map(|p| 1000.0 / p);
         let p95 = (!self.all_periods.is_empty()).then(|| pct(&mut self.all_periods, 0.95));
         let cpu = (!self.all_cpu.is_empty()).then(|| pct(&mut self.all_cpu, 0.5));
         let tmax = self.temps.iter().copied().reduce(f64::max);
         println!(
-            "SUMMARY {:.0}s after_warmup={:.0}s fps={} p95_ms={} cpu_ms={} temp_avg_c={} temp_max_c={} cpu_avg_pct={} fan_avg_rpm={} power_avg_w={} throttled={} {}",
+            "SUMMARY {:.0}s after_warmup={:.0}s fps={} fps_mean={} p95_ms={} cpu_ms={} temp_avg_c={} temp_max_c={} cpu_avg_pct={} fan_avg_rpm={} power_avg_w={} throttled={} {}",
             self.start.elapsed().as_secs_f64(),
             WARMUP_S,
             fmt(fps),
+            fmt(fps_mean),
             fmt(p95),
             fmt(cpu),
             fmt(mean(&self.temps)),
@@ -228,5 +241,12 @@ mod tests {
         let w = rail_power(s).unwrap();
         assert!((w - (0.5 * 3.7 + 2.0 * 0.8)).abs() < 1e-9, "{w}");
         assert_eq!(rail_power(""), None);
+    }
+
+    #[test]
+    fn throttle_now_ignores_since_boot_bits() {
+        assert_eq!(throttle_flags("0x50000"), "0x50000 throttled_now=0x0");
+        assert_eq!(throttle_flags("0x50005"), "0x50005 throttled_now=0x5");
+        assert_eq!(throttle_flags("0x0"), "0x0 throttled_now=0x0");
     }
 }

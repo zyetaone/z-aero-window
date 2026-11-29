@@ -57,6 +57,9 @@ ssh -t <kiosk-user>@<pi> bash aero-bench-rs/run.sh rust      --clock 12 --uncapp
 ssh -t <kiosk-user>@<pi> bash aero-bench-rs/run.sh aero3     --clock 12 --uncapped --seconds 360
 ```
 
+- **Before anything stops:** `run.sh` checks for `libxkbcommon-x11-0` and `libvulkan1` and prints the
+  `apt install` line if one is missing. If the run dies or ssh drops, a root timer brings the kiosk
+  back 15 minutes after the run's planned end.
 - **Password:** `run.sh` asks once for the kiosk user's sudo password, because `aero.sudoers`
   does not allow stopping the kiosk. Fan and power read `n/a` if that user is not in the `video` group.
 - **Cool-down:** between runs, wait until `vcgencmd measure_temp` is back to the start temperature.
@@ -78,7 +81,8 @@ ssh -t <kiosk-user>@<pi> bash aero-bench-rs/run.sh aero3     --clock 12 --uncapp
 - **What rendered:** each Rust run prints a `RUN` line and a `SUMMARY` line naming the GPU,
   backend, surface size and present mode. The run refuses a software adapter.
 - **aero-3 fps:** read from its own `/api/status`. That figure is Babylon's
-  `engine.getFps()`, a rolling mean, not a median.
+  `engine.getFps()`, a rolling mean, not a median, so compare it with Rust's `fps_mean`, not `fps`
+  (a mean drops with stutter; a median barely moves). Take the median of aero-3's readings after warm-up.
 - **The `aero3full` number** answers the original gate on its own. At ≥ 20 fps, keep
   aero-3 and stop here.
 
@@ -91,7 +95,9 @@ This visit can **kill** Rust, but it cannot crown it, because aero-rs draws less
 - **Rust earns the next step:** if it clears that bar. Port clouds and buildings into aero-rs
   (the expensive layers), then rerun against `aero3full`. Only that rerun can send the feature
   port to Rust.
-- **Throttle flags:** a run with them set (`throttled` ≠ `0x0`) is not a result. Rerun it.
+- **Throttle flags:** a run with `throttled_now` ≠ `0x0` is not a result. Rerun it. The raw value
+  keeps since-boot bits (`0x50000` after any earlier hot run), so compare it with the run's `start` line:
+  a since-boot bit that was not set at the start also voids the run.
 
 ## Not built yet
 
