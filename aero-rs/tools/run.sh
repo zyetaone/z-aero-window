@@ -28,6 +28,9 @@ APP="${AERO_DIR:-/opt/aero-window}/aero-3" # ship-pack's layout: ../data and ../
 STAMP="$(hostname)-$MODE-$PLACE-h$CLOCK-a$ALT${UNCAPPED:+-uncapped}-$(date +%Y%m%d-%H%M)"
 [[ -d "$APP/../data/tiles/sentinel2" ]] || { echo "no tiles under $APP/..: run aero-3/tools/ship-pack.ts first" >&2; exit 1; }
 
+# aero.sudoers does not cover stopping the kiosk, so this asks for the kiosk user's password once,
+# before anything stops. sudo's 15-minute cache covers the restore at the end of a 10-minute run.
+sudo -v || { echo "needs the kiosk user's sudo password: aero.sudoers does not allow systemctl stop" >&2; exit 1; }
 restore() {
 	kill ${BROWSER:-} ${SERVER:-} ${WATCH:-} 2>/dev/null || true
 	sudo systemctl start aero-kiosk aero-updater.timer

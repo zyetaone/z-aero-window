@@ -57,6 +57,8 @@ ssh -t <kiosk-user>@<pi> bash aero-bench-rs/run.sh rust      --clock 12 --uncapp
 ssh -t <kiosk-user>@<pi> bash aero-bench-rs/run.sh aero3     --clock 12 --uncapped --seconds 360
 ```
 
+- **Password:** `run.sh` asks once for the kiosk user's sudo password, because `aero.sudoers`
+  does not allow stopping the kiosk. Fan and power read `n/a` if that user is not in the `video` group.
 - **Cool-down:** between runs, wait until `vcgencmd measure_temp` is back to the start temperature.
 - **Night:** repeat with `--clock 21`.
 - **Run length:** 10 minutes each, except the two 6-minute uncapped runs. They turn vsync off,
