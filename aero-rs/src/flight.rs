@@ -24,16 +24,28 @@ pub fn place(id: &str) -> Option<(f64, f64, f64, f64)> {
     })
 }
 
-/// The mood's window pitch per place, deg (places.ts MOODS.pitchDeg).
-pub fn pitch_deg(id: &str) -> f64 {
-    match id {
-        "hyderabad" | "dallas" => -2.0,
-        "mumbai" | "chicago_midway" => 1.0,
-        "dubai" => 2.0,
-        "phoenix" | "las_vegas" => -1.0,
-        "himalayas" => -4.0,
-        _ => 0.0,
-    }
+/// A place's composition (places.ts MOODS): night glow, cloud base shift, cloud count, dust, window pitch.
+pub struct Mood {
+    pub glow: f64,
+    pub deck_m: f64,
+    pub cover: f64,
+    pub pitch_deg: f64,
+}
+
+pub fn mood(id: &str) -> Mood {
+    let (glow, deck_m, cover, pitch_deg) = match id {
+        "hyderabad" => (1.0, 0.0, 1.0, -2.0),
+        "mumbai" => (1.0, -800.0, 1.2, 1.0),
+        "dubai" => (1.25, -500.0, 0.8, 2.0),
+        "dallas" => (1.0, 0.0, 1.0, -2.0),
+        "phoenix" => (0.9, 800.0, 0.6, -1.0),
+        "las_vegas" => (1.25, 600.0, 0.6, -1.0),
+        "denver" => (1.0, 1200.0, 0.9, 0.0),
+        "chicago_midway" => (1.0, -900.0, 1.15, 1.0),
+        "himalayas" => (0.7, 3000.0, 0.9, -4.0),
+        _ => (1.0, 0.0, 1.0, 0.0),
+    };
+    Mood { glow, deck_m, cover, pitch_deg }
 }
 
 /// JS ToInt32 bits of a double: what `^` and `Math.imul` see in math.ts.
@@ -50,6 +62,21 @@ pub fn hash(n: f64) -> f64 {
     n = n.wrapping_mul(0x846ca68b);
     n ^= n >> 16;
     n as f64 / 4_294_967_296.0
+}
+
+/// math.ts `mulberry32`: the seeded stream the clouds (and later the city) are laid out from.
+pub struct Rng(u32);
+impl Rng {
+    pub fn new(seed: f64) -> Rng {
+        Rng(bits(seed))
+    }
+    pub fn next(&mut self) -> f64 {
+        self.0 = self.0.wrapping_add(0x6d2b79f5);
+        let s = self.0;
+        let mut t = (s ^ (s >> 15)).wrapping_mul(1 | s);
+        t = t.wrapping_add((t ^ (t >> 7)).wrapping_mul(61 | t)) ^ t;
+        (t ^ (t >> 14)) as f64 / 4_294_967_296.0
+    }
 }
 
 /// math.ts `noise1`: smooth 1D value noise in [0, 1).

@@ -4,12 +4,15 @@
 //!
 //!   aero-rs [--place hyderabad] [--clock 12] [--alt 6500] [--sec <unix s>] [--windowed]
 //!           [--aa 0] [--novsync] [--seconds 600] [--csv out.csv]   window (Mac: Metal, Pi: Vulkan/GL)
+//!           [--weather scattered] [--clouds 1]       aero-3's ?weather= and ?clouds= (0: no clouds)
 //!   aero-rs --shot out.png [--place ..] [--clock ..]  one 2560×1080 frame, no window
 //!   aero-rs --watch 600 [--csv out.csv]               meter only: run it beside aero-3
 
 mod flight;
 mod meter;
 mod terrain;
+mod clouds;
+mod weather;
 
 use glam::{DQuat, DVec3, Mat4, Vec3, Vec4};
 use std::sync::Arc;
@@ -36,6 +39,8 @@ struct Args {
     csv: Option<String>,
     shot: Option<String>,
     watch: Option<f64>,
+    weather: Option<String>,
+    clouds: f64,
 }
 
 fn args() -> Args {
@@ -56,6 +61,8 @@ fn args() -> Args {
         csv: get("--csv"),
         shot: get("--shot"),
         watch: num("--watch"),
+        weather: get("--weather"),
+        clouds: num("--clouds").unwrap_or(1.0),
     }
 }
 
@@ -67,6 +74,9 @@ struct FrameUniform {
     eye: [f32; 4],
     sun: [f32; 4],
     look: [f32; 4],
+    /// The camera's right and up, world space: the clouds face the camera along them.
+    right: [f32; 4],
+    up: [f32; 4],
 }
 
 /// The scene this run renders: the place, its ground, its flight, its sun.
@@ -78,6 +88,9 @@ struct Scene {
     pitch: f64,
     sun: Vec3,
     night: f32,
+    weather: weather::Weather,
+    clouds: clouds::Clouds,
+    cards: Vec<clouds::Card>,
 }
 
 impl Scene {
@@ -90,15 +103,46 @@ impl Scene {
         let ang = ((a.clock - 6.0) / 12.0 * std::f64::consts::PI) as f32;
         let sun = Vec3::new(ang.cos(), ang.sin() * 0.85, -0.35).normalize();
         let night = smoothstep(0.12, -0.12, sun.y);
+        // plan.ts: today's weather is keyed on the visit's slot start.
+        let slot_ms = (a.sec / flight::DWELL_SEC).floor() * flight::DWELL_SEC * 1000.0;
+        let weather = weather::weather_for(&a.place, slot_ms, a.weather.as_deref());
+        let deck = ground_m + weather.deck_m;
+        let clouds = clouds::Clouds::new(&weather, ground.pin, deck, a.clouds, |x, z| ground.ground_at(x, z));
+        eprintln!("aero-rs: weather {} ({:?}), {} cloud puffs", weather.name, weather.layout, clouds.len());
         Scene {
             ground,
             track: flight::track_at(a.sec, ground_m, orbit_m),
             ground_m,
             alt: a.alt,
-            pitch: flight::SEAT_PITCH + flight::pitch_deg(&a.place) * flight::RAD,
+            pitch: flight::SEAT_PITCH + flight::mood(&a.place).pitch_deg * flight::RAD,
             sun,
             night,
+            weather,
+            clouds,
+            cards: Vec::with_capacity(clouds::MAX),
         }
+    }
+
+    /// This frame's cloud cards, lit as aero-3 lights them, back to front.
+    fn cards(&mut self, sec: f64, eye: [f32; 4]) -> &[clouds::Card] {
+        let (sun, dark) = (self.sun.as_dvec3(), self.night as f64);
+        // ponytail: the ground shader's sun tint and a flat sky ambient stand in for the atmosphere's
+        // transmitted sun and ambient, which aero-rs does not compute; the moon's light is 0 until the moon lands.
+        let warm = (1.0 - sun.y.max(0.0)).powi(4);
+        let sun_color = [1.0, 0.96 + (0.55 - 0.96) * warm, 0.9 + (0.3 - 0.9) * warm].map(|c| c * (1.0 - dark));
+        let light = clouds::Light {
+            sec,
+            eye: [eye[0] as f64, eye[1] as f64, eye[2] as f64],
+            to_sun: sun.to_array(),
+            dark,
+            sun_color,
+            ambient: [0.3, 0.34, 0.4].map(|c| c * (1.0 - dark)),
+            to_moon: [0.0, 1.0, 0.0],
+            moon_gain: 0.0,
+            city_glow: dark * self.weather.lights,
+        };
+        self.clouds.cards(&light, &mut self.cards);
+        &self.cards
     }
 
     /// The camera at a wall second: path.ts pose, aircraft then seat, as main.ts composes them.
@@ -111,6 +155,8 @@ impl Scene {
         let q = aircraft * DQuat::from_rotation_y(p.look) * DQuat::from_rotation_x(self.pitch);
         let (fwd, up) = ((q * DVec3::Z).as_vec3(), (q * DVec3::Y).as_vec3());
         let eye = Vec3::new(x as f32, y as f32, z as f32);
+        let right = up.cross(fwd).normalize();
+        let cam_up = fwd.cross(right);
         let vp = proj_reverse_lh(FOV_Y, aspect, 10.0) * view_lh(eye, fwd, up);
         FrameUniform {
             view_proj: vp.to_cols_array_2d(),
@@ -118,6 +164,8 @@ impl Scene {
             eye: [eye.x, eye.y, eye.z, 1.0],
             sun: [self.sun.x, self.sun.y, self.sun.z, self.night],
             look: [1.6, 60_000.0, 0.45, 0.0],
+            right: right.extend(0.0).to_array(),
+            up: cam_up.extend(0.0).to_array(),
         }
     }
 }
@@ -164,6 +212,9 @@ struct Renderer {
     sky: wgpu::RenderPipeline,
     ground: wgpu::RenderPipeline,
     patches: Vec<PatchGpu>,
+    cloud: wgpu::RenderPipeline,
+    cloud_bind: wgpu::BindGroup,
+    cards: wgpu::Buffer,
     color: Option<wgpu::TextureView>,
     depth: wgpu::TextureView,
 }
@@ -314,7 +365,7 @@ impl Renderer {
 
         let sky_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: None, bind_group_layouts: &[Some(&frame_layout)], ..Default::default() });
         let ground_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: None, bind_group_layouts: &[Some(&frame_layout), Some(&patch_layout)], ..Default::default() });
-        let pipeline = |layout: &wgpu::PipelineLayout, vs: &str, fs: &str, buffers: &[wgpu::VertexBufferLayout], depth_write: bool, compare: wgpu::CompareFunction| {
+        let pipeline = |layout: &wgpu::PipelineLayout, vs: &str, fs: &str, buffers: &[wgpu::VertexBufferLayout], depth_write: bool, compare: wgpu::CompareFunction, blend: Option<wgpu::BlendState>, topology: wgpu::PrimitiveTopology| {
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: None,
                 layout: Some(layout),
@@ -322,10 +373,10 @@ impl Renderer {
                 fragment: Some(wgpu::FragmentState {
                     module: &shader,
                     entry_point: Some(fs),
-                    targets: &[Some(format.into())],
+                    targets: &[Some(wgpu::ColorTargetState { format, blend, write_mask: wgpu::ColorWrites::ALL })],
                     compilation_options: Default::default(),
                 }),
-                primitive: wgpu::PrimitiveState { cull_mode: None, ..Default::default() },
+                primitive: wgpu::PrimitiveState { topology, cull_mode: None, ..Default::default() },
                 depth_stencil: Some(wgpu::DepthStencilState {
                     format: DEPTH,
                     depth_write_enabled: Some(depth_write),
@@ -343,19 +394,61 @@ impl Renderer {
             step_mode: wgpu::VertexStepMode::Vertex,
             attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32x2],
         };
-        let sky = pipeline(&sky_layout, "sky_vs", "sky_fs", &[], false, wgpu::CompareFunction::Always);
+        let tri = wgpu::PrimitiveTopology::TriangleList;
+        let sky = pipeline(&sky_layout, "sky_vs", "sky_fs", &[], false, wgpu::CompareFunction::Always, None, tri);
         // Reversed Z: cleared to 0, nearer is greater.
-        let ground = pipeline(&ground_layout, "ground_vs", "ground_fs", &[vertex], true, wgpu::CompareFunction::Greater);
+        let ground = pipeline(&ground_layout, "ground_vs", "ground_fs", &[vertex], true, wgpu::CompareFunction::Greater, None, tri);
+
+        // Clouds: aero-3's SpriteManager in rendering group 1 — after the ground, tested against its
+        // depth, never writing it, alpha-blended (ALPHA_COMBINE), one draw for the deck.
+        let mut sheet = image::RgbaImage::new(clouds::CELL * 3, clouds::CELL);
+        for (i, bytes) in clouds::SHEET.iter().enumerate() {
+            let cell = image::load_from_memory(bytes).expect("cloud webp").resize_exact(clouds::CELL, clouds::CELL, image::imageops::FilterType::Triangle);
+            // replace, not overlay: blending onto the empty canvas would darken every soft edge.
+            image::imageops::replace(&mut sheet, &cell.to_rgba8(), (i as u32 * clouds::CELL) as i64, 0);
+        }
+        let cloud_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: None,
+            entries: &[
+                tex_entry(5),
+                wgpu::BindGroupLayoutEntry { binding: 6, visibility: wgpu::ShaderStages::FRAGMENT, ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering), count: None },
+            ],
+        });
+        let sheet_view = texture(&device, &queue, &sheet, false);
+        let cloud_bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: None,
+            layout: &cloud_layout,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(&sheet_view) },
+                wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::Sampler(&sampler) },
+            ],
+        });
+        let cloud_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: None, bind_group_layouts: &[Some(&frame_layout), Some(&cloud_layout)], ..Default::default() });
+        let card = wgpu::VertexBufferLayout {
+            array_stride: std::mem::size_of::<clouds::Card>() as u64,
+            step_mode: wgpu::VertexStepMode::Instance,
+            attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32, 2 => Float32x2, 3 => Float32x2, 4 => Float32x4],
+        };
+        let cloud = pipeline(&cloud_pl, "cloud_vs", "cloud_fs", &[card], false, wgpu::CompareFunction::Greater, Some(wgpu::BlendState::ALPHA_BLENDING), wgpu::PrimitiveTopology::TriangleStrip);
+        let cards = device.create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size: (clouds::MAX * std::mem::size_of::<clouds::Card>()) as u64,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
         let (color, depth) = targets(&device, format, msaa, w, h);
-        Renderer { device, queue, format, msaa, uniform, frame_bind, sky, ground, patches, color, depth }
+        Renderer { device, queue, format, msaa, uniform, frame_bind, sky, ground, patches, cloud, cloud_bind, cards, color, depth }
     }
 
     fn resize(&mut self, w: u32, h: u32) {
         (self.color, self.depth) = targets(&self.device, self.format, self.msaa, w, h);
     }
 
-    fn draw(&self, out: &wgpu::TextureView, frame: &FrameUniform) {
+    fn draw(&self, out: &wgpu::TextureView, frame: &FrameUniform, cards: &[clouds::Card]) {
         self.queue.write_buffer(&self.uniform, 0, bytemuck::bytes_of(frame));
+        if !cards.is_empty() {
+            self.queue.write_buffer(&self.cards, 0, bytemuck::cast_slice(cards));
+        }
         let mut enc = self.device.create_command_encoder(&Default::default());
         {
             let (view, resolve) = match &self.color {
@@ -391,6 +484,12 @@ impl Renderer {
                 pass.set_index_buffer(p.ib.slice(..), wgpu::IndexFormat::Uint32);
                 pass.draw_indexed(0..p.count, 0, 0..1);
             }
+            if !cards.is_empty() {
+                pass.set_pipeline(&self.cloud);
+                pass.set_bind_group(1, &self.cloud_bind, &[]);
+                pass.set_vertex_buffer(0, self.cards.slice(..));
+                pass.draw(0..4, 0..cards.len() as u32);
+            }
         }
         self.queue.submit([enc.finish()]);
     }
@@ -418,7 +517,7 @@ fn targets(device: &wgpu::Device, format: wgpu::TextureFormat, msaa: u32, w: u32
 
 /// --shot: one 2560×1080 frame (the wall's mode) to a PNG, no window.
 fn shot(a: &Args, path: &str) {
-    let scene = Scene::load(a);
+    let mut scene = Scene::load(a);
     let inst = instance(None);
     let (_adapter, device, queue) = pollster::block_on(adapter_device(&inst, None));
     let (w, h) = (2560u32, 1080u32);
@@ -434,7 +533,8 @@ fn shot(a: &Args, path: &str) {
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
         view_formats: &[],
     });
-    r.draw(&out.create_view(&Default::default()), &scene.frame(a.sec, w as f32 / h as f32));
+    let f = scene.frame(a.sec, w as f32 / h as f32);
+    r.draw(&out.create_view(&Default::default()), &f, scene.cards(a.sec, f.eye));
     let buf = r.device.create_buffer(&wgpu::BufferDescriptor { label: None, size: (w * h * 4) as u64, usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ, mapped_at_creation: false });
     let mut enc = r.device.create_command_encoder(&Default::default());
     // 2560 × 4 bytes is a multiple of 256, so rows need no padding.
@@ -502,16 +602,18 @@ impl ApplicationHandler for App {
         surface.configure(&device, &config);
         let info = adapter.get_info();
         let aniso = if adapter.get_downlevel_capabilities().flags.contains(wgpu::DownlevelFlags::ANISOTROPIC_FILTERING) { 4 } else { 1 };
+        let label = format!(
+            "gpu=\"{}\" type={:?} backend={:?} size={}x{} present={:?} msaa={} aniso={} place={} clock={} alt={} weather={} clouds={}({} puffs)",
+            info.name, info.device_type, info.backend, config.width, config.height, config.present_mode, self.args.msaa, aniso,
+            self.args.place, self.args.clock, self.args.alt.map_or("visit".into(), |a| a.to_string()),
+            scene.weather.name, self.args.clouds, scene.clouds.len()
+        );
+        println!("RUN {label}");
+        self.renderer = Some(Renderer::new(device, queue, format, self.args.msaa, &scene, config.width, config.height));
         // The meter starts here, after the ground has loaded: warm-up and run length both count
         // from the first frame, not from a load that takes tens of seconds on a Pi.
         let mut meter = meter::Meter::new(self.args.csv.as_deref());
-        meter.label = format!(
-            "gpu=\"{}\" type={:?} backend={:?} size={}x{} present={:?} msaa={} aniso={} place={} clock={} alt={}",
-            info.name, info.device_type, info.backend, config.width, config.height, config.present_mode, self.args.msaa, aniso,
-            self.args.place, self.args.clock, self.args.alt.map_or("visit".into(), |a| a.to_string())
-        );
-        println!("RUN {}", meter.label);
-        self.renderer = Some(Renderer::new(device, queue, format, self.args.msaa, &scene, config.width, config.height));
+        meter.label = label;
         self.scene = Some(scene);
         self.surface = Some(surface);
         self.config = Some(config);
@@ -537,7 +639,7 @@ impl ApplicationHandler for App {
                 r.resize(s.width, s.height);
             }
             WindowEvent::RedrawRequested => {
-                let (Some(surface), Some(r), Some(scene), Some(cfg), Some(window)) = (&self.surface, &self.renderer, &self.scene, &self.config, &self.window) else { return };
+                let (Some(surface), Some(r), Some(scene), Some(cfg), Some(window)) = (&self.surface, &self.renderer, self.scene.as_mut(), &self.config, &self.window) else { return };
                 let frame = match surface.get_current_texture() {
                     wgpu::CurrentSurfaceTexture::Success(t) | wgpu::CurrentSurfaceTexture::Suboptimal(t) => t,
                     _ => {
@@ -549,7 +651,8 @@ impl ApplicationHandler for App {
                 // CPU ms: from a free swapchain image to submitted work, vsync wait excluded.
                 let cpu = Instant::now();
                 let sec = self.args.sec + self.start.elapsed().as_secs_f64();
-                r.draw(&frame.texture.create_view(&Default::default()), &scene.frame(sec, cfg.width as f32 / cfg.height as f32));
+                let f = scene.frame(sec, cfg.width as f32 / cfg.height as f32);
+                r.draw(&frame.texture.create_view(&Default::default()), &f, scene.cards(sec, f.eye));
                 let cpu_ms = cpu.elapsed().as_secs_f64() * 1000.0;
                 window.pre_present_notify();
                 r.queue.present(frame);

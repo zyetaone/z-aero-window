@@ -1,0 +1,269 @@
+//! aero-3's cloud deck (world/sky/clouds/clouds.ts), ported: the same seeded clusters of puffs
+//! in four tiers, the same wind, wrap, shading and fade, and the same back-to-front re-sort every
+//! 30 frames. aero-3 draws them as one Babylon SpriteManager; this is one instanced draw of
+//! camera-facing cards from the same three-cell sheet, so the GPU sees the same overdraw.
+//! Skipped: lightning (storm.ts); the moon's light joins when the moon does.
+
+use crate::flight::Rng;
+use crate::terrain::drop;
+use crate::weather::{Layout, Weather};
+use std::f64::consts::PI;
+
+const UNDERGLOW: [f64; 3] = [0.07, 0.05, 0.035];
+const NIGHT_FLOOR: [f64; 3] = [0.03, 0.035, 0.05];
+const MOON: [f64; 3] = [0.62, 0.72, 1.0];
+const CITY_SIGMA_M: f64 = 30_000.0;
+/// The sheet's three cells side by side: cloud, cloud-dark, cloud-smoke (aero-3's spriteSheet).
+pub const SHEET: [&[u8]; 3] = [
+    include_bytes!("../../aero-3/src/world/sky/clouds/cloud.webp"),
+    include_bytes!("../../aero-3/src/world/sky/clouds/cloud-dark.webp"),
+    include_bytes!("../../aero-3/src/world/sky/clouds/cloud-smoke.webp"),
+];
+pub const CELL: u32 = 256;
+/// aero-3's SpriteManager capacity.
+pub const MAX: usize = 2500;
+
+struct Tier {
+    r0: f64,
+    rs: f64,
+    s0: f64,
+    ss: f64,
+    n0: u32,
+    ns: u32,
+    lonely: f64,
+    lift: f64,
+    squash: f64,
+    count: f64,
+    cells: &'static [u32],
+}
+
+const TIERS: [Tier; 4] = [
+    // near cumulus passing below the window
+    Tier { r0: 3_000.0, rs: 45_000.0, s0: 1_200.0, ss: 1_400.0, n0: 4, ns: 5, lonely: 0.12, lift: 0.0, squash: 0.6, count: 40.0, cells: &[0, 1] },
+    // big systems out to the horizon
+    Tier { r0: 40_000.0, rs: 180_000.0, s0: 6_000.0, ss: 7_000.0, n0: 6, ns: 7, lonely: 0.05, lift: 300.0, squash: 0.45, count: 45.0, cells: &[0, 1] },
+    // long flat banks on the horizon
+    Tier { r0: 120_000.0, rs: 110_000.0, s0: 10_000.0, ss: 10_000.0, n0: 4, ns: 4, lonely: 0.0, lift: 1_200.0, squash: 0.2, count: 30.0, cells: &[0, 1] },
+    // thin cirrus above the aircraft
+    Tier { r0: 20_000.0, rs: 140_000.0, s0: 9_000.0, ss: 12_000.0, n0: 3, ns: 4, lonely: 0.2, lift: 6_500.0, squash: 0.25, count: 12.0, cells: &[2] },
+];
+const COVER_OF: [usize; 4] = [0, 1, 1, 2];
+
+/// One card for the GPU: centre, roll, size, the sheet's u range (negative width mirrors), colour.
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct Card {
+    pub pos: [f32; 3],
+    pub angle: f32,
+    pub size: [f32; 2],
+    pub u: [f32; 2],
+    pub color: [f32; 4],
+}
+
+struct Puff {
+    x: f64,
+    z: f64,
+    y: f64,
+    alpha: f64,
+    shade: f64,
+    normal: [f64; 3],
+    wrap: f64,
+    w: f64,
+    h: f64,
+    angle: f64,
+    cell: u32,
+    flip: bool,
+}
+
+/// What lights the deck this frame. `to_sun`/`to_moon` are unit vectors; `dark` 0 day, 1 night.
+pub struct Light {
+    pub sec: f64,
+    pub eye: [f64; 3],
+    pub to_sun: [f64; 3],
+    pub dark: f64,
+    pub sun_color: [f64; 3],
+    pub ambient: [f64; 3],
+    pub to_moon: [f64; 3],
+    pub moon_gain: f64,
+    pub city_glow: f64,
+}
+
+pub struct Clouds {
+    puffs: Vec<Puff>,
+    center: (f64, f64),
+    wind: f64,
+    dir: (f64, f64),
+    order: Vec<usize>,
+    frame: u32,
+    pos: Vec<[f64; 3]>,
+}
+
+/// JS Math.round: halves go up, also below zero.
+fn js_round(x: f64) -> f64 {
+    (x + 0.5).floor()
+}
+fn smoothstep(a: f64, b: f64, x: f64) -> f64 {
+    let t = ((x - a) / (b - a)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+fn dot(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+/// Babylon's normalize: a zero vector stays zero.
+fn normalize(v: [f64; 3]) -> [f64; 3] {
+    let l = dot(v, v).sqrt();
+    if l == 0.0 { v } else { [v[0] / l, v[1] / l, v[2] / l] }
+}
+fn wrap(d: f64, w: f64) -> f64 {
+    (((d + w) % (2.0 * w)) + 2.0 * w) % (2.0 * w) - w
+}
+
+impl Clouds {
+    /// createClouds: `center` the pin (scene m), `deck_m` the cloud base (m above sea level),
+    /// `cover` aero-3's `?clouds=`, `ground_at` the curved ground (terrain.groundAt).
+    pub fn new(w: &Weather, center: (f64, f64), deck_m: f64, cover: f64, ground_at: impl Fn(f64, f64) -> f64) -> Clouds {
+        let mut rng = Rng::new(w.seed);
+        let (wx, wz) = (w.wind_dir.cos(), w.wind_dir.sin());
+        let clumps: Vec<f64> = (0..3 + (rng.next() * 3.0).floor() as usize).map(|_| rng.next() * PI * 2.0).collect();
+        let mut puffs = vec![];
+        for (tier, t) in TIERS.iter().enumerate() {
+            let tier_cover = w.cover[COVER_OF[tier]];
+            for _ in 0..js_round(t.count * cover * tier_cover) as usize {
+                let (ox, oz) = spot(&mut rng, w, &clumps, tier, t.r0, t.rs);
+                let (cx, cz) = (center.0 + ox, center.1 + oz);
+                let cy = deck_m + t.lift + (rng.next() - 0.5) * 400.0;
+                let base = (t.s0 + rng.next().powi(2) * t.ss * 1.3) * if tier < TIERS.len() - 1 { w.size } else { 1.0 };
+                let n = if rng.next() < t.lonely { 1 } else { t.n0 + (rng.next() * t.ns as f64).floor() as u32 };
+                let heap = if tier == 0 { w.build } else { 0.0 };
+                let tone = 1.0 - w.grey * (0.15 + 0.3 * rng.next()) - 0.08 * rng.next();
+                for i in 0..n {
+                    let theta = rng.next() * PI * 2.0;
+                    let r = if i == 0 { 0.0 } else { (0.2 + rng.next() * 0.8) * base * 1.6 };
+                    let size = base * if i == 0 { 1.25 } else { 0.85 + rng.next() * 0.55 };
+                    let (x, z) = (cx + theta.cos() * r, cz + theta.sin() * r);
+                    // Keep the card's visible body above the ground, or the terrain cuts it flat.
+                    let lowest = ground_at(x, z) + drop(x, z) + 300.0 + size * t.squash * 0.4;
+                    let rise = if i == 0 { 0.0 } else { (rng.next() - 0.5 + heap * 0.6) * base * (0.35 + heap * 0.5) * t.squash };
+                    let y = lowest.max(cy + rise);
+                    let cell = t.cells[(rng.next() * t.cells.len() as f64).floor() as usize];
+                    let angle = (rng.next() - 0.5) * 0.3;
+                    let flip = rng.next() < 0.5;
+                    let lift = smoothstep(0.0, 1.0, (y - cy + base * 0.1 * t.squash) / (base * 0.2 * t.squash));
+                    puffs.push(Puff {
+                        x,
+                        z,
+                        y,
+                        alpha: 0.26 + rng.next() * 0.28,
+                        shade: (0.84 + 0.14 * lift) * tone,
+                        normal: normalize([x - cx, y - cy, z - cz]),
+                        wrap: t.r0 + t.rs + t.s0 + t.ss,
+                        w: size,
+                        h: size * t.squash,
+                        angle,
+                        cell,
+                        flip,
+                    });
+                }
+            }
+        }
+        puffs.truncate(MAX); // aero-3's manager holds 2500; past it Babylon drops sprites too
+        let order = (0..puffs.len()).collect();
+        Clouds { pos: vec![[0.0; 3]; puffs.len()], puffs, center, wind: w.wind, dir: (wx, wz), order, frame: 0 }
+    }
+
+    pub fn len(&self) -> usize {
+        self.puffs.len()
+    }
+
+    /// clouds.update: this frame's cards, back to front, the faded ones left out.
+    pub fn cards(&mut self, l: &Light, out: &mut Vec<Card>) {
+        out.clear();
+        let shift = l.sec * self.wind;
+        let elevation = l.to_sun[1].clamp(-1.0, 1.0).asin().to_degrees();
+        let mie_gain = (1.0 - l.dark) * if elevation > 0.0 && elevation < 25.0 { 1.4 } else { 0.6 };
+        let (c0, c1) = self.center;
+        for (i, p) in self.puffs.iter().enumerate() {
+            let (dx, dz) = (wrap(p.x - c0 + shift * self.dir.0, p.wrap), wrap(p.z - c1 + shift * self.dir.1, p.wrap));
+            let (x, z) = (c0 + dx, c1 + dz);
+            self.pos[i] = [x, p.y - drop(x, z), z];
+        }
+        // Alpha blending wants back-to-front; the deck drifts slowly, so re-sort now and then.
+        if self.frame.is_multiple_of(30) {
+            let (e, pos) = (l.eye, &self.pos);
+            let d2 = |i: usize| (0..3).map(|k| (pos[i][k] - e[k]).powi(2)).sum::<f64>();
+            self.order.sort_by(|&a, &b| d2(b).total_cmp(&d2(a)));
+        }
+        self.frame += 1;
+        for &i in &self.order {
+            let (p, pos) = (&self.puffs[i], self.pos[i]);
+            let (dx, dz) = (pos[0] - c0, pos[2] - c1);
+            let edge = ((p.wrap - dx.abs().max(dz.abs())) / (0.12 * p.wrap)).min(1.0);
+            let far = (pos[0] - l.eye[0]).hypot(pos[2] - l.eye[2]);
+            let alpha = p.alpha * edge.max(0.0) * (1.0 - smoothstep(190_000.0, 300_000.0, far));
+            if alpha <= 0.01 {
+                continue; // faded at the wrap edge or past 190 km: Babylon skips the draw too
+            }
+            let view = normalize([pos[0] - l.eye[0], pos[1] - l.eye[1], pos[2] - l.eye[2]]);
+            let mie = dot(view, l.to_sun).max(0.0).powi(6) * mie_gain;
+            let sun_side = dot(p.normal, l.to_sun).max(0.0) * (1.0 - l.dark) * 0.35;
+            let lit = p.shade * (0.7 + sun_side + mie * 1.5);
+            // After dusk the moon and the city below take over (clouds.ts nightTerms).
+            let moon_body = 0.55 * l.moon_gain + dot(p.normal, l.to_moon).max(0.0) * l.moon_gain;
+            let city = l.city_glow * (-(dx.hypot(dz) / CITY_SIGMA_M).powi(2)).exp();
+            let ch = |k: usize| {
+                ((l.ambient[k] + l.sun_color[k] * lit) * p.shade + NIGHT_FLOOR[k] + MOON[k] * moon_body * p.shade + UNDERGLOW[k] * city).min(1.0) as f32
+            };
+            let u0 = p.cell as f32 / 3.0;
+            out.push(Card {
+                pos: pos.map(|v| v as f32),
+                angle: p.angle as f32,
+                size: [p.w as f32, p.h as f32],
+                u: if p.flip { [u0 + 1.0 / 3.0, -1.0 / 3.0] } else { [u0, 1.0 / 3.0] },
+                color: [ch(0), ch(1), ch(2), alpha as f32],
+            });
+        }
+    }
+}
+
+/// A cluster's offset from the centre, by today's layout (only the near and mid tiers take it).
+fn spot(rng: &mut Rng, w: &Weather, clumps: &[f64], tier: usize, r0: f64, rs: f64) -> (f64, f64) {
+    let layout = if tier < 2 { w.layout } else { Layout::Scatter };
+    let (wx, wz) = (w.wind_dir.cos(), w.wind_dir.sin());
+    if layout == Layout::Streets {
+        let gap = if tier == 0 { 4_000.0 } else { 18_000.0 };
+        let along = (rng.next() * 2.0 - 1.0) * (r0 + rs);
+        let across = (js_round((rng.next() - 0.5) * 2.0 * ((r0 + rs) / gap)) + (rng.next() - 0.5) * 0.2) * gap;
+        return (along * wx - across * wz, along * wz + across * wx);
+    }
+    let a = match layout {
+        Layout::Front => w.wind_dir + PI / 2.0 + (rng.next() - 0.5) * 1.4,
+        Layout::Clumps => clumps[(rng.next() * clumps.len() as f64).floor() as usize] + (rng.next() - 0.5) * 0.5,
+        _ => rng.next() * PI * 2.0,
+    };
+    let d = r0 + rng.next().sqrt() * rs;
+    (a.cos() * d, a.sin() * d)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::weather::weather_for;
+
+    // createClouds under Bun + NullEngine on aero-3 (ground 500 m, no curve there; the count and
+    // the seeded sizes do not depend on either): the deck aero-3 would draw.
+    #[test]
+    fn deck_matches_aero3() {
+        let ms = 1_790_000_000_000.0;
+        for (place, named, n, first_w, last_w) in [
+            ("hyderabad", Some("scattered"), 823, 3094.436599774633, 15814.490484007538),
+            ("mumbai", Some("storm"), 1357, 1952.0548023884594, 26175.5249319156),
+            ("dubai", None, 646, 1527.1751885871313, 8055.427912851792),
+        ] {
+            let w = weather_for(place, ms, named);
+            let c = Clouds::new(&w, (100.0, -200.0), 500.0 + w.deck_m, 1.0, |x, z| 500.0 - drop(x, z));
+            assert_eq!(c.len(), n, "{place}");
+            assert!((c.puffs[0].w - first_w).abs() < 1e-6 && (c.puffs[n - 1].w - last_w).abs() < 1e-6, "{place}");
+        }
+        assert_eq!(Clouds::new(&weather_for("hyderabad", ms, None), (0.0, 0.0), 2000.0, 0.0, |_, _| 0.0).len(), 0);
+    }
+}

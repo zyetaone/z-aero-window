@@ -7,6 +7,8 @@ struct Frame {
     eye: vec4<f32>,
     sun: vec4<f32>,      // xyz direction, w = night 0..1
     look: vec4<f32>,     // x exposure, y fog distance m, z lamp gain
+    right: vec4<f32>,    // the camera's right and up, world space
+    up: vec4<f32>,
 };
 @group(0) @binding(0) var<uniform> f: Frame;
 
@@ -90,4 +92,30 @@ fn ground_fs(in: GroundOut) -> @location(0) vec4<f32> {
     let fog = 1.0 - exp(-dist / f.look.y);
     c = mix(c, sky(-v), fog * 0.9);
     return vec4(tone(c), 1.0);
+}
+
+// Clouds: aero-3's sprite cards. One instance per puff; four corners as a strip, faced to the
+// camera along its right and up and rolled by the card's angle, as Babylon's sprite shader does.
+@group(1) @binding(5) var sheet: texture_2d<f32>;
+@group(1) @binding(6) var sheet_samp: sampler;
+
+struct CloudOut { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32>, @location(1) color: vec4<f32> };
+
+@vertex
+fn cloud_vs(@builtin(vertex_index) i: u32, @location(0) pos: vec3<f32>, @location(1) angle: f32,
+            @location(2) size: vec2<f32>, @location(3) u: vec2<f32>, @location(4) color: vec4<f32>) -> CloudOut {
+    let corner = vec2(f32(i & 1u), f32(i >> 1u));
+    let c = (corner - 0.5) * size;
+    let s = sin(angle);
+    let k = cos(angle);
+    let off = vec2(c.x * k - c.y * s, c.x * s + c.y * k);
+    let world = pos + f.right.xyz * off.x + f.up.xyz * off.y;
+    return CloudOut(f.view_proj * vec4(world, 1.0), vec2(u.x + corner.x * u.y, 1.0 - corner.y), color);
+}
+
+@fragment
+fn cloud_fs(in: CloudOut) -> @location(0) vec4<f32> {
+    let t = textureSample(sheet, sheet_samp, in.uv);
+    // Babylon's sprite colours are display values; the surface is sRGB, so take them to linear.
+    return vec4(pow(in.color.rgb * t.rgb, vec3(2.2)), in.color.a * t.a);
 }

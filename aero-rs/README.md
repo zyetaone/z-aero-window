@@ -15,17 +15,24 @@ It draws aero-3's ground with the same tiles, grids, sizes and flight:
 - **Earth curvature:** both patches are bent by it.
 - **Flight:** `path.ts`, ported line for line. `cargo test` checks it against aero-3's own numbers.
 - **Night:** `maps.ts` nightGround.
+- **Clouds:** `clouds.ts` and `weather.ts`, ported line for line: the same seeded puffs in four
+  tiers (823 for Hyderabad on a scattered day), wind, wrap, shading and 30-frame back-to-front
+  sort, as one instanced alpha-blended draw from the same sprite sheet. `cargo test` pins the
+  weather and the deck against aero-3 under Bun. `--clouds 0` turns them off, as `?clouds=0` does.
 - **Filtering:** 4× MSAA, mipmaps, vsync, and anisotropic 4× on the imagery only, as aero-3's
   terrain.ts sets it (lights and water at 1×). The `RUN` line prints `aniso=1` if the GPU cannot.
 
-**It does not draw:** clouds, buildings, trees, wing, stars, moon, the cabin, or the Babylon
-atmosphere. **Its number is a ceiling for terrain and sky, not a verdict.** `run.sh aero3`
-turns the matching layers off (`clouds=0&trees=0&wing=0&moon=0&glow=0&frame=0`). aero-3 still
-draws buildings, lamps, stars, its atmosphere and its post chain, which aero-rs does not.
+**It does not draw:** buildings, trees, wing, stars, moon, the cabin, or the Babylon
+atmosphere. **Its number is a ceiling, not a verdict.** `run.sh rust` and `run.sh aero3` turn
+the same layers off (clouds included); `run.sh rustfull` turns aero-rs's clouds on to pair with
+`aero3full`. aero-3 still draws buildings, lamps, stars, its atmosphere and its post chain,
+which aero-rs does not.
 
 | file | reason to change |
 |---|---|
-| `src/flight.rs` | aero-3's flight changed (re-port; the test pins it) |
+| `src/flight.rs` | aero-3's flight or place moods changed (re-port; the test pins it) |
+| `src/weather.rs` | aero-3's weather.ts changed (the test pins it) |
+| `src/clouds.rs` | aero-3's clouds.ts changed (the test pins the deck) |
 | `src/terrain.rs` | which tiles and meshes make the ground |
 | `src/shader.wgsl` | how it looks |
 | `src/meter.rs` | how it is measured (aero-1's fixed meter: 1000 / median period; plus fan and power) |
@@ -54,6 +61,7 @@ bun aero-3/tools/ship-pack.ts <kiosk-user>@<pi>        # the tiles, once
 ssh -t <kiosk-user>@<pi> bash aero-bench-rs/run.sh aero3full --clock 12   # aero-3 as shipped
 ssh -t <kiosk-user>@<pi> bash aero-bench-rs/run.sh aero3     --clock 12   # aero-3, same layers as aero-rs
 ssh -t <kiosk-user>@<pi> bash aero-bench-rs/run.sh rust      --clock 12
+ssh -t <kiosk-user>@<pi> bash aero-bench-rs/run.sh rustfull  --clock 12                 # clouds on: pairs with aero3full
 ssh -t <kiosk-user>@<pi> bash aero-bench-rs/run.sh rust      --clock 12 --uncapped --seconds 360
 ssh -t <kiosk-user>@<pi> bash aero-bench-rs/run.sh aero3     --clock 12 --uncapped --seconds 360
 ```
@@ -75,9 +83,10 @@ ssh -t <kiosk-user>@<pi> bash aero-bench-rs/run.sh aero3     --clock 12 --uncapp
 - **Heat:** each second logs SoC °C, CPU %, fan rpm (Pi 5 active cooler) and board power in W
   (`vcgencmd pmic_read_adc`, the rail sum). A fan holds the temperature down, so with one, heat
   shows as rpm and watts first.
-- **Same flight:** every run pins `--alt 6500` (aero-3's `&alt=`), so both halves fly at the
-  same height over the same place. The orbit's direction still differs, because aero-3 seeds
-  it from the live slot.
+- **Same flight, same sky:** every run pins `--alt 6500` and `--weather scattered` (aero-3's
+  `&alt=` and `&weather=`; unpinned, aero-3 fetches the live sky). The Rust run takes the Pi's
+  clock as `--sec`, so it seeds the visit and the day's clouds as aero-3 would at that minute;
+  two runs 20 minutes apart still fly different visits.
 - **Same meter:** temperature and CPU come from one binary on both halves (`--watch` beside aero-3).
 - **What rendered:** each Rust run prints a `RUN` line and a `SUMMARY` line naming the GPU,
   backend, surface size and present mode. The run refuses a software adapter.
@@ -104,5 +113,8 @@ This visit can **kill** Rust, but it cannot crown it, because aero-rs draws less
 
 - The Bun server handing over `planFlight` and the wall. The scene is pinned by `--place`,
   `--clock` and `--sec` for now.
-- Clouds, buildings, wing and post passes. Add them before reading a win as a verdict.
+- Buildings, city lamps, trees, wing and post passes. Add them before reading a win as a verdict.
+- Lightning in a storm deck, and the moon's light on the clouds (it is 0 until the moon lands;
+  `run.sh aero3` has `moon=0` too). The clouds' sun and ambient are stand-ins for the
+  atmosphere's, so their look is close, not tuned.
 - Ephemeris sun and moon. The sun follows a plain arc from `--clock`.

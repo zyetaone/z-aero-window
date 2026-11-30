@@ -156,7 +156,8 @@ pub struct Ground {
     m_per_merc: f64,
 }
 
-fn drop(x: f64, z: f64) -> f64 {
+/// How far Earth's curve drops a point (x, z) m from the origin below the tangent plane.
+pub fn drop(x: f64, z: f64) -> f64 {
     (x * x + z * z) / (2.0 * EARTH_M)
 }
 
