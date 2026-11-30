@@ -83,7 +83,7 @@ pub fn weather_for(place: &str, ms: f64, named: Option<&str>) -> Weather {
 mod tests {
     use super::*;
 
-    // weatherFor under Bun on aero-3 at ms 1.79e12 (tools: scratch clouds-pin.ts).
+    // weatherFor under Bun on aero-3 at ms 1.79e12 (tools/pin-aero3.ts).
     #[test]
     fn weather_matches_aero3() {
         let ms = 1_790_000_000_000.0;

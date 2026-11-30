@@ -20,6 +20,8 @@ pub const SHEET: [&[u8]; 3] = [
     include_bytes!("../../aero-3/src/world/sky/clouds/cloud-smoke.webp"),
 ];
 pub const CELL: u32 = 256;
+/// Babylon's SpriteManager default epsilon: the inset of each cell's UVs.
+const EPS: f32 = 0.01;
 /// aero-3's SpriteManager capacity.
 pub const MAX: usize = 2500;
 
@@ -213,12 +215,13 @@ impl Clouds {
             let ch = |k: usize| {
                 ((l.ambient[k] + l.sun_color[k] * lit) * p.shade + NIGHT_FLOOR[k] + MOON[k] * moon_body * p.shade + UNDERGLOW[k] * city).min(1.0) as f32
             };
-            let u0 = p.cell as f32 / 3.0;
+            // Babylon insets each cell by its sprite epsilon (0.01), so a card never samples its neighbour.
+            let (u0, du) = ((p.cell as f32 + EPS) / 3.0, (1.0 - 2.0 * EPS) / 3.0);
             out.push(Card {
                 pos: pos.map(|v| v as f32),
                 angle: p.angle as f32,
                 size: [p.w as f32, p.h as f32],
-                u: if p.flip { [u0 + 1.0 / 3.0, -1.0 / 3.0] } else { [u0, 1.0 / 3.0] },
+                u: if p.flip { [u0 + du, -du] } else { [u0, du] },
                 color: [ch(0), ch(1), ch(2), alpha as f32],
             });
         }
@@ -249,7 +252,7 @@ mod tests {
     use super::*;
     use crate::weather::weather_for;
 
-    // createClouds under Bun + NullEngine on aero-3 (ground 500 m, no curve there; the count and
+    // createClouds under Bun + NullEngine on aero-3 (tools/pin-aero3.ts; ground 500 m, no curve there; the count and
     // the seeded sizes do not depend on either): the deck aero-3 would draw.
     #[test]
     fn deck_matches_aero3() {

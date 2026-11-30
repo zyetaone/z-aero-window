@@ -257,9 +257,10 @@ fn instance(display: Option<winit::event_loop::OwnedDisplayHandle>) -> wgpu::Ins
     wgpu::Instance::new(d.with_env())
 }
 
-/// A full mip chain on the CPU (wgpu has no generateMipmap); Babylon mips its textures too.
-fn texture(device: &wgpu::Device, queue: &wgpu::Queue, img: &image::RgbaImage, srgb: bool) -> wgpu::TextureView {
-    let levels = 32 - img.width().max(img.height()).leading_zeros();
+/// A full mip chain on the CPU (wgpu has no generateMipmap), as Babylon mips the ground; `mips`
+/// false for what Babylon loads without (the sprite sheet).
+fn texture(device: &wgpu::Device, queue: &wgpu::Queue, img: &image::RgbaImage, srgb: bool, mips: bool) -> wgpu::TextureView {
+    let levels = if mips { 32 - img.width().max(img.height()).leading_zeros() } else { 1 };
     let tex = device.create_texture(&wgpu::TextureDescriptor {
         label: None,
         size: wgpu::Extent3d { width: img.width(), height: img.height(), depth_or_array_layers: 1 },
@@ -343,7 +344,7 @@ impl Renderer {
         let patches = [&scene.ground.near, &scene.ground.far]
             .iter()
             .map(|p| {
-                let (img, lights, water) = (texture(&device, &queue, &p.imagery, true), texture(&device, &queue, &p.lights, false), texture(&device, &queue, &p.water, false));
+                let (img, lights, water) = (texture(&device, &queue, &p.imagery, true, true), texture(&device, &queue, &p.lights, false, true), texture(&device, &queue, &p.water, false, true));
                 PatchGpu {
                     vb: device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: None, contents: bytemuck::cast_slice(&p.vertices), usage: wgpu::BufferUsages::VERTEX }),
                     ib: device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: None, contents: bytemuck::cast_slice(&p.indices), usage: wgpu::BufferUsages::INDEX }),
@@ -414,13 +415,21 @@ impl Renderer {
                 wgpu::BindGroupLayoutEntry { binding: 6, visibility: wgpu::ShaderStages::FRAGMENT, ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering), count: None },
             ],
         });
-        let sheet_view = texture(&device, &queue, &sheet, false);
+        // Babylon's SpriteManager: Texture(url, noMipmap = true, TRILINEAR), clamped, default anisotropy 4.
+        let sheet_view = texture(&device, &queue, &sheet, false, false);
+        let sheet_samp = device.create_sampler(&wgpu::SamplerDescriptor {
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::MipmapFilterMode::Linear,
+            anisotropy_clamp: 4,
+            ..Default::default()
+        });
         let cloud_bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: None,
             layout: &cloud_layout,
             entries: &[
                 wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(&sheet_view) },
-                wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::Sampler(&sampler) },
+                wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::Sampler(&sheet_samp) },
             ],
         });
         let cloud_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: None, bind_group_layouts: &[Some(&frame_layout), Some(&cloud_layout)], ..Default::default() });

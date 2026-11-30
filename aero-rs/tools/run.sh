@@ -4,6 +4,7 @@
 #   bash aero-bench-rs/run.sh rust      [--place hyderabad] [--clock 12] [--alt 6500] [--weather scattered] [--seconds 600] [--uncapped]
 #   bash aero-bench-rs/run.sh aero3     (same options): aero-3 with the layers `rust` draws (no clouds/trees/wing/moon/glow/frame)
 #   bash aero-bench-rs/run.sh rustfull  (same options): every layer aero-rs has ported (clouds on)
+#   bash aero-bench-rs/run.sh aero3ported (same options): aero-3 with only what aero-rs lacks off: pairs with rustfull
 #   bash aero-bench-rs/run.sh aero3full (same options): aero-3 as the wall shows it, every layer on
 #
 # Same Pi, same place, same hour, same length; one after the other with a cool-down between.
@@ -13,7 +14,7 @@
 # Needs: tools/ship-pack.ts run once (the tiles), and for `aero3` the aero-3 bench kit in ~/aero-bench.
 set -euo pipefail
 KIT="$(cd "$(dirname "$0")" && pwd)"
-MODE="${1:?usage: run.sh rust|rustfull|aero3|aero3full [--place P] [--clock H] [--alt M] [--weather W] [--seconds S] [--uncapped]}"; shift
+MODE="${1:?usage: run.sh rust|rustfull|aero3|aero3ported|aero3full [--place P] [--clock H] [--alt M] [--weather W] [--seconds S] [--uncapped]}"; shift
 # The weather is pinned on both halves: unpinned, aero-3 asks for the live sky and deals a cloud
 # count aero-rs cannot know. `scattered` is cover 1 on every tier, the deck as designed.
 PLACE=hyderabad CLOCK=12 ALT=6500 WEATHER=scattered SECS=600 UNCAPPED=
@@ -30,7 +31,7 @@ while [[ $# -gt 0 ]]; do
 done
 APP="${AERO_DIR:-/opt/aero-window}/aero-3" # ship-pack's layout: ../data and ../aero-2/data resolve from here
 STAMP="$(hostname)-$MODE-$PLACE-h$CLOCK-a$ALT-$WEATHER${UNCAPPED:+-uncapped}-$(date +%Y%m%d-%H%M)"
-[[ "$MODE" =~ ^(rust|rustfull|aero3|aero3full)$ ]] || { echo "mode: rust, rustfull, aero3 or aero3full" >&2; exit 1; }
+[[ "$MODE" =~ ^(rust|rustfull|aero3|aero3ported|aero3full)$ ]] || { echo "mode: rust, rustfull, aero3, aero3ported or aero3full" >&2; exit 1; }
 [[ -d "$APP/../data/tiles/sentinel2" ]] || { echo "no tiles under $APP/..: run aero-3/tools/ship-pack.ts first" >&2; exit 1; }
 # Checked before the kiosk stops. install.sh installs with --no-install-recommends, so neither is
 # certain: winit panics without xkbcommon-x11, and wgpu without libvulkan falls back to GL quietly.
@@ -76,7 +77,9 @@ else
 	READY=
 	for _ in $(seq 1 90); do curl -sf http://127.0.0.1:3300/api/status > /dev/null && { READY=1; break; }; sleep 2; done
 	[[ -n "$READY" ]] || { echo "aero-3 server not ready after 180 s: see $KIT/server.log" >&2; exit 1; }
+	# aero3: the layers `rust` draws. aero3ported: what aero-rs has ported (drop an =0 as each lands).
 	LAYERS='&clouds=0&trees=0&wing=0&moon=0&glow=0&frame=0'
+	[[ "$MODE" == aero3ported ]] && LAYERS='&trees=0&wing=0&moon=0&glow=0&frame=0'
 	[[ "$MODE" == aero3full ]] && LAYERS=''
 	DISPLAY=:0 chromium --kiosk ${UNCAPPED:+--disable-gpu-vsync --disable-frame-rate-limit} --use-gl=angle --use-angle=gles --enable-webgl --ignore-gpu-blocklist \
 		--enable-gpu-rasterization --enable-zero-copy --incognito --no-first-run --noerrdialogs --hide-scrollbars \

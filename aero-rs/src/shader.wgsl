@@ -110,7 +110,7 @@ fn cloud_vs(@builtin(vertex_index) i: u32, @location(0) pos: vec3<f32>, @locatio
     let k = cos(angle);
     let off = vec2(c.x * k - c.y * s, c.x * s + c.y * k);
     let world = pos + f.right.xyz * off.x + f.up.xyz * off.y;
-    return CloudOut(f.view_proj * vec4(world, 1.0), vec2(u.x + corner.x * u.y, 1.0 - corner.y), color);
+    return CloudOut(f.view_proj * vec4(world, 1.0), vec2(u.x + corner.x * u.y, mix(0.99, 0.01, corner.y)), color);
 }
 
 @fragment

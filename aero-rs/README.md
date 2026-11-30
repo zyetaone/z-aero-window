@@ -17,15 +17,16 @@ It draws aero-3's ground with the same tiles, grids, sizes and flight:
 - **Night:** `maps.ts` nightGround.
 - **Clouds:** `clouds.ts` and `weather.ts`, ported line for line: the same seeded puffs in four
   tiers (823 for Hyderabad on a scattered day), wind, wrap, shading and 30-frame back-to-front
-  sort, as one instanced alpha-blended draw from the same sprite sheet. `cargo test` pins the
-  weather and the deck against aero-3 under Bun. `--clouds 0` turns them off, as `?clouds=0` does.
+  sort, as one instanced alpha-blended draw from the same sprite sheet, sampled as Babylon's
+  SpriteManager samples it (no mips, clamped, 4× anisotropic). `cargo test` pins the weather
+  and the deck against aero-3 under Bun; `bun tools/pin-aero3.ts` prints those numbers again. `--clouds 0` turns them off, as `?clouds=0` does.
 - **Filtering:** 4× MSAA, mipmaps, vsync, and anisotropic 4× on the imagery only, as aero-3's
   terrain.ts sets it (lights and water at 1×). The `RUN` line prints `aniso=1` if the GPU cannot.
 
 **It does not draw:** buildings, trees, wing, stars, moon, the cabin, or the Babylon
 atmosphere. **Its number is a ceiling, not a verdict.** `run.sh rust` and `run.sh aero3` turn
-the same layers off (clouds included); `run.sh rustfull` turns aero-rs's clouds on to pair with
-`aero3full`. aero-3 still draws buildings, lamps, stars, its atmosphere and its post chain,
+the same layers off (clouds included); `run.sh rustfull` turns aero-rs's clouds on and pairs with
+`run.sh aero3ported`, which turns off only what aero-rs has not ported. aero-3 still draws buildings, lamps, stars, its atmosphere and its post chain,
 which aero-rs does not.
 
 | file | reason to change |
@@ -61,7 +62,8 @@ bun aero-3/tools/ship-pack.ts <kiosk-user>@<pi>        # the tiles, once
 ssh -t <kiosk-user>@<pi> bash aero-bench-rs/run.sh aero3full --clock 12   # aero-3 as shipped
 ssh -t <kiosk-user>@<pi> bash aero-bench-rs/run.sh aero3     --clock 12   # aero-3, same layers as aero-rs
 ssh -t <kiosk-user>@<pi> bash aero-bench-rs/run.sh rust      --clock 12
-ssh -t <kiosk-user>@<pi> bash aero-bench-rs/run.sh rustfull  --clock 12                 # clouds on: pairs with aero3full
+ssh -t <kiosk-user>@<pi> bash aero-bench-rs/run.sh aero3ported --clock 12               # aero-3, only aero-rs's layers
+ssh -t <kiosk-user>@<pi> bash aero-bench-rs/run.sh rustfull  --clock 12                 # clouds on: pairs with aero3ported
 ssh -t <kiosk-user>@<pi> bash aero-bench-rs/run.sh rust      --clock 12 --uncapped --seconds 360
 ssh -t <kiosk-user>@<pi> bash aero-bench-rs/run.sh aero3     --clock 12 --uncapped --seconds 360
 ```
