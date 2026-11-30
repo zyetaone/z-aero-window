@@ -71,7 +71,7 @@ else
 	LAYERS='&clouds=0&trees=0&wing=0&moon=0&glow=0&frame=0'
 	[[ "$MODE" == aero3full ]] && LAYERS=''
 	DISPLAY=:0 chromium --kiosk ${UNCAPPED:+--disable-gpu-vsync --disable-frame-rate-limit} --use-gl=angle --use-angle=gles --enable-webgl --ignore-gpu-blocklist \
-		--enable-gpu-rasterization --enable-zero-copy --incognito --no-first-run --noerrdialogs \
+		--enable-gpu-rasterization --enable-zero-copy --incognito --no-first-run --noerrdialogs --hide-scrollbars \
 		--disable-session-crashed-bubble \
 		"http://127.0.0.1:3300/?place=$PLACE&clock=$CLOCK&blind=0&hud=0&audio=0&alt=$ALT$LAYERS" \
 		> "$KIT/chromium.log" 2>&1 & BROWSER=$!

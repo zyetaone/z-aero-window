@@ -14,6 +14,7 @@ struct Frame {
 @group(1) @binding(1) var lights: texture_2d<f32>;
 @group(1) @binding(2) var water: texture_2d<f32>;
 @group(1) @binding(3) var samp: sampler;
+@group(1) @binding(4) var aniso: sampler; // imagery only, as aero-3: Babylon's default 4×; lights and water 1×
 
 fn sky(dir: vec3<f32>) -> vec3<f32> {
     let sun = f.sun.xyz;
@@ -66,7 +67,7 @@ fn ground_vs(@location(0) pos: vec3<f32>, @location(1) normal: vec3<f32>, @locat
 fn ground_fs(in: GroundOut) -> @location(0) vec4<f32> {
     let sun = f.sun.xyz;
     let night = f.sun.w;
-    let albedo = textureSample(imagery, samp, in.uv).rgb;
+    let albedo = textureSample(imagery, aniso, in.uv).rgb;
     let lamp = textureSample(lights, samp, in.uv).r;
     let wet = textureSample(water, samp, in.uv).b;
     let n = normalize(in.normal);

@@ -265,6 +265,7 @@ impl Renderer {
                 tex_entry(1),
                 tex_entry(2),
                 wgpu::BindGroupLayoutEntry { binding: 3, visibility: wgpu::ShaderStages::FRAGMENT, ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering), count: None },
+                wgpu::BindGroupLayoutEntry { binding: 4, visibility: wgpu::ShaderStages::FRAGMENT, ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering), count: None },
             ],
         });
         let frame_bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -276,6 +277,16 @@ impl Renderer {
             mag_filter: wgpu::FilterMode::Linear,
             min_filter: wgpu::FilterMode::Linear,
             mipmap_filter: wgpu::MipmapFilterMode::Linear,
+            ..Default::default()
+        });
+        // aero-3 terrain.ts: imagery keeps Babylon's default anisotropy 4, lights and water drop to 1.
+        // Without it aero-rs would skip filtering work aero-3 pays for. wgpu clamps it to 1 where
+        // the adapter lacks ANISOTROPIC_FILTERING; the RUN line says which.
+        let aniso = device.create_sampler(&wgpu::SamplerDescriptor {
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::MipmapFilterMode::Linear,
+            anisotropy_clamp: 4,
             ..Default::default()
         });
         let patches = [&scene.ground.near, &scene.ground.far]
@@ -294,6 +305,7 @@ impl Renderer {
                             wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&lights) },
                             wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&water) },
                             wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::Sampler(&sampler) },
+                            wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::Sampler(&aniso) },
                         ],
                     }),
                 }
@@ -447,7 +459,7 @@ struct App {
     surface: Option<wgpu::Surface<'static>>,
     config: Option<wgpu::SurfaceConfiguration>,
     renderer: Option<Renderer>,
-    meter: meter::Meter,
+    meter: Option<meter::Meter>,
     start: Instant,
 }
 
@@ -489,17 +501,22 @@ impl ApplicationHandler for App {
         };
         surface.configure(&device, &config);
         let info = adapter.get_info();
-        self.meter.label = format!(
-            "gpu=\"{}\" type={:?} backend={:?} size={}x{} present={:?} msaa={} place={} clock={} alt={}",
-            info.name, info.device_type, info.backend, config.width, config.height, config.present_mode, self.args.msaa,
+        let aniso = if adapter.get_downlevel_capabilities().flags.contains(wgpu::DownlevelFlags::ANISOTROPIC_FILTERING) { 4 } else { 1 };
+        // The meter starts here, after the ground has loaded: warm-up and run length both count
+        // from the first frame, not from a load that takes tens of seconds on a Pi.
+        let mut meter = meter::Meter::new(self.args.csv.as_deref());
+        meter.label = format!(
+            "gpu=\"{}\" type={:?} backend={:?} size={}x{} present={:?} msaa={} aniso={} place={} clock={} alt={}",
+            info.name, info.device_type, info.backend, config.width, config.height, config.present_mode, self.args.msaa, aniso,
             self.args.place, self.args.clock, self.args.alt.map_or("visit".into(), |a| a.to_string())
         );
-        println!("RUN {}", self.meter.label);
+        println!("RUN {}", meter.label);
         self.renderer = Some(Renderer::new(device, queue, format, self.args.msaa, &scene, config.width, config.height));
         self.scene = Some(scene);
         self.surface = Some(surface);
         self.config = Some(config);
         self.window = Some(window.clone());
+        self.meter = Some(meter);
         self.start = Instant::now();
         window.request_redraw();
     }
@@ -508,7 +525,9 @@ impl ApplicationHandler for App {
         match event {
             WindowEvent::CloseRequested
             | WindowEvent::KeyboardInput { event: KeyEvent { logical_key: Key::Named(NamedKey::Escape), state: ElementState::Pressed, .. }, .. } => {
-                self.meter.summary();
+                if let Some(m) = self.meter.as_mut() {
+                    m.summary();
+                }
                 el.exit();
             }
             WindowEvent::Resized(s) if s.width > 0 && s.height > 0 => {
@@ -534,9 +553,10 @@ impl ApplicationHandler for App {
                 let cpu_ms = cpu.elapsed().as_secs_f64() * 1000.0;
                 window.pre_present_notify();
                 r.queue.present(frame);
-                self.meter.frame(cpu_ms);
+                let Some(m) = self.meter.as_mut() else { return };
+                m.frame(cpu_ms);
                 if self.args.seconds.is_some_and(|s| self.start.elapsed().as_secs_f64() >= s) {
-                    self.meter.summary();
+                    m.summary();
                     el.exit();
                     return;
                 }
@@ -555,8 +575,7 @@ fn main() {
     if let Some(secs) = a.watch {
         return meter::watch(secs, a.csv.as_deref());
     }
-    let meter = meter::Meter::new(a.csv.as_deref());
     let el = EventLoop::new().expect("event loop");
-    let mut app = App { args: a, scene: None, window: None, surface: None, config: None, renderer: None, meter, start: Instant::now() };
+    let mut app = App { args: a, scene: None, window: None, surface: None, config: None, renderer: None, meter: None, start: Instant::now() };
     el.run_app(&mut app).expect("run");
 }

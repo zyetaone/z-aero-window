@@ -15,7 +15,8 @@ It draws aero-3's ground with the same tiles, grids, sizes and flight:
 - **Earth curvature:** both patches are bent by it.
 - **Flight:** `path.ts`, ported line for line. `cargo test` checks it against aero-3's own numbers.
 - **Night:** `maps.ts` nightGround.
-- **MSAA:** 4×, mipmaps, vsync.
+- **Filtering:** 4× MSAA, mipmaps, vsync, and anisotropic 4× on the imagery only, as aero-3's
+  terrain.ts sets it (lights and water at 1×). The `RUN` line prints `aniso=1` if the GPU cannot.
 
 **It does not draw:** clouds, buildings, trees, wing, stars, moon, the cabin, or the Babylon
 atmosphere. **Its number is a ceiling for terrain and sky, not a verdict.** `run.sh aero3`
@@ -66,7 +67,7 @@ ssh -t <kiosk-user>@<pi> bash aero-bench-rs/run.sh aero3     --clock 12 --uncapp
 - **Night:** repeat with `--clock 21`.
 - **Run length:** 10 minutes each, except the two 6-minute uncapped runs. They turn vsync off,
   so headroom past the 60 Hz cap shows. Without them, a 2× win is impossible once aero3 reaches 30 fps.
-- **Warm-up:** every `SUMMARY` skips the first 180 s (aero-3 builds its scene for a minute or more
+- **Warm-up:** every `SUMMARY` skips the first 180 s (Rust's count starts at its first frame, after the ground loads; aero-3 builds its scene for a minute or more
   on a Pi). The per-second log keeps them. For aero-3's fps, ignore the `/api/status` readings in
   those first 180 s too.
 - **Same pixels:** the aero-3 server starts without the kiosk's `wall.json` and thermal state, so a
