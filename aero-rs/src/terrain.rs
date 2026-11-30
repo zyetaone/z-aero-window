@@ -40,6 +40,7 @@ pub struct Dirs {
     pub terrain: PathBuf,
     pub lights: PathBuf,
     pub buildings: PathBuf,
+    pub roads: PathBuf,
 }
 
 impl Dirs {
@@ -52,6 +53,7 @@ impl Dirs {
             lights: get("LIGHTS_DIR", "../aero-2/data/tiles/viirs"),
             // aero-3's ./data/buildings, reachable from aero-rs/ and from aero-3/ alike.
             buildings: get("BUILDINGS_DIR", "../aero-3/data/buildings"),
+            roads: get("ROADS_DIR", "../data/roads"),
         }
     }
 }
@@ -154,6 +156,7 @@ pub struct Ground {
     near_h: Heights,
     far_h: Heights,
     near_g: Grid,
+    far_g: Grid,
     mx0: f64,
     my0: f64,
     m_per_merc: f64,
@@ -188,6 +191,7 @@ impl Ground {
             near_h,
             far_h,
             near_g: near,
+            far_g: far,
             mx0,
             my0,
             m_per_merc,
@@ -218,6 +222,16 @@ impl Ground {
     /// terrain.ts project: lon, lat to scene metres (x east, z north).
     pub fn project(&self, lon: f64, lat: f64) -> (f64, f64) {
         ((merc_x(lon) - self.mx0) * self.m_per_merc, -(merc_y(lat) - self.my0) * self.m_per_merc)
+    }
+
+    /// terrain.ts sites: the far ring's VIIRS towns, 10 m over the ground, outside the near patch.
+    pub fn sites(&self) -> Vec<[f64; 4]> {
+        let g = self.far_g;
+        let at = |mx: f64, my: f64| {
+            let (x, z) = ((mx - self.mx0) * self.m_per_merc, -(my - self.my0) * self.m_per_merc);
+            [x, self.height_merc(mx, my) - drop(x, z) + 10.0, z]
+        };
+        crate::lamps::light_sites(&self.far.lights, g.z, g.x0, g.y0, |mx, my| self.in_near(mx, my), at)
     }
 
     /// Ground in scene metres under (x, z), curvature included.

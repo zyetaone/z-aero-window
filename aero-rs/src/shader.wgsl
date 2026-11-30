@@ -9,6 +9,7 @@ struct Frame {
     look: vec4<f32>,     // x exposure, y fog distance m, z lamp gain
     right: vec4<f32>,    // the camera's right and up, world space
     up: vec4<f32>,
+    screen: vec4<f32>,   // x, y size px, z wall-clock s of the day, w lamp gain
 };
 @group(0) @binding(0) var<uniform> f: Frame;
 
@@ -168,4 +169,34 @@ fn building_fs(in: BuildingOut) -> @location(0) vec4<f32> {
     let fog = 1.0 - exp(-dist / f.look.y);
     c = mix(c, sky(-to_eye / dist), fog * 0.9);
     return vec4(tone(c), 1.0);
+}
+
+// Lamps: aero-3's lights.ts point cloud. Babylon draws 3 px GL points; here each is a 3 px quad,
+// a soft disc, additive, dimming and reddening with distance and twinkling at its own rate.
+struct LampOut { @builtin(position) pos: vec4<f32>, @location(0) corner: vec2<f32>, @location(1) color: vec3<f32> };
+
+fn lamp_hash(p: vec2<f32>) -> f32 {
+    return fract(sin(dot(p, vec2(12.9898, 78.233))) * 43758.5453);
+}
+
+@vertex
+fn lamp_vs(@builtin(vertex_index) i: u32, @location(0) pos: vec3<f32>, @location(1) color: vec4<f32>) -> LampOut {
+    let corner = vec2(f32(i & 1u), f32(i >> 1u));
+    let clip = f.view_proj * vec4(pos, 1.0);
+    let size = (corner * 2.0 - 1.0) * 3.0 / f.screen.xy * clip.w; // 3 px across, as gl_PointSize = 3
+    let h = lamp_hash(floor(pos.xz));
+    let far = 1.0 / (1.0 + pow(distance(pos, f.eye.xyz) / 18000.0, 2.0));
+    let twinkle = 0.92 + 0.08 * sin(f.screen.z * (0.4 + 1.2 * h) + h * 6.2832);
+    // Haze dims distant lights and reddens them. The group gains (color.a) are all 1, as by default.
+    let hazed = mix(color.rgb * vec3(1.0, 0.72, 0.45), color.rgb, far);
+    return LampOut(vec4(clip.xy + size, clip.zw), corner, hazed * far * twinkle);
+}
+
+@fragment
+fn lamp_fs(in: LampOut) -> @location(0) vec4<f32> {
+    let r = length(in.corner - 0.5) * 2.0;
+    let c = in.color * f.screen.w * 1.7 * (1.0 - smoothstep(0.2, 1.0, r));
+    // ponytail: Babylon adds these as display values; added as linear here they read about as bright
+    // on the dark ground they land on (linearising first would shrink a 0.2 glow to 0.03).
+    return vec4(c, 1.0);
 }

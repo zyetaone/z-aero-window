@@ -74,5 +74,12 @@ console.log(
 		lastRoofLight: b.roofLights.slice(-3)
 	})
 );
+// Street lamps: createLights on Hyderabad's road pack alone (no roofs, windows or far towns), uncapped, flat ground.
+const { createLights } = await import(`${AERO3}src/world/city/lights.ts`);
+const roads = (await Bun.file(`${AERO3}../data/roads/hyderabad.geojson`).json()).features;
+const lamps = createLights(roads, project, () => 0, scene).mesh;
+const lp = lamps.getVerticesData('position')!;
+const lc = lamps.getVerticesData('color')!;
+console.log(JSON.stringify({ roads: roads.length, streetLamps: lamps.getTotalVertices(), first: [...lp.slice(0, 3), ...lc.slice(0, 4)], last: [...lp.slice(-3), ...lc.slice(-4)] }));
 // Babylon's sprite effect fails to load its shader under NullEngine after this; the numbers are already out.
 process.exit(0);

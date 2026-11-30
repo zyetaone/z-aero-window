@@ -10,6 +10,7 @@
 //!   aero-rs --watch 600 [--csv out.csv]               meter only: run it beside aero-3
 
 mod flight;
+mod lamps;
 mod meter;
 mod terrain;
 mod buildings;
@@ -81,6 +82,7 @@ struct FrameUniform {
     /// The camera's right and up, world space: the clouds face the camera along them.
     right: [f32; 4],
     up: [f32; 4],
+    screen: [f32; 4],
 }
 
 /// The scene this run renders: the place, its ground, its flight, its sun.
@@ -95,6 +97,7 @@ struct Scene {
     weather: weather::Weather,
     clouds: clouds::Clouds,
     buildings: Option<buildings::Buildings>,
+    lamps: Vec<lamps::Lamp>,
     cards: Vec<clouds::Card>,
 }
 
@@ -124,6 +127,12 @@ impl Scene {
         if let Some(b) = &buildings {
             eprintln!("aero-rs: {} buildings, {} vertices, {} lit windows, {} roof lights", b.count, b.vertices.len(), b.windows.len(), b.roof_lights.len());
         }
+        // main.ts createLights: street lamps on the road pack, the buildings' roof lights and
+        // windows, the far ring's towns. Uncapped (?caps is off by default).
+        let roads = lamps::read_roads(&dirs.roads.join(format!("{}.geojson", a.place))).unwrap_or_default();
+        let (roofs, windows) = buildings.as_ref().map_or((&[][..], &[][..]), |b| (&b.roof_lights[..], &b.windows[..]));
+        let lamps = lamps::build(&roads, |lo, la| ground.project(lo, la), |x, z| ground.ground_at(x, z), roofs, &ground.sites(), windows);
+        eprintln!("aero-rs: {} roads, {} lamps in all", roads.len(), lamps.len());
         Scene {
             ground,
             track: flight::track_at(a.sec, ground_m, orbit_m),
@@ -135,6 +144,7 @@ impl Scene {
             weather,
             clouds,
             buildings,
+            lamps,
             cards: Vec::with_capacity(clouds::MAX),
         }
     }
@@ -162,7 +172,8 @@ impl Scene {
     }
 
     /// The camera at a wall second: path.ts pose, aircraft then seat, as main.ts composes them.
-    fn frame(&self, sec: f64, aspect: f32) -> FrameUniform {
+    fn frame(&self, sec: f64, w: u32, h: u32) -> FrameUniform {
+        let aspect = w as f32 / h as f32;
         let p = self.track.pose(sec);
         let (x, z) = (self.ground.pin.0 + p.x, self.ground.pin.1 + p.z);
         let floor = self.ground.ground_at(x, z) + 2000.0;
@@ -182,7 +193,16 @@ impl Scene {
             look: [1.6, 60_000.0, 0.45, 0.0],
             right: right.extend(0.0).to_array(),
             up: cam_up.extend(0.0).to_array(),
+            screen: [w as f32, h as f32, sec.rem_euclid(86_400.0) as f32, self.lamp_gain()],
         }
+    }
+
+    /// lighting.ts lampAlpha: the lamps follow the sun's elevation (dark), scaled by today's lights.
+    /// Under 0.002 aero-3 disables the mesh; the draw is skipped then, so by day lamps cost nothing.
+    fn lamp_gain(&self) -> f32 {
+        let elevation = self.sun.y.clamp(-1.0, 1.0).asin().to_degrees() as f64;
+        let dark = 1.0 - smoothstep(-8.0, 2.0, elevation as f32) as f64;
+        (0.22 * self.weather.lights * dark).min(0.999) as f32
     }
 }
 
@@ -232,6 +252,8 @@ struct Renderer {
     cloud_bind: wgpu::BindGroup,
     building: wgpu::RenderPipeline,
     city: Option<PatchGpu>,
+    lamp: wgpu::RenderPipeline,
+    lamps: Option<(wgpu::Buffer, u32)>,
     cards: wgpu::Buffer,
     color: Option<wgpu::TextureView>,
     depth: wgpu::TextureView,
@@ -517,7 +539,19 @@ impl Renderer {
                 }),
             }
         });
-        Renderer { device, queue, format, msaa, uniform, frame_bind, sky, ground, patches, cloud, cloud_bind, building, city, cards, color, depth }
+        // Lamps: one cloud, additive (ALPHA_ONEONE), depth-tested, never writing depth, both faces.
+        let lamp_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: None, bind_group_layouts: &[Some(&frame_layout)], ..Default::default() });
+        let lamp_layout = wgpu::VertexBufferLayout {
+            array_stride: std::mem::size_of::<lamps::Lamp>() as u64,
+            step_mode: wgpu::VertexStepMode::Instance,
+            attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x4],
+        };
+        let add = wgpu::BlendComponent { src_factor: wgpu::BlendFactor::One, dst_factor: wgpu::BlendFactor::One, operation: wgpu::BlendOperation::Add };
+        let lamp = pipeline(&lamp_pl, "lamp_vs", "lamp_fs", &[lamp_layout], false, wgpu::CompareFunction::Greater, Some(wgpu::BlendState { color: add, alpha: add }), wgpu::PrimitiveTopology::TriangleStrip);
+        let lamps = (!scene.lamps.is_empty()).then(|| {
+            (device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: None, contents: bytemuck::cast_slice(&scene.lamps), usage: wgpu::BufferUsages::VERTEX }), scene.lamps.len() as u32)
+        });
+        Renderer { device, queue, format, msaa, uniform, frame_bind, sky, ground, patches, cloud, cloud_bind, building, city, lamp, lamps, cards, color, depth }
     }
 
     fn resize(&mut self, w: u32, h: u32) {
@@ -571,6 +605,12 @@ impl Renderer {
                 pass.set_index_buffer(c.ib.slice(..), wgpu::IndexFormat::Uint32);
                 pass.draw_indexed(0..c.count, 0, 0..1);
             }
+            // main.ts: the lamps mesh is disabled while lampAlpha is at or under 0.002.
+            if let Some((buf, n)) = self.lamps.as_ref().filter(|_| frame.screen[3] > 0.002) {
+                pass.set_pipeline(&self.lamp);
+                pass.set_vertex_buffer(0, buf.slice(..));
+                pass.draw(0..4, 0..*n);
+            }
             if !cards.is_empty() {
                 pass.set_pipeline(&self.cloud);
                 pass.set_bind_group(1, &self.cloud_bind, &[]);
@@ -620,7 +660,7 @@ fn shot(a: &Args, path: &str) {
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
         view_formats: &[],
     });
-    let f = scene.frame(a.sec, w as f32 / h as f32);
+    let f = scene.frame(a.sec, w, h);
     r.draw(&out.create_view(&Default::default()), &f, scene.cards(a.sec, f.eye));
     let buf = r.device.create_buffer(&wgpu::BufferDescriptor { label: None, size: (w * h * 4) as u64, usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ, mapped_at_creation: false });
     let mut enc = r.device.create_command_encoder(&Default::default());
@@ -690,10 +730,10 @@ impl ApplicationHandler for App {
         let info = adapter.get_info();
         let aniso = if adapter.get_downlevel_capabilities().flags.contains(wgpu::DownlevelFlags::ANISOTROPIC_FILTERING) { 4 } else { 1 };
         let label = format!(
-            "gpu=\"{}\" type={:?} backend={:?} size={}x{} present={:?} msaa={} aniso={} place={} clock={} alt={} weather={} clouds={}({} puffs) buildings={}",
+            "gpu=\"{}\" type={:?} backend={:?} size={}x{} present={:?} msaa={} aniso={} place={} clock={} alt={} weather={} clouds={}({} puffs) buildings={} lamps={}",
             info.name, info.device_type, info.backend, config.width, config.height, config.present_mode, self.args.msaa, aniso,
             self.args.place, self.args.clock, self.args.alt.map_or("visit".into(), |a| a.to_string()),
-            scene.weather.name, self.args.clouds, scene.clouds.len(), scene.buildings.as_ref().map_or(0, |b| b.count)
+            scene.weather.name, self.args.clouds, scene.clouds.len(), scene.buildings.as_ref().map_or(0, |b| b.count), scene.lamps.len()
         );
         println!("RUN {label}");
         self.renderer = Some(Renderer::new(device, queue, format, self.args.msaa, &scene, config.width, config.height));
@@ -738,7 +778,7 @@ impl ApplicationHandler for App {
                 // CPU ms: from a free swapchain image to submitted work, vsync wait excluded.
                 let cpu = Instant::now();
                 let sec = self.args.sec + self.start.elapsed().as_secs_f64();
-                let f = scene.frame(sec, cfg.width as f32 / cfg.height as f32);
+                let f = scene.frame(sec, cfg.width, cfg.height);
                 r.draw(&frame.texture.create_view(&Default::default()), &f, scene.cards(sec, f.eye));
                 let cpu_ms = cpu.elapsed().as_secs_f64() * 1000.0;
                 window.pre_present_notify();

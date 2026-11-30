@@ -49,7 +49,7 @@ pub fn mood(id: &str) -> Mood {
 }
 
 /// JS ToInt32 bits of a double: what `^` and `Math.imul` see in math.ts.
-fn bits(x: f64) -> u32 {
+pub fn bits(x: f64) -> u32 {
     x.trunc().rem_euclid(4_294_967_296.0) as u32
 }
 
@@ -80,7 +80,7 @@ impl Rng {
 }
 
 /// math.ts `noise1`: smooth 1D value noise in [0, 1).
-fn noise1(seed: f64, x: f64) -> f64 {
+pub fn noise1(seed: f64, x: f64) -> f64 {
     let i = x.floor();
     let t = x - i;
     let lattice = |k: f64| hash((bits(seed) ^ (bits(k) as i32).wrapping_mul(0x27d4eb2d) as u32) as f64);
