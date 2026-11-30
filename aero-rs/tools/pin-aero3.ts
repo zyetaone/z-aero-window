@@ -8,10 +8,14 @@
 const AERO3 = new URL('../../aero-3/', import.meta.url).pathname;
 const babylon = (m: string) => import(`${AERO3}node_modules/@babylonjs/core/${m}.js`);
 
+// A 2D context that accepts every call: the sprite sheet and the buildings' DynamicTextures draw into it.
+const ctx2d: any = new Proxy({}, { get: (_, k) => (k === 'createRadialGradient' ? () => ({ addColorStop() {} }) : () => {}), set: () => true });
 Object.assign(globalThis, {
 	OffscreenCanvas: class {
+		width = 1;
+		height = 1;
 		getContext() {
-			return { drawImage() {} };
+			return ctx2d;
 		}
 		async convertToBlob() {
 			return new Blob([]);
@@ -48,5 +52,27 @@ for (const [place, named] of [['hyderabad', 'scattered'], ['mumbai', 'storm'], [
 		})
 	);
 }
+// Buildings: createBuildings on Hyderabad's pack, uncapped (the bench never sets ?caps=1), flat ground.
+const { createBuildings } = await import(`${AERO3}src/world/city/buildings.ts`);
+const { gridsFor, mercX, mercY } = await import(`${AERO3}src/world/ground/mercator.ts`);
+const [lat, lon] = [17.4435, 78.3772];
+const { near } = gridsFor(lat, lon);
+const [mx0, my0] = [(near.x0 + near.span / 2) / 2 ** 10, (near.y0 + near.span / 2) / 2 ** 10];
+const mPerMerc = 40_075_017 * Math.cos((lat * Math.PI) / 180);
+const project = (lo: number, la: number): [number, number] => [(mercX(lo) - mx0) * mPerMerc, -(mercY(la) - my0) * mPerMerc];
+const features = (await Bun.file(`${AERO3}data/buildings/hyderabad.geojson`).json()).features;
+const b = createBuildings(features, project, () => 0, scene, null);
+const mesh = b.meshes[0]!;
+console.log(
+	JSON.stringify({
+		buildings: features.length,
+		vertices: mesh.getTotalVertices(),
+		indices: mesh.getTotalIndices(),
+		windows: b.windows.length / 3,
+		roofLights: b.roofLights.length / 3,
+		firstWindow: b.windows.slice(0, 3),
+		lastRoofLight: b.roofLights.slice(-3)
+	})
+);
 // Babylon's sprite effect fails to load its shader under NullEngine after this; the numbers are already out.
 process.exit(0);

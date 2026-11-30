@@ -19,21 +19,29 @@ It draws aero-3's ground with the same tiles, grids, sizes and flight:
   tiers (823 for Hyderabad on a scattered day), wind, wrap, shading and 30-frame back-to-front
   sort, as one instanced alpha-blended draw from the same sprite sheet, sampled as Babylon's
   SpriteManager samples it (no mips, clamped, 4× anisotropic). `cargo test` pins the weather
-  and the deck against aero-3 under Bun; `bun tools/pin-aero3.ts` prints those numbers again. `--clouds 0` turns them off, as `?clouds=0` does.
+  and the deck against aero-3 under Bun; `bun tools/pin-aero3.ts` prints those numbers again.
+  `--clouds 0` turns them off, as `?clouds=0` does.
+- **Buildings:** `buildings.ts`, ported line for line from the same OSM pack (`BUILDINGS_DIR`,
+  default `../aero-3/data/buildings`): one mesh, one draw, both faces, Babylon's vertex layout
+  and its three textures (lit rooms, facade relief, street occlusion). Hyderabad is 40,000
+  buildings, 943,820 vertices and 1,458,876 indices, pinned exactly against aero-3. The shading
+  is lambert, not Babylon's PBR, so per pixel aero-rs does less here. On in every run, because
+  aero-3 has no switch for them; `--buildings 0` is for ablation only.
 - **Filtering:** 4× MSAA, mipmaps, vsync, and anisotropic 4× on the imagery only, as aero-3's
   terrain.ts sets it (lights and water at 1×). The `RUN` line prints `aniso=1` if the GPU cannot.
 
-**It does not draw:** buildings, trees, wing, stars, moon, the cabin, or the Babylon
-atmosphere. **Its number is a ceiling, not a verdict.** `run.sh rust` and `run.sh aero3` turn
+**It does not draw:** street lamps, lit windows and roof lights as points, trees, wing, stars,
+moon, the cabin, or the Babylon atmosphere. **Its number is a ceiling, not a verdict.** `run.sh rust` and `run.sh aero3` turn
 the same layers off (clouds included); `run.sh rustfull` turns aero-rs's clouds on and pairs with
 `run.sh aero3ported`, which turns off only what aero-rs has not ported. aero-3 still draws buildings, lamps, stars, its atmosphere and its post chain,
-which aero-rs does not.
+which aero-rs does not. Both halves draw buildings.
 
 | file | reason to change |
 |---|---|
 | `src/flight.rs` | aero-3's flight or place moods changed (re-port; the test pins it) |
 | `src/weather.rs` | aero-3's weather.ts changed (the test pins it) |
 | `src/clouds.rs` | aero-3's clouds.ts changed (the test pins the deck) |
+| `src/buildings.rs` | aero-3's buildings.ts changed (the test pins the mesh) |
 | `src/terrain.rs` | which tiles and meshes make the ground |
 | `src/shader.wgsl` | how it looks |
 | `src/meter.rs` | how it is measured (aero-1's fixed meter: 1000 / median period; plus fan and power) |
@@ -115,7 +123,7 @@ This visit can **kill** Rust, but it cannot crown it, because aero-rs draws less
 
 - The Bun server handing over `planFlight` and the wall. The scene is pinned by `--place`,
   `--clock` and `--sec` for now.
-- Buildings, city lamps, trees, wing and post passes. Add them before reading a win as a verdict.
+- City lamps (street lamps, lit windows, roof lights, far towns), trees, wing and post passes. Add them before reading a win as a verdict.
 - Lightning in a storm deck, and the moon's light on the clouds (it is 0 until the moon lands;
   `run.sh aero3` has `moon=0` too). The clouds' sun and ambient are stand-ins for the
   atmosphere's, so their look is close, not tuned.

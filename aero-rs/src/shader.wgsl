@@ -33,6 +33,11 @@ fn sky(dir: vec3<f32>) -> vec3<f32> {
     return c;
 }
 
+// The sun's colour on a lit surface: white high, orange low.
+fn sun_color(sun: vec3<f32>) -> vec3<f32> {
+    return mix(vec3(1.0, 0.96, 0.9), vec3(1.0, 0.55, 0.3), pow(1.0 - max(sun.y, 0.0), 4.0));
+}
+
 fn tone(c: vec3<f32>) -> vec3<f32> {
     return 1.0 - exp(-c * f.look.x);
 }
@@ -78,7 +83,7 @@ fn ground_fs(in: GroundOut) -> @location(0) vec4<f32> {
     let v = to_eye / dist;
 
     let ndl = max(dot(n, sun), 0.0);
-    let sun_col = mix(vec3(1.0, 0.96, 0.9), vec3(1.0, 0.55, 0.3), pow(1.0 - max(sun.y, 0.0), 4.0));
+    let sun_col = sun_color(sun);
     var c = albedo * (ndl * sun_col * 1.5 + vec3(0.32, 0.38, 0.48) * 0.5) * (1.0 - night);
     c += sun_col * pow(max(dot(reflect(-sun, n), v), 0.0), 120.0) * wet * 2.0 * (1.0 - night);
     // Night: aero-3's nightGround (maps.ts), in the shader instead of baked at boot. Raw VIIRS
@@ -118,4 +123,49 @@ fn cloud_fs(in: CloudOut) -> @location(0) vec4<f32> {
     let t = textureSample(sheet, sheet_samp, in.uv);
     // Babylon's sprite colours are display values; the surface is sRGB, so take them to linear.
     return vec4(pow(in.color.rgb * t.rgb, vec3(2.2)), in.color.a * t.a);
+}
+
+// Buildings: aero-3's white model city (buildings.ts). Babylon draws them with a PBR material;
+// this is lambert with the same textures: the facade relief bends the normal, the occlusion ramp
+// darkens each wall toward the street, and at night the lit rooms glow.
+@group(1) @binding(7) var rooms: texture_2d<f32>;
+@group(1) @binding(8) var relief: texture_2d<f32>;
+@group(1) @binding(9) var ao_ramp: texture_2d<f32>;
+@group(1) @binding(10) var wrap_samp: sampler;
+@group(1) @binding(11) var clamp_samp: sampler;
+
+struct BuildingOut {
+    @builtin(position) pos: vec4<f32>,
+    @location(0) world: vec3<f32>,
+    @location(1) normal: vec3<f32>,
+    @location(2) uv: vec2<f32>,
+    @location(3) uv2: vec2<f32>,
+    @location(4) color: vec4<f32>,
+};
+
+@vertex
+fn building_vs(@location(0) pos: vec3<f32>, @location(1) normal: vec3<f32>, @location(2) uv: vec2<f32>,
+               @location(3) uv2: vec2<f32>, @location(4) color: vec4<f32>) -> BuildingOut {
+    return BuildingOut(f.view_proj * vec4(pos, 1.0), pos, normal, uv, uv2, color);
+}
+
+@fragment
+fn building_fs(in: BuildingOut) -> @location(0) vec4<f32> {
+    let sun = f.sun.xyz;
+    let night = f.sun.w;
+    let n0 = normalize(in.normal);
+    // The relief's tangent frame: along the wall and up it; a roof takes x and z.
+    let t = select(normalize(cross(vec3(0.0, 1.0, 0.0), n0)), vec3(1.0, 0.0, 0.0), abs(n0.y) > 0.9);
+    let m = textureSample(relief, wrap_samp, in.uv).xyz * 2.0 - 1.0;
+    let n = normalize(mix(n0, normalize(t * m.x + cross(n0, t) * m.y + n0 * m.z), 0.8));
+    let occl = textureSample(ao_ramp, clamp_samp, in.uv2).r;
+    let to_eye = f.eye.xyz - in.world;
+    let dist = length(to_eye);
+    let albedo = 0.8 * in.color.rgb;
+    var c = albedo * (max(dot(n, sun), 0.0) * sun_color(sun) * 1.5 + vec3(0.32, 0.38, 0.48) * 0.5) * occl * (1.0 - night);
+    c += textureSample(rooms, wrap_samp, in.uv).rgb * f.look.z * night;
+    c += albedo * vec3(0.05, 0.06, 0.09) * 0.25 * night;
+    let fog = 1.0 - exp(-dist / f.look.y);
+    c = mix(c, sky(-to_eye / dist), fog * 0.9);
+    return vec4(tone(c), 1.0);
 }

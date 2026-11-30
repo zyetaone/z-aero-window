@@ -39,6 +39,7 @@ pub struct Dirs {
     pub imagery: PathBuf,
     pub terrain: PathBuf,
     pub lights: PathBuf,
+    pub buildings: PathBuf,
 }
 
 impl Dirs {
@@ -49,6 +50,8 @@ impl Dirs {
             imagery: get("IMAGERY_DIR", "../data/tiles/sentinel2"),
             terrain: get("TERRAIN_DIR", "../aero-2/data/tiles/terrarium"),
             lights: get("LIGHTS_DIR", "../aero-2/data/tiles/viirs"),
+            // aero-3's ./data/buildings, reachable from aero-rs/ and from aero-3/ alike.
+            buildings: get("BUILDINGS_DIR", "../aero-3/data/buildings"),
         }
     }
 }
@@ -210,6 +213,11 @@ impl Ground {
     }
     fn height_merc(&self, mx: f64, my: f64) -> f64 {
         if self.on_near(mx, my) { self.near_h.at(mx, my) } else { self.far_h.at(mx, my) }
+    }
+
+    /// terrain.ts project: lon, lat to scene metres (x east, z north).
+    pub fn project(&self, lon: f64, lat: f64) -> (f64, f64) {
+        ((merc_x(lon) - self.mx0) * self.m_per_merc, -(merc_y(lat) - self.my0) * self.m_per_merc)
     }
 
     /// Ground in scene metres under (x, z), curvature included.

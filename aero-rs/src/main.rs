@@ -5,12 +5,14 @@
 //!   aero-rs [--place hyderabad] [--clock 12] [--alt 6500] [--sec <unix s>] [--windowed]
 //!           [--aa 0] [--novsync] [--seconds 600] [--csv out.csv]   window (Mac: Metal, Pi: Vulkan/GL)
 //!           [--weather scattered] [--clouds 1]       aero-3's ?weather= and ?clouds= (0: no clouds)
+//!           [--buildings 0]                          ablation only: aero-3 has no switch for them
 //!   aero-rs --shot out.png [--place ..] [--clock ..]  one 2560×1080 frame, no window
 //!   aero-rs --watch 600 [--csv out.csv]               meter only: run it beside aero-3
 
 mod flight;
 mod meter;
 mod terrain;
+mod buildings;
 mod clouds;
 mod weather;
 
@@ -41,6 +43,7 @@ struct Args {
     watch: Option<f64>,
     weather: Option<String>,
     clouds: f64,
+    buildings: bool,
 }
 
 fn args() -> Args {
@@ -63,6 +66,7 @@ fn args() -> Args {
         watch: num("--watch"),
         weather: get("--weather"),
         clouds: num("--clouds").unwrap_or(1.0),
+        buildings: num("--buildings") != Some(0.0),
     }
 }
 
@@ -90,6 +94,7 @@ struct Scene {
     night: f32,
     weather: weather::Weather,
     clouds: clouds::Clouds,
+    buildings: Option<buildings::Buildings>,
     cards: Vec<clouds::Card>,
 }
 
@@ -97,7 +102,8 @@ impl Scene {
     fn load(a: &Args) -> Scene {
         let (lat, lon, ground_m, orbit_m) = flight::place(&a.place).unwrap_or_else(|| panic!("unknown --place {}", a.place));
         let t = Instant::now();
-        let ground = terrain::Ground::load(&terrain::Dirs::from_env(), lat, lon);
+        let dirs = terrain::Dirs::from_env();
+        let ground = terrain::Ground::load(&dirs, lat, lon);
         eprintln!("aero-rs: {} ground loaded in {:.1}s", a.place, t.elapsed().as_secs_f64());
         // ponytail: sun from the solar hour on a plain arc, not aero-3's ephemeris.
         let ang = ((a.clock - 6.0) / 12.0 * std::f64::consts::PI) as f32;
@@ -109,6 +115,15 @@ impl Scene {
         let deck = ground_m + weather.deck_m;
         let clouds = clouds::Clouds::new(&weather, ground.pin, deck, a.clouds, |x, z| ground.ground_at(x, z));
         eprintln!("aero-rs: weather {} ({:?}), {} cloud puffs", weather.name, weather.layout, clouds.len());
+        // main.ts loadBuildings: the place's pack if it has one, uncapped (?caps is off by default).
+        let buildings = a
+            .buildings
+            .then(|| buildings::read(&dirs.buildings.join(format!("{}.geojson", a.place))))
+            .flatten()
+            .map(|f| buildings::build(&f, |lo, la| ground.project(lo, la), |x, z| ground.ground_at(x, z)));
+        if let Some(b) = &buildings {
+            eprintln!("aero-rs: {} buildings, {} vertices, {} lit windows, {} roof lights", b.count, b.vertices.len(), b.windows.len(), b.roof_lights.len());
+        }
         Scene {
             ground,
             track: flight::track_at(a.sec, ground_m, orbit_m),
@@ -119,6 +134,7 @@ impl Scene {
             night,
             weather,
             clouds,
+            buildings,
             cards: Vec::with_capacity(clouds::MAX),
         }
     }
@@ -214,6 +230,8 @@ struct Renderer {
     patches: Vec<PatchGpu>,
     cloud: wgpu::RenderPipeline,
     cloud_bind: wgpu::BindGroup,
+    building: wgpu::RenderPipeline,
+    city: Option<PatchGpu>,
     cards: wgpu::Buffer,
     color: Option<wgpu::TextureView>,
     depth: wgpu::TextureView,
@@ -446,7 +464,60 @@ impl Renderer {
             mapped_at_creation: false,
         });
         let (color, depth) = targets(&device, format, msaa, w, h);
-        Renderer { device, queue, format, msaa, uniform, frame_bind, sky, ground, patches, cloud, cloud_bind, cards, color, depth }
+        // Buildings: one mesh, one draw (aero-3's single Mesh), both faces (backFaceCulling false),
+        // in the opaque pass after the ground. Babylon's textures keep their default anisotropy 4:
+        // lit rooms and relief mipped and repeating, the occlusion ramp unmipped and clamped.
+        let city_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: None,
+            entries: &[
+                tex_entry(7),
+                tex_entry(8),
+                tex_entry(9),
+                wgpu::BindGroupLayoutEntry { binding: 10, visibility: wgpu::ShaderStages::FRAGMENT, ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering), count: None },
+                wgpu::BindGroupLayoutEntry { binding: 11, visibility: wgpu::ShaderStages::FRAGMENT, ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering), count: None },
+            ],
+        });
+        let city_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: None, bind_group_layouts: &[Some(&frame_layout), Some(&city_layout)], ..Default::default() });
+        let building_vertex = wgpu::VertexBufferLayout {
+            array_stride: std::mem::size_of::<buildings::Vertex>() as u64,
+            step_mode: wgpu::VertexStepMode::Vertex,
+            attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32x2, 3 => Float32x2, 4 => Float32x4],
+        };
+        let building = pipeline(&city_pl, "building_vs", "building_fs", &[building_vertex], true, wgpu::CompareFunction::Greater, None, tri);
+        let city = scene.buildings.as_ref().filter(|b| !b.indices.is_empty()).map(|b| {
+            let wrap = device.create_sampler(&wgpu::SamplerDescriptor {
+                address_mode_u: wgpu::AddressMode::Repeat,
+                address_mode_v: wgpu::AddressMode::Repeat,
+                mag_filter: wgpu::FilterMode::Linear,
+                min_filter: wgpu::FilterMode::Linear,
+                mipmap_filter: wgpu::MipmapFilterMode::Linear,
+                anisotropy_clamp: 4,
+                ..Default::default()
+            });
+            let clamp = device.create_sampler(&wgpu::SamplerDescriptor { mag_filter: wgpu::FilterMode::Linear, min_filter: wgpu::FilterMode::Linear, anisotropy_clamp: 1, ..Default::default() });
+            let (rooms, relief, ao) = (
+                texture(&device, &queue, &buildings::lit_rooms(), true, true),
+                texture(&device, &queue, &buildings::facade_relief(), false, true),
+                texture(&device, &queue, &buildings::occlusion(), false, false),
+            );
+            PatchGpu {
+                vb: device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: None, contents: bytemuck::cast_slice(&b.vertices), usage: wgpu::BufferUsages::VERTEX }),
+                ib: device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: None, contents: bytemuck::cast_slice(&b.indices), usage: wgpu::BufferUsages::INDEX }),
+                count: b.indices.len() as u32,
+                bind: device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: None,
+                    layout: &city_layout,
+                    entries: &[
+                        wgpu::BindGroupEntry { binding: 7, resource: wgpu::BindingResource::TextureView(&rooms) },
+                        wgpu::BindGroupEntry { binding: 8, resource: wgpu::BindingResource::TextureView(&relief) },
+                        wgpu::BindGroupEntry { binding: 9, resource: wgpu::BindingResource::TextureView(&ao) },
+                        wgpu::BindGroupEntry { binding: 10, resource: wgpu::BindingResource::Sampler(&wrap) },
+                        wgpu::BindGroupEntry { binding: 11, resource: wgpu::BindingResource::Sampler(&clamp) },
+                    ],
+                }),
+            }
+        });
+        Renderer { device, queue, format, msaa, uniform, frame_bind, sky, ground, patches, cloud, cloud_bind, building, city, cards, color, depth }
     }
 
     fn resize(&mut self, w: u32, h: u32) {
@@ -492,6 +563,13 @@ impl Renderer {
                 pass.set_vertex_buffer(0, p.vb.slice(..));
                 pass.set_index_buffer(p.ib.slice(..), wgpu::IndexFormat::Uint32);
                 pass.draw_indexed(0..p.count, 0, 0..1);
+            }
+            if let Some(c) = &self.city {
+                pass.set_pipeline(&self.building);
+                pass.set_bind_group(1, &c.bind, &[]);
+                pass.set_vertex_buffer(0, c.vb.slice(..));
+                pass.set_index_buffer(c.ib.slice(..), wgpu::IndexFormat::Uint32);
+                pass.draw_indexed(0..c.count, 0, 0..1);
             }
             if !cards.is_empty() {
                 pass.set_pipeline(&self.cloud);
@@ -612,10 +690,10 @@ impl ApplicationHandler for App {
         let info = adapter.get_info();
         let aniso = if adapter.get_downlevel_capabilities().flags.contains(wgpu::DownlevelFlags::ANISOTROPIC_FILTERING) { 4 } else { 1 };
         let label = format!(
-            "gpu=\"{}\" type={:?} backend={:?} size={}x{} present={:?} msaa={} aniso={} place={} clock={} alt={} weather={} clouds={}({} puffs)",
+            "gpu=\"{}\" type={:?} backend={:?} size={}x{} present={:?} msaa={} aniso={} place={} clock={} alt={} weather={} clouds={}({} puffs) buildings={}",
             info.name, info.device_type, info.backend, config.width, config.height, config.present_mode, self.args.msaa, aniso,
             self.args.place, self.args.clock, self.args.alt.map_or("visit".into(), |a| a.to_string()),
-            scene.weather.name, self.args.clouds, scene.clouds.len()
+            scene.weather.name, self.args.clouds, scene.clouds.len(), scene.buildings.as_ref().map_or(0, |b| b.count)
         );
         println!("RUN {label}");
         self.renderer = Some(Renderer::new(device, queue, format, self.args.msaa, &scene, config.width, config.height));

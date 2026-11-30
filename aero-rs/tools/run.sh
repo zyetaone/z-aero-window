@@ -60,7 +60,8 @@ echo "start $(vcgencmd measure_temp 2>/dev/null || true) $(vcgencmd get_throttle
 cd "$APP"
 
 if [[ "$MODE" == rust* ]]; then
-	# `rust` draws what `aero3` draws (its clouds off, as aero3's are); `rustfull` every ported layer.
+	# `rust` draws what `aero3` draws (clouds off, as aero3's are; buildings on, as aero-3 cannot turn
+	# them off); `rustfull` every ported layer.
 	# --sec now: aero-3 plans from the wall clock, so the day's cloud seed and the visit's flight match it.
 	LAYERS=(--clouds 0)
 	[[ "$MODE" == rustfull ]] && LAYERS=()
