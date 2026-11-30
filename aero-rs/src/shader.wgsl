@@ -10,6 +10,7 @@ struct Frame {
     right: vec4<f32>,    // the camera's right and up, world space
     up: vec4<f32>,
     screen: vec4<f32>,   // x, y size px, z wall-clock s of the day, w lamp gain
+    sky: vec4<f32>,      // x latitude rad, y local sidereal rad, z stars' gain, w haze gain
 };
 @group(0) @binding(0) var<uniform> f: Frame;
 
@@ -199,4 +200,49 @@ fn lamp_fs(in: LampOut) -> @location(0) vec4<f32> {
     // ponytail: Babylon adds these as display values; added as linear here they read about as bright
     // on the dark ground they land on (linearising first would shrink a 0.2 glow to 0.03).
     return vec4(c, 1.0);
+}
+
+// ---- Stars: stars.ts updateParticle, equatorial to east/up/north by the hour angle, 800 km out ----
+struct StarOut {
+    @builtin(position) pos: vec4<f32>,
+    @location(0) color: vec3<f32>,
+};
+
+@vertex
+fn star_vs(@builtin(vertex_index) i: u32, @location(0) ra_dec: vec2<f32>, @location(1) color: vec3<f32>) -> StarOut {
+    let h = f.sky.y - ra_dec.x;
+    let d = ra_dec.y;
+    let lat = f.sky.x;
+    let east = -cos(d) * sin(h);
+    let north = sin(d) * cos(lat) - cos(d) * cos(h) * sin(lat);
+    let up = sin(d) * sin(lat) + cos(d) * cos(h) * cos(lat);
+    let clip = f.view_proj * vec4(f.eye.xyz + vec3(east, up, north) * 800000.0, 1.0);
+    let corner = vec2(f32(i & 1u), f32(i >> 1u)) * 2.0 - 1.0;
+    return StarOut(vec4(clip.xy + corner * 2.0 / f.screen.xy * clip.w, clip.zw), color * f.sky.z); // 2 px, as pointSize 2
+}
+
+@fragment
+fn star_fs(in: StarOut) -> @location(0) vec4<f32> {
+    // Babylon adds display values; linearised, so over the dark sky they land as aero-3's.
+    return vec4(pow(in.color, vec3(2.2)), 1.0);
+}
+
+// ---- City haze: haze.ts, an emissive texture at its level, added (ALPHA_ONEONE) ----
+@group(1) @binding(12) var haze_map: texture_2d<f32>;
+@group(1) @binding(13) var haze_samp: sampler;
+
+struct HazeOut {
+    @builtin(position) pos: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+};
+
+@vertex
+fn haze_vs(@location(0) pos: vec3<f32>, @location(1) uv: vec2<f32>) -> HazeOut {
+    return HazeOut(f.view_proj * vec4(pos, 1.0), uv);
+}
+
+@fragment
+fn haze_fs(in: HazeOut) -> @location(0) vec4<f32> {
+    // Linearised, unlike the lamps' 3 px dots: a whole sheet added as display values read ~3x too bright.
+    return vec4(pow(textureSample(haze_map, haze_samp, in.uv).rgb * f.sky.w, vec3(2.2)), 1.0);
 }

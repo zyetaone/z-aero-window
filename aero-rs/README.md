@@ -34,14 +34,22 @@ It draws aero-3's ground with the same tiles, grids, sizes and flight:
   street lamps are pinned exactly against aero-3 (the far towns are not pinned: aero-3 reads
   them off a canvas Bun cannot decode). wgpu points are 1 px, so each is a 3 px instanced quad.
   Skipped by day, as aero-3 disables the mesh under a lamp gain of 0.002. Always on, as in aero-3.
+- **Stars:** `stars.ts`: the Yale Bright Star Catalog (read from aero-3's own copy) and 9,000
+  Milky Way grains, 17,404 additive 2 px squares 800 km out, turned by sidereal time for the
+  `--clock` on the `--sec` date, held for the run. Position and colour are pinned against aero-3.
+  Out from a sun of -4° down, skipped above it, as aero-3 disables them under a gain of 0.01.
+- **City haze:** `haze.ts` with `maps.ts` lightDome: one additive 48×48 sheet 450 m over the
+  near patch, its VIIRS blurred into a dome and broken by fbm, at aero-3's gain (0.12 × the
+  day's haze × dark). The blur is bilinear resizes, not a canvas's, so the dome is not pinned.
+  Skipped by day, as aero-3 disables it under 0.002. Neither has a switch in aero-3.
 - **Filtering:** 4× MSAA, mipmaps, vsync, and anisotropic 4× on the imagery only, as aero-3's
   terrain.ts sets it (lights and water at 1×). The `RUN` line prints `aniso=1` if the GPU cannot.
 
-**It does not draw:** trees, wing, stars, moon, the bloom (`glow`), roads painted into the
-ground, the cabin, or the Babylon atmosphere. **Its number is a ceiling, not a verdict.** `run.sh rust` and `run.sh aero3` turn
+**It does not draw:** trees, wing, moon, the bloom (`glow`), roads painted into the
+ground, the ground's detail map and sea repaint, the cabin, or the Babylon atmosphere. **Its number is a ceiling, not a verdict.** `run.sh rust` and `run.sh aero3` turn
 the same layers off (clouds included); `run.sh rustfull` turns aero-rs's clouds on and pairs with
-`run.sh aero3ported`, which turns off only what aero-rs has not ported. aero-3 still draws buildings, lamps, stars, its atmosphere and its post chain,
-which aero-rs does not. Both halves draw buildings and lamps.
+`run.sh aero3ported`, which turns off only what aero-rs has not ported. aero-3 still draws its atmosphere, its ground detail and its post chain,
+which aero-rs does not. Both halves draw buildings, lamps, stars and the city haze.
 
 | file | reason to change |
 |---|---|
@@ -50,6 +58,8 @@ which aero-rs does not. Both halves draw buildings and lamps.
 | `src/clouds.rs` | aero-3's clouds.ts changed (the test pins the deck) |
 | `src/buildings.rs` | aero-3's buildings.ts changed (the test pins the mesh) |
 | `src/lamps.rs` | aero-3's lights.ts changed (the test pins the street lamps) |
+| `src/stars.rs` | aero-3's stars.ts or its catalogue changed (the test pins the sky) |
+| `src/haze.rs` | aero-3's haze.ts or lightDome changed |
 | `src/terrain.rs` | which tiles and meshes make the ground |
 | `src/shader.wgsl` | how it looks |
 | `src/meter.rs` | how it is measured (aero-1's fixed meter: 1000 / median period; plus fan and power) |
@@ -131,7 +141,8 @@ This visit can **kill** Rust, but it cannot crown it, because aero-rs draws less
 
 - The Bun server handing over `planFlight` and the wall. The scene is pinned by `--place`,
   `--clock` and `--sec` for now.
-- Trees, wing, stars, moon, roads in the ground's day texture, and the post passes (bloom). Add them before reading a win as a verdict.
+- Trees, wing, moon, roads in the ground's day texture, the ground's detail map and sea repaint,
+  and the post passes (bloom). Add them before reading a win as a verdict.
 - Lightning in a storm deck, and the moon's light on the clouds (it is 0 until the moon lands;
   `run.sh aero3` has `moon=0` too). The clouds' sun and ambient are stand-ins for the
   atmosphere's, so their look is close, not tuned.

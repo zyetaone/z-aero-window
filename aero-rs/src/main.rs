@@ -10,8 +10,10 @@
 //!   aero-rs --watch 600 [--csv out.csv]               meter only: run it beside aero-3
 
 mod flight;
+mod haze;
 mod lamps;
 mod meter;
+mod stars;
 mod terrain;
 mod buildings;
 mod clouds;
@@ -83,6 +85,8 @@ struct FrameUniform {
     right: [f32; 4],
     up: [f32; 4],
     screen: [f32; 4],
+    /// x latitude rad, y local sidereal angle rad, z stars' gain, w city haze's gain.
+    sky: [f32; 4],
 }
 
 /// The scene this run renders: the place, its ground, its flight, its sun.
@@ -99,6 +103,10 @@ struct Scene {
     buildings: Option<buildings::Buildings>,
     lamps: Vec<lamps::Lamp>,
     cards: Vec<clouds::Card>,
+    lat: f64,
+    lst: f64,
+    stars: Vec<stars::Star>,
+    haze: (image::RgbaImage, Vec<haze::Vertex>, Vec<u32>),
 }
 
 impl Scene {
@@ -133,6 +141,14 @@ impl Scene {
         let (roofs, windows) = buildings.as_ref().map_or((&[][..], &[][..]), |b| (&b.roof_lights[..], &b.windows[..]));
         let lamps = lamps::build(&roads, |lo, la| ground.project(lo, la), |x, z| ground.ground_at(x, z), roofs, &ground.sites(), windows);
         eprintln!("aero-rs: {} roads, {} lamps in all", roads.len(), lamps.len());
+        // stars.ts: the sky turned to the run's clock on today's date.
+        // ponytail: held for the run (aero-3 turns it once a second, about 2.5 deg over a 10 min run).
+        let sky_ms = ((a.sec / 86_400.0).floor() * 86_400.0 + (a.clock - lon / 15.0) * 3_600.0) * 1000.0;
+        let lst = stars::sidereal_deg(sky_ms, lon) * flight::RAD;
+        let haze = {
+            let (v, i) = haze::sheet(ground.near_size_m(), ground_m);
+            (haze::dome(&ground.near.lights), v, i)
+        };
         Scene {
             ground,
             track: flight::track_at(a.sec, ground_m, orbit_m),
@@ -146,6 +162,10 @@ impl Scene {
             buildings,
             lamps,
             cards: Vec::with_capacity(clouds::MAX),
+            lat: lat * flight::RAD,
+            lst,
+            stars: stars::build(),
+            haze,
         }
     }
 
@@ -194,15 +214,34 @@ impl Scene {
             right: right.extend(0.0).to_array(),
             up: cam_up.extend(0.0).to_array(),
             screen: [w as f32, h as f32, sec.rem_euclid(86_400.0) as f32, self.lamp_gain()],
+            sky: [self.lat as f32, self.lst as f32, self.stars_gain(), self.haze_gain()],
         }
+    }
+
+    fn elevation_deg(&self) -> f32 {
+        self.sun.y.clamp(-1.0, 1.0).asin().to_degrees()
+    }
+
+    /// lighting.ts dark: lamps, glow and haze follow the sun, not the hour.
+    fn dark(&self) -> f64 {
+        1.0 - smoothstep(-8.0, 2.0, self.elevation_deg()) as f64
+    }
+
+    /// lighting.ts stars: out later than the lamps, once the sky itself is dark. Under 0.01 aero-3 disables them.
+    fn stars_gain(&self) -> f32 {
+        1.0 - smoothstep(-14.0, -4.0, self.elevation_deg())
+    }
+
+    /// lighting.ts haze: mix.haze (0.12) x the day's haze x dark. Under 0.002 aero-3 disables the sheet.
+    /// ponytail: aero-3 divides by its exposure, which multiplies the frame back; aero-rs has no exposure.
+    fn haze_gain(&self) -> f32 {
+        (0.12 * self.weather.haze * self.dark()) as f32
     }
 
     /// lighting.ts lampAlpha: the lamps follow the sun's elevation (dark), scaled by today's lights.
     /// Under 0.002 aero-3 disables the mesh; the draw is skipped then, so by day lamps cost nothing.
     fn lamp_gain(&self) -> f32 {
-        let elevation = self.sun.y.clamp(-1.0, 1.0).asin().to_degrees() as f64;
-        let dark = 1.0 - smoothstep(-8.0, 2.0, elevation as f32) as f64;
-        (0.22 * self.weather.lights * dark).min(0.999) as f32
+        (0.22 * self.weather.lights * self.dark()).min(0.999) as f32
     }
 }
 
@@ -254,6 +293,10 @@ struct Renderer {
     city: Option<PatchGpu>,
     lamp: wgpu::RenderPipeline,
     lamps: Option<(wgpu::Buffer, u32)>,
+    star: wgpu::RenderPipeline,
+    stars: (wgpu::Buffer, u32),
+    haze_pipe: wgpu::RenderPipeline,
+    haze: PatchGpu,
     cards: wgpu::Buffer,
     color: Option<wgpu::TextureView>,
     depth: wgpu::TextureView,
@@ -551,7 +594,54 @@ impl Renderer {
         let lamps = (!scene.lamps.is_empty()).then(|| {
             (device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: None, contents: bytemuck::cast_slice(&scene.lamps), usage: wgpu::BufferUsages::VERTEX }), scene.lamps.len() as u32)
         });
-        Renderer { device, queue, format, msaa, uniform, frame_bind, sky, ground, patches, cloud, cloud_bind, building, city, lamp, lamps, cards, color, depth }
+        // Stars: PointsCloudSystem (2 px points), additive, behind the terrain's depth, never writing it.
+        let star_layout = wgpu::VertexBufferLayout {
+            array_stride: std::mem::size_of::<stars::Star>() as u64,
+            step_mode: wgpu::VertexStepMode::Instance,
+            attributes: &wgpu::vertex_attr_array![0 => Float32x2, 1 => Float32x3],
+        };
+        let star = pipeline(&lamp_pl, "star_vs", "star_fs", &[star_layout], false, wgpu::CompareFunction::Greater, Some(wgpu::BlendState { color: add, alpha: add }), wgpu::PrimitiveTopology::TriangleStrip);
+        let stars = (device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: None, contents: bytemuck::cast_slice(&scene.stars), usage: wgpu::BufferUsages::VERTEX }), scene.stars.len() as u32);
+        // Haze: StandardMaterial emissive texture (mipped, trilinear, clamped, anisotropy 4), ALPHA_ONEONE, no depth write.
+        let haze_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: None,
+            entries: &[
+                tex_entry(12),
+                wgpu::BindGroupLayoutEntry { binding: 13, visibility: wgpu::ShaderStages::FRAGMENT, ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering), count: None },
+            ],
+        });
+        let haze_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: None, bind_group_layouts: &[Some(&frame_layout), Some(&haze_layout)], ..Default::default() });
+        let haze_vertex = wgpu::VertexBufferLayout {
+            array_stride: std::mem::size_of::<haze::Vertex>() as u64,
+            step_mode: wgpu::VertexStepMode::Vertex,
+            attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x2],
+        };
+        let haze_pipe = pipeline(&haze_pl, "haze_vs", "haze_fs", &[haze_vertex], false, wgpu::CompareFunction::Greater, Some(wgpu::BlendState { color: add, alpha: add }), tri);
+        let haze = {
+            let (img, v, i) = &scene.haze;
+            let view = texture(&device, &queue, img, false, true);
+            let samp = device.create_sampler(&wgpu::SamplerDescriptor {
+                mag_filter: wgpu::FilterMode::Linear,
+                min_filter: wgpu::FilterMode::Linear,
+                mipmap_filter: wgpu::MipmapFilterMode::Linear,
+                anisotropy_clamp: 4,
+                ..Default::default()
+            });
+            PatchGpu {
+                vb: device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: None, contents: bytemuck::cast_slice(v), usage: wgpu::BufferUsages::VERTEX }),
+                ib: device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: None, contents: bytemuck::cast_slice(i), usage: wgpu::BufferUsages::INDEX }),
+                count: i.len() as u32,
+                bind: device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: None,
+                    layout: &haze_layout,
+                    entries: &[
+                        wgpu::BindGroupEntry { binding: 12, resource: wgpu::BindingResource::TextureView(&view) },
+                        wgpu::BindGroupEntry { binding: 13, resource: wgpu::BindingResource::Sampler(&samp) },
+                    ],
+                }),
+            }
+        };
+        Renderer { device, queue, format, msaa, uniform, frame_bind, sky, ground, patches, cloud, cloud_bind, building, city, lamp, lamps, star, stars, haze_pipe, haze, cards, color, depth }
     }
 
     fn resize(&mut self, w: u32, h: u32) {
@@ -604,6 +694,20 @@ impl Renderer {
                 pass.set_vertex_buffer(0, c.vb.slice(..));
                 pass.set_index_buffer(c.ib.slice(..), wgpu::IndexFormat::Uint32);
                 pass.draw_indexed(0..c.count, 0, 0..1);
+            }
+            // stars.ts: the mesh is disabled while its gain is at or under 0.01.
+            if frame.sky[2] > 0.01 {
+                pass.set_pipeline(&self.star);
+                pass.set_vertex_buffer(0, self.stars.0.slice(..));
+                pass.draw(0..4, 0..self.stars.1);
+            }
+            // haze.ts: the sheet is disabled while its gain is at or under 0.002.
+            if frame.sky[3] > 0.002 {
+                pass.set_pipeline(&self.haze_pipe);
+                pass.set_bind_group(1, &self.haze.bind, &[]);
+                pass.set_vertex_buffer(0, self.haze.vb.slice(..));
+                pass.set_index_buffer(self.haze.ib.slice(..), wgpu::IndexFormat::Uint32);
+                pass.draw_indexed(0..self.haze.count, 0, 0..1);
             }
             // main.ts: the lamps mesh is disabled while lampAlpha is at or under 0.002.
             if let Some((buf, n)) = self.lamps.as_ref().filter(|_| frame.screen[3] > 0.002) {

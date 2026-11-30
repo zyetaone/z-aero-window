@@ -30,22 +30,23 @@ pub struct Mood {
     pub deck_m: f64,
     pub cover: f64,
     pub pitch_deg: f64,
+    pub dust: f64,
 }
 
 pub fn mood(id: &str) -> Mood {
-    let (glow, deck_m, cover, pitch_deg) = match id {
-        "hyderabad" => (1.0, 0.0, 1.0, -2.0),
-        "mumbai" => (1.0, -800.0, 1.2, 1.0),
-        "dubai" => (1.25, -500.0, 0.8, 2.0),
-        "dallas" => (1.0, 0.0, 1.0, -2.0),
-        "phoenix" => (0.9, 800.0, 0.6, -1.0),
-        "las_vegas" => (1.25, 600.0, 0.6, -1.0),
-        "denver" => (1.0, 1200.0, 0.9, 0.0),
-        "chicago_midway" => (1.0, -900.0, 1.15, 1.0),
-        "himalayas" => (0.7, 3000.0, 0.9, -4.0),
-        _ => (1.0, 0.0, 1.0, 0.0),
+    let (glow, deck_m, cover, pitch_deg, dust) = match id {
+        "hyderabad" => (1.0, 0.0, 1.0, -2.0, 0.18),
+        "mumbai" => (1.0, -800.0, 1.2, 1.0, 0.28),
+        "dubai" => (1.25, -500.0, 0.8, 2.0, 0.22),
+        "dallas" => (1.0, 0.0, 1.0, -2.0, 0.15),
+        "phoenix" => (0.9, 800.0, 0.6, -1.0, 0.3),
+        "las_vegas" => (1.25, 600.0, 0.6, -1.0, 0.2),
+        "denver" => (1.0, 1200.0, 0.9, 0.0, 0.05),
+        "chicago_midway" => (1.0, -900.0, 1.15, 1.0, 0.08),
+        "himalayas" => (0.7, 3000.0, 0.9, -4.0, 0.0),
+        _ => (1.0, 0.0, 1.0, 0.0, 0.1),
     };
-    Mood { glow, deck_m, cover, pitch_deg }
+    Mood { glow, deck_m, cover, pitch_deg, dust }
 }
 
 /// JS ToInt32 bits of a double: what `^` and `Math.imul` see in math.ts.
@@ -86,6 +87,27 @@ pub fn noise1(seed: f64, x: f64) -> f64 {
     let lattice = |k: f64| hash((bits(seed) ^ (bits(k) as i32).wrapping_mul(0x27d4eb2d) as u32) as f64);
     let (a, b) = (lattice(i), lattice(i + 1.0));
     a + (b - a) * t * t * (3.0 - 2.0 * t)
+}
+
+/// math.ts `noise2`: smooth 2D value noise in [0, 1) (untiled: period 0).
+pub fn noise2(seed: f64, x: f64, y: f64) -> f64 {
+    let (i, j) = (x.floor(), y.floor());
+    let [u, v] = [x - i, y - j].map(|t| t * t * (3.0 - 2.0 * t));
+    let at = |a: f64, b: f64| hash((bits(seed) ^ bits(a).wrapping_mul(0x27d4eb2d) ^ bits(b).wrapping_mul(0x165667b1)) as f64);
+    let top = at(i, j) + (at(i + 1.0, j) - at(i, j)) * u;
+    let bottom = at(i, j + 1.0) + (at(i + 1.0, j + 1.0) - at(i, j + 1.0)) * u;
+    top + (bottom - top) * v
+}
+
+/// math.ts `fbm`, four octaves, untiled.
+pub fn fbm(seed: f64, x: f64, y: f64) -> f64 {
+    let (mut sum, mut total) = (0.0, 0.0);
+    for o in 0..4 {
+        let (k, w) = (2f64.powi(o), 0.5 / 2f64.powi(o));
+        sum += noise2(seed + o as f64, x * k, y * k) * w;
+        total += w;
+    }
+    sum / total
 }
 
 const SPEED_M_S: f64 = 230.0;

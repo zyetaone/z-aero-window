@@ -81,5 +81,13 @@ const lamps = createLights(roads, project, () => 0, scene).mesh;
 const lp = lamps.getVerticesData('position')!;
 const lc = lamps.getVerticesData('color')!;
 console.log(JSON.stringify({ roads: roads.length, streetLamps: lamps.getTotalVertices(), first: [...lp.slice(0, 3), ...lc.slice(0, 4)], last: [...lp.slice(-3), ...lc.slice(-4)] }));
+// Stars: createStars over Hyderabad, turned to `ms` at full brightness; the first catalogue star and the last galaxy grain.
+const { createStars } = await import(`${AERO3}src/world/sky/stars.ts`);
+const stars = await createStars(scene, camera, lat, lon);
+stars.update(ms, 1);
+const sky = scene.getMeshByName('stars')!;
+const sp = sky.getVerticesData('position')!;
+const sc = sky.getVerticesData('color')!;
+console.log(JSON.stringify({ stars: sky.getTotalVertices(), first: [...sp.slice(0, 3), ...sc.slice(0, 3)], last: [...sp.slice(-3), ...sc.slice(-4, -1)] }));
 // Babylon's sprite effect fails to load its shader under NullEngine after this; the numbers are already out.
 process.exit(0);

@@ -1,7 +1,7 @@
 //! The ground, as aero-3's world/ground/terrain.ts builds it: a near patch (z10, 3×3 tiles,
 //! 256 subdivisions, z12 imagery = 3072 px) and a far ring (z8, 5×5, 160 subdivisions), both
 //! bent by Earth's curvature. Same tiles, same sizes, so the GPU load matches the A/B.
-//! Skipped vs aero-3: roads, the detail map, sea repaint, lamp sites. Scene frame: metres,
+//! Skipped vs aero-3: roads, the detail map, sea repaint. Scene frame: metres,
 //! x east, y up, z north, origin at sea level over the near patch's centre.
 
 use image::RgbaImage;
@@ -217,6 +217,11 @@ impl Ground {
     }
     fn height_merc(&self, mx: f64, my: f64) -> f64 {
         if self.on_near(mx, my) { self.near_h.at(mx, my) } else { self.far_h.at(mx, my) }
+    }
+
+    /// terrain.ts nearSizeM: the near patch's side, m (the patch is centred on the origin).
+    pub fn near_size_m(&self) -> f64 {
+        self.near_g.span as f64 / 2f64.powi(self.near_g.z as i32) * self.m_per_merc
     }
 
     /// terrain.ts project: lon, lat to scene metres (x east, z north).

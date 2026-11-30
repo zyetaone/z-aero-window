@@ -1,6 +1,6 @@
 //! aero-3's weather.ts, ported: today's regime for a place, keyed on the UTC day of the visit's
 //! slot, so every pane (and aero-rs) deals the same sky. Only the fields the ported layers read;
-//! sun, haze, mie and contrast join when the atmosphere does.
+//! sun, mie and contrast join when the atmosphere does.
 
 use crate::flight::{hash, mood};
 use std::f64::consts::PI;
@@ -19,20 +19,21 @@ struct Regime {
     weight: f64,
     cover: [f64; 3],
     size: f64,
+    haze: f64,
     layouts: &'static [Layout],
 }
 
 const ALL: &[Layout] = &[Scatter, Streets, Front, Clumps];
 // In weather.ts's key order: the weighted pick walks them in this order.
 const REGIMES: [Regime; 8] = [
-    Regime { name: "clear", weight: 0.14, cover: [0.1, 0.3, 0.3], size: 1.0, layouts: &[Scatter] },
-    Regime { name: "fair", weight: 0.25, cover: [0.6, 0.8, 0.6], size: 0.9, layouts: ALL },
-    Regime { name: "scattered", weight: 0.21, cover: [1.0, 1.0, 1.0], size: 1.0, layouts: ALL },
-    Regime { name: "towering", weight: 0.1, cover: [1.3, 1.3, 0.5], size: 1.35, layouts: &[Scatter, Front, Clumps] },
-    Regime { name: "cirrus", weight: 0.08, cover: [0.3, 0.6, 2.5], size: 1.0, layouts: &[Scatter, Streets] },
-    Regime { name: "hazy", weight: 0.11, cover: [0.4, 0.5, 0.8], size: 1.0, layouts: &[Scatter] },
-    Regime { name: "overcast", weight: 0.06, cover: [1.5, 1.5, 0.3], size: 1.2, layouts: &[Scatter] },
-    Regime { name: "storm", weight: 0.05, cover: [1.4, 1.5, 0.2], size: 1.3, layouts: &[Front, Clumps] },
+    Regime { name: "clear", weight: 0.14, cover: [0.1, 0.3, 0.3], size: 1.0, haze: 0.7, layouts: &[Scatter] },
+    Regime { name: "fair", weight: 0.25, cover: [0.6, 0.8, 0.6], size: 0.9, haze: 0.9, layouts: ALL },
+    Regime { name: "scattered", weight: 0.21, cover: [1.0, 1.0, 1.0], size: 1.0, haze: 1.0, layouts: ALL },
+    Regime { name: "towering", weight: 0.1, cover: [1.3, 1.3, 0.5], size: 1.35, haze: 1.1, layouts: &[Scatter, Front, Clumps] },
+    Regime { name: "cirrus", weight: 0.08, cover: [0.3, 0.6, 2.5], size: 1.0, haze: 1.2, layouts: &[Scatter, Streets] },
+    Regime { name: "hazy", weight: 0.11, cover: [0.4, 0.5, 0.8], size: 1.0, haze: 1.8, layouts: &[Scatter] },
+    Regime { name: "overcast", weight: 0.06, cover: [1.5, 1.5, 0.3], size: 1.2, haze: 1.4, layouts: &[Scatter] },
+    Regime { name: "storm", weight: 0.05, cover: [1.4, 1.5, 0.2], size: 1.3, haze: 1.5, layouts: &[Front, Clumps] },
 ];
 
 pub struct Weather {
@@ -50,6 +51,8 @@ pub struct Weather {
     pub lights: f64,
     pub build: f64,
     pub grey: f64,
+    /// The air's thickness: the city haze's gain (later the aerial perspective's).
+    pub haze: f64,
 }
 
 /// weatherFor(place, ms, named). An unknown `named` deals the day's own, as aero-3 does.
@@ -75,6 +78,7 @@ pub fn weather_for(place: &str, ms: f64, named: Option<&str>) -> Weather {
         wind_dir: 2.0 * PI * r(11),
         lights: (0.85 + 0.3 * r(6)) * m.glow,
         build: match g.name { "storm" | "towering" => 1.0, "scattered" => 0.4, "fair" => 0.2, _ => 0.0 },
+        haze: g.haze * (0.9 + m.dust),
         grey: match g.name { "storm" => 0.9, "overcast" => 0.8, "towering" => 0.4, "hazy" => 0.3, _ => 0.1 * r(7) },
     }
 }
