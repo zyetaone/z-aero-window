@@ -236,6 +236,12 @@ pub fn ride_at(seed: f64, sec: f64, turbulence: f64, alt_m: f64) -> Ride {
     }
 }
 
+/// main.ts's aircraft: heading, then the ride's pitch, then bank less the ride's roll
+/// (Babylon's RotationYawPitchRoll is yaw × pitch × roll).
+pub fn aircraft(heading: f64, bank: f64, ride_pitch: f64, ride_roll: f64) -> glam::DQuat {
+    glam::DQuat::from_rotation_y(heading) * glam::DQuat::from_rotation_x(ride_pitch) * glam::DQuat::from_rotation_z(-bank + ride_roll)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

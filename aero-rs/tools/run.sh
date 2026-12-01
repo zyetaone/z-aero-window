@@ -3,6 +3,7 @@
 #
 #   bash aero-bench-rs/run.sh rust      [--place hyderabad] [--clock 12] [--alt 6500] [--weather scattered] [--seconds 600] [--uncapped]
 #   bash aero-bench-rs/run.sh aero3     (same options): aero-3 with the layers `rust` draws (no clouds/trees/wing/moon/glow/frame)
+#                                        (`rust` runs aero-rs with --clouds 0 --wing 0 to match)
 #   bash aero-bench-rs/run.sh rustfull  (same options): every layer aero-rs has ported (clouds on)
 #   bash aero-bench-rs/run.sh aero3ported (same options): aero-3 with only what aero-rs lacks off: pairs with rustfull
 #   bash aero-bench-rs/run.sh aero3full (same options): aero-3 as the wall shows it, every layer on
@@ -68,7 +69,7 @@ if [[ "$MODE" == rust* ]]; then
 	# `rust` draws what `aero3` draws (clouds off, as aero3's are; buildings on, as aero-3 cannot turn
 	# them off); `rustfull` every ported layer.
 	# --sec now: aero-3 plans from the wall clock, so the day's cloud seed and the visit's flight match it.
-	LAYERS=(--clouds 0)
+	LAYERS=(--clouds 0 --wing 0)
 	[[ "$MODE" == rustfull ]] && LAYERS=()
 	DISPLAY=:0 "$KIT/aero-rs" --place "$PLACE" --clock "$CLOCK" --alt "$ALT" --weather "$WEATHER" "${LAYERS[@]}" --sec "$(date +%s)" --seconds "$SECS" ${UNCAPPED:+--novsync} \
 		--csv "$KIT/$STAMP.csv" | tee -p "$KIT/$STAMP.txt"
@@ -85,7 +86,7 @@ else
 	[[ -n "$READY" ]] || { echo "aero-3 server not ready after 180 s: see $KIT/server.log" >&2; exit 1; }
 	# aero3: the layers `rust` draws. aero3ported: what aero-rs has ported (drop an =0 as each lands).
 	LAYERS='&clouds=0&trees=0&wing=0&moon=0&glow=0&frame=0'
-	[[ "$MODE" == aero3ported ]] && LAYERS='&trees=0&wing=0&moon=0&glow=0&frame=0'
+	[[ "$MODE" == aero3ported ]] && LAYERS='&trees=0&moon=0&glow=0&frame=0'
 	[[ "$MODE" == aero3full ]] && LAYERS=''
 	DISPLAY=:0 chromium --kiosk ${UNCAPPED:+--disable-gpu-vsync --disable-frame-rate-limit} --use-gl=angle --use-angle=gles --enable-webgl --ignore-gpu-blocklist \
 		--enable-gpu-rasterization --enable-zero-copy --incognito --no-first-run --noerrdialogs --hide-scrollbars \

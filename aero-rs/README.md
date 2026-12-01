@@ -19,6 +19,16 @@ It draws aero-3's ground with the same tiles, grids, sizes and flight:
   rooms lit 2.5× and in 0.3 of cells instead of 0.12, the VIIRS ground glow at a quarter (at ~600 m a
   pixel it reads 0.9+ over the whole near patch, fields too), and moonlight at 0.35. Every change costs
   the GPU nothing extra. `--look aero3` restores aero-3's values exactly, for like-for-like screenshots.
+- **Ride:** `motion.ts` rideAt, pinned: pitch, roll and heave in rough air on the wall second and
+  the visit seed, so three panes bump together. `--ride 0` holds the camera still.
+- **Wing:** `wing.ts`, aero-2's 737 wing (`MODELS_DIR`, default `../aero-2/static/models`, as
+  server.ts) baked to one mesh and one draw with its material colours, 10× size and distance,
+  mirrored on a left window, on the airframe (heading, bank, ride) but not the pane's yaw, so each
+  pane of a wall sees it from its own angle. Green or red nav light at the tip and the 1.8 s double
+  strobe on the wall clock. The row (behind, over, ahead the wing) is the visit's own, as
+  `seatFor`, or `--seat`. Camera and tip are pinned against Babylon (`bun tools/pin-wing.ts`). Lambert,
+  not Babylon's PBR: the sun's strength was matched by eye to aero-3's noon shot. `--wing 0` drops it.
+  Model CC-BY-4.0, "A Random Modeler" (danielskom111) on Sketchfab, via aero-2.
 - **Clouds:** `clouds.ts` and `weather.ts`, ported line for line: the same seeded puffs in four
   tiers (823 for Hyderabad on a scattered day), wind, wrap, shading and 30-frame back-to-front
   sort, as one instanced alpha-blended draw from the same sprite sheet, sampled as Babylon's
@@ -49,9 +59,9 @@ It draws aero-3's ground with the same tiles, grids, sizes and flight:
 - **Filtering:** 4× MSAA, mipmaps, vsync, and anisotropic 4× on the imagery only, as aero-3's
   terrain.ts sets it (lights and water at 1×). The `RUN` line prints `aniso=1` if the GPU cannot.
 
-**It does not draw:** trees, wing, moon, the bloom (`glow`), roads painted into the
+**It does not draw:** trees, moon, the bloom (`glow`), roads painted into the
 ground, the ground's detail map and sea repaint, the cabin, or the Babylon atmosphere. **Its number is a ceiling, not a verdict.** `run.sh rust` and `run.sh aero3` turn
-the same layers off (clouds included); `run.sh rustfull` turns aero-rs's clouds on and pairs with
+the same layers off (clouds and wing included); `run.sh rustfull` turns aero-rs's clouds on and pairs with
 `run.sh aero3ported`, which turns off only what aero-rs has not ported. aero-3 still draws its atmosphere, its ground detail and its post chain,
 which aero-rs does not. Both halves draw buildings, lamps, stars and the city haze.
 
@@ -169,7 +179,7 @@ wall's second. A wall pane flies on the real clock (aero-3's `Date.now()`), so p
 The plan, in order (each lands with its `run.sh aero3ported` switch dropped and a shot or test):
 
 - **A. Airframe (parity, on by default):** ride (done: `motion.ts`, pinned), wing with nav light
-  and strobe, seat rows (`seatFor`), moon. Done when a pane shows aero-3's wing from its own
+  and strobe and seat rows (done: `wing.rs`, camera and tip pinned by `tools/pin-wing.ts`), moon. Done when a pane shows aero-3's wing from its own
   angle and the camera and wing tip are pinned against aero-3 for one second.
 - **B. Time and sync:** the wall-clock rotation (`slotAt`, `destinationAt`), the real-sun clock,
   slot rollover through the wall changeover. Done when three panes with nothing pushed change
@@ -182,7 +192,7 @@ The plan, in order (each lands with its `run.sh aero3ported` switch dropped and 
 What is still missing today:
 
 - The wall-clock rotation (`destinationAt`) and the real-sun clock for a wall pane with nothing pushed.
-- Trees, wing, moon, roads in the ground's day texture, the ground's detail map and sea repaint,
+- Trees, moon, roads in the ground's day texture, the ground's detail map and sea repaint,
   and the post passes (bloom). Add them before reading a win as a verdict.
 - Lightning in a storm deck, and the moon's light on the clouds (it is 0 until the moon lands;
   `run.sh aero3` has `moon=0` too). The clouds' sun and ambient are stand-ins for the

@@ -6,6 +6,7 @@
 //!           [--aa 0] [--novsync] [--seconds 600] [--csv out.csv]   window (Mac: Metal, Pi: Vulkan/GL)
 //!           [--weather scattered] [--clouds 1]       aero-3's ?weather= and ?clouds= (0: no clouds)
 //!           [--buildings 0]                          ablation only: aero-3 has no switch for them
+//!           [--wing 0] [--seat behind|over|ahead]   aero-3's ?wing=0 and ?seat=
 //!           [--ride 0]                               aero-3's ?ride=0: no turbulence
 //!           [--look aero3]                           aero-3's night exactly (default: more lit rooms, darker fields)
 //!           [--role left|center|right] [--yaw deg]  aero-3's ?role= (outer panes ±24°) and ?yaw=
@@ -23,6 +24,7 @@ mod buildings;
 mod clouds;
 mod wall;
 mod weather;
+mod wing;
 
 use glam::{DQuat, DVec3, Mat4, Vec3, Vec4};
 use std::sync::Arc;
@@ -65,6 +67,9 @@ struct Args {
     aero3_look: bool,
     /// aero-3's ?ride=: the airframe's pitch, roll and heave in rough air (--ride 0: a still camera).
     ride: bool,
+    /// aero-3's ?wing= and ?seat=: the wing out of the window, and which row (else the visit's own).
+    wing: bool,
+    seat: Option<String>,
 }
 
 fn args() -> Args {
@@ -100,6 +105,8 @@ fn args() -> Args {
         blank: false,
         aero3_look: get("--look").as_deref() == Some("aero3"),
         ride: num("--ride") != Some(0.0),
+        wing: num("--wing") != Some(0.0),
+        seat: get("--seat").filter(|s| ["behind", "over", "ahead"].contains(&s.as_str())),
     }
 }
 
@@ -141,6 +148,10 @@ struct FrameUniform {
     sky: [f32; 4],
     /// The lamp groups' gains: x street, y building, z far towns; w 1 for a blank (blind, standby) wall.
     groups: [f32; 4],
+    /// The wing's mount (wing.ts): model to world.
+    wing: [[f32; 4]; 4],
+    /// The tip lamps: nav rgb (display values), w 1 while the strobe flashes.
+    wing_light: [f32; 4],
 }
 
 /// The scene this run renders: the place, its ground, its flight, its sun.
@@ -167,6 +178,7 @@ struct Scene {
     blank: bool,
     aero3_look: bool,
     ride: bool,
+    wing: Option<(Vec<wing::Vertex>, Vec<u32>)>,
 }
 
 impl Scene {
@@ -209,6 +221,15 @@ impl Scene {
             let (v, i) = haze::sheet(ground.near_size_m(), ground_m);
             (haze::dome(&ground.near.lights), v, i)
         };
+        // plan.ts seatFor: the visit's row, unless pinned.
+        let slot = (a.sec / flight::DWELL_SEC).floor();
+        let seat = a.seat.clone().unwrap_or_else(|| wing::seat_for(flight::hash(slot * 0x9e3779b1u32 as f64 + 7.0)).into());
+        let wing = a.wing.then(|| wing::load(&dirs.models.join("wing.glb"), &seat)).flatten();
+        match &wing {
+            Some((v, _)) => eprintln!("aero-rs: wing, {} seat, {} vertices", seat, v.len()),
+            None if a.wing => eprintln!("aero-rs: no wing ({} unreadable)", dirs.models.join("wing.glb").display()),
+            None => {}
+        }
         Scene {
             ground,
             track: flight::track_at(a.sec, ground_m, orbit_m),
@@ -232,6 +253,7 @@ impl Scene {
             blank: a.blank,
             aero3_look: a.aero3_look,
             ride: a.ride,
+            wing,
         }
     }
 
@@ -267,10 +289,13 @@ impl Scene {
         // motion.ts: the air under the airframe, on the wall clock like the path (three panes, one bump).
         let ride = if self.ride { flight::ride_at(self.weather.seed, sec, self.weather.turbulence, y - self.ground_m) } else { flight::Ride { pitch: 0.0, roll: 0.0, heave_m: 0.0 } };
         let y = y + ride.heave_m;
-        let aircraft = DQuat::from_rotation_y(p.heading) * DQuat::from_rotation_x(ride.pitch) * DQuat::from_rotation_z(-p.bank + ride.roll);
+        let aircraft = flight::aircraft(p.heading, p.bank, ride.pitch, ride.roll);
         let q = aircraft * DQuat::from_rotation_y(p.look + self.yaw) * DQuat::from_rotation_x(self.pitch);
         let (fwd, up) = ((q * DVec3::Z).as_vec3(), (q * DVec3::Y).as_vec3());
         let eye = Vec3::new(x as f32, y as f32, z as f32);
+        // wing.ts: the side of the aircraft the window is on, from the gaze alone (not the pane's yaw).
+        let side = if p.look.sin() < 0.0 { -1.0 } else { 1.0 };
+        let wing = wing::mount(DVec3::new(x, y, z), aircraft, side).as_mat4();
         let right = up.cross(fwd).normalize();
         let cam_up = fwd.cross(right);
         let vp = proj_reverse_lh(FOV_Y, aspect, 10.0) * view_lh(eye, fwd, up);
@@ -287,6 +312,8 @@ impl Scene {
             screen: [w as f32, h as f32, sec.rem_euclid(86_400.0) as f32, self.lamp_gain()],
             sky: [self.lat as f32, self.lst as f32, self.stars_gain(), self.haze_gain()],
             groups: [self.groups[0] as f32, self.groups[1] as f32, self.groups[2] as f32, if self.blank { 1.0 } else { 0.0 }],
+            wing: wing.to_cols_array_2d(),
+            wing_light: wing::lights(side, self.dark(), sec),
         }
     }
 
@@ -369,6 +396,8 @@ struct Renderer {
     stars: (wgpu::Buffer, u32),
     haze_pipe: wgpu::RenderPipeline,
     haze: PatchGpu,
+    wing_pipe: wgpu::RenderPipeline,
+    wing: Option<(wgpu::Buffer, wgpu::Buffer, u32)>,
     cards: wgpu::Buffer,
     color: Option<wgpu::TextureView>,
     depth: wgpu::TextureView,
@@ -718,7 +747,21 @@ impl Renderer {
                 }),
             }
         };
-        Renderer { device, queue, format, msaa, uniform, frame_bind, sky, ground, patches, cloud, cloud_bind, building, city, lamp, lamps, star, stars, haze_pipe, haze, cards, color, depth }
+        // Wing: opaque, in group 0 like aero-3's (the clouds keep its depth), drawn first as the nearest.
+        let wing_vertex = wgpu::VertexBufferLayout {
+            array_stride: std::mem::size_of::<wing::Vertex>() as u64,
+            step_mode: wgpu::VertexStepMode::Vertex,
+            attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32x4],
+        };
+        let wing_pipe = pipeline(&lamp_pl, "wing_vs", "wing_fs", &[wing_vertex], true, wgpu::CompareFunction::Greater, None, tri);
+        let wing = scene.wing.as_ref().map(|(v, i)| {
+            (
+                device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: None, contents: bytemuck::cast_slice(v), usage: wgpu::BufferUsages::VERTEX }),
+                device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: None, contents: bytemuck::cast_slice(i), usage: wgpu::BufferUsages::INDEX }),
+                i.len() as u32,
+            )
+        });
+        Renderer { device, queue, format, msaa, uniform, frame_bind, sky, ground, patches, cloud, cloud_bind, building, city, lamp, lamps, star, stars, haze_pipe, haze, wing_pipe, wing, cards, color, depth }
     }
 
     fn resize(&mut self, w: u32, h: u32) {
@@ -764,6 +807,12 @@ impl Renderer {
             pass.set_bind_group(0, &self.frame_bind, &[]);
             pass.set_pipeline(&self.sky);
             pass.draw(0..3, 0..1);
+            if let Some((vb, ib, n)) = &self.wing {
+                pass.set_pipeline(&self.wing_pipe);
+                pass.set_vertex_buffer(0, vb.slice(..));
+                pass.set_index_buffer(ib.slice(..), wgpu::IndexFormat::Uint32);
+                pass.draw_indexed(0..*n, 0, 0..1);
+            }
             pass.set_pipeline(&self.ground);
             for p in &self.patches {
                 pass.set_bind_group(1, &p.bind, &[]);

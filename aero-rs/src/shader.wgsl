@@ -12,6 +12,8 @@ struct Frame {
     screen: vec4<f32>,   // x, y size px, z wall-clock s of the day, w lamp gain
     sky: vec4<f32>,      // x latitude rad, y local sidereal rad, z stars' gain, w haze gain
     groups: vec4<f32>,   // lamp group gains: x street, y building, z far towns; w blank wall
+    wing: mat4x4<f32>,   // the wing's mount, model to world (wing.ts)
+    wing_light: vec4<f32>, // nav rgb (display values), w 1 while the strobe flashes
 };
 @group(0) @binding(0) var<uniform> f: Frame;
 
@@ -256,4 +258,34 @@ fn haze_vs(@location(0) pos: vec3<f32>, @location(1) uv: vec2<f32>) -> HazeOut {
 fn haze_fs(in: HazeOut) -> @location(0) vec4<f32> {
     // Linearised, unlike the lamps' 3 px dots: a whole sheet added as display values read ~3x too bright.
     return vec4(pow(textureSample(haze_map, haze_samp, in.uv).rgb * f.sky.w, vec3(2.2)), 1.0);
+}
+
+// ---- Wing: wing.ts, aero-2's 737 wing on the airframe; lambert as the buildings, its own night fill ----
+struct WingOut { @builtin(position) pos: vec4<f32>, @location(0) normal: vec3<f32>, @location(1) color: vec4<f32> };
+
+@vertex
+fn wing_vs(@location(0) pos: vec3<f32>, @location(1) normal: vec3<f32>, @location(2) color: vec4<f32>) -> WingOut {
+    // The mount mirrors a left window's wing; a mirror is its own inverse transpose, so normals take it too.
+    return WingOut(f.view_proj * (f.wing * vec4(pos, 1.0)), (f.wing * vec4(normal, 0.0)).xyz, color);
+}
+
+@fragment
+fn wing_fs(in: WingOut) -> @location(0) vec4<f32> {
+    // The strobe and the nav light: unlit (StandardMaterial disableLighting), display colours.
+    if in.color.a > 1.5 {
+        if f.wing_light.w < 0.5 { discard; }
+        return vec4(1.0);
+    }
+    if in.color.a > 0.5 {
+        return vec4(pow(f.wing_light.rgb, vec3(2.2)), 1.0);
+    }
+    let sun = f.sun.xyz;
+    let night = f.sun.w;
+    let n = normalize(in.normal);
+    // Babylon's rough (0.9) PBR takes the sun softer than the buildings' lambert: 0.6, matched by eye
+    // to aero-3's noon smoke shot (a light grey wing, not a white one).
+    var c = in.color.rgb * (max(dot(n, sun), 0.0) * sun_color(sun) * 0.6 + vec3(0.32, 0.38, 0.48) * 0.5) * (1.0 - night);
+    // wing.ts: at night a faint cool fill, as moonlight and the cabin's spill catch the near metal.
+    c += in.color.rgb * vec3(0.05, 0.06, 0.09) * 0.3 * night;
+    return vec4(tone(c), 1.0);
 }

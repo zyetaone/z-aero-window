@@ -41,6 +41,7 @@ pub struct Dirs {
     pub lights: PathBuf,
     pub buildings: PathBuf,
     pub roads: PathBuf,
+    pub models: PathBuf,
 }
 
 impl Dirs {
@@ -54,6 +55,8 @@ impl Dirs {
             // aero-3's ./data/buildings, reachable from aero-rs/ and from aero-3/ alike.
             buildings: get("BUILDINGS_DIR", "../aero-3/data/buildings"),
             roads: get("ROADS_DIR", "../data/roads"),
+            // server.ts MODELS_DIR: the wing.
+            models: get("MODELS_DIR", "../aero-2/static/models"),
         }
     }
 }
