@@ -18,16 +18,18 @@ set -euo pipefail
 # writing the log after the terminal is gone (a dead tee would kill aero-rs on its next println).
 trap '' HUP
 KIT="$(cd "$(dirname "$0")" && pwd)"
-MODE="${1:?usage: run.sh rust|rustfull|aero3|aero3ported|aero3full [--place P] [--clock H] [--alt M] [--weather W] [--seconds S] [--uncapped]}"; shift
+MODE="${1:?usage: run.sh rust|rustfull|aero3|aero3ported|aero3full [--place P] [--clock H] [--alt M] [--weather W] [--seat S] [--seconds S] [--uncapped]}"; shift
 # The weather is pinned on both halves: unpinned, aero-3 asks for the live sky and deals a cloud
 # count aero-rs cannot know. `scattered` is cover 1 on every tier, the deck as designed.
-PLACE=hyderabad CLOCK=12 ALT=6500 WEATHER=scattered SECS=600 UNCAPPED=
+# The row too: each half runs in its own 10-min slot, and the visit's own row would differ.
+PLACE=hyderabad CLOCK=12 ALT=6500 WEATHER=scattered SEAT=behind SECS=600 UNCAPPED=
 while [[ $# -gt 0 ]]; do
 	case "$1" in
 		--place) PLACE="$2"; shift 2 ;;
 		--clock) CLOCK="$2"; shift 2 ;;
 		--alt) ALT="$2"; shift 2 ;;
 		--weather) WEATHER="$2"; shift 2 ;;
+		--seat) SEAT="$2"; shift 2 ;;
 		--seconds) SECS="$2"; shift 2 ;;
 		--uncapped) UNCAPPED=1; shift ;;
 		*) echo "unknown $1" >&2; exit 1 ;;
@@ -71,7 +73,7 @@ if [[ "$MODE" == rust* ]]; then
 	# --sec now: aero-3 plans from the wall clock, so the day's cloud seed and the visit's flight match it.
 	LAYERS=(--clouds 0 --wing 0)
 	[[ "$MODE" == rustfull ]] && LAYERS=()
-	DISPLAY=:0 "$KIT/aero-rs" --place "$PLACE" --clock "$CLOCK" --alt "$ALT" --weather "$WEATHER" "${LAYERS[@]}" --sec "$(date +%s)" --seconds "$SECS" ${UNCAPPED:+--novsync} \
+	DISPLAY=:0 "$KIT/aero-rs" --place "$PLACE" --clock "$CLOCK" --alt "$ALT" --weather "$WEATHER" --seat "$SEAT" "${LAYERS[@]}" --sec "$(date +%s)" --seconds "$SECS" ${UNCAPPED:+--novsync} \
 		--csv "$KIT/$STAMP.csv" | tee -p "$KIT/$STAMP.txt"
 else
 	[[ -x "$HOME/aero-bench/aero-3-server" ]] || { echo "no ~/aero-bench/aero-3-server: run aero-3/tools/bench-kit.ts <user>@<pi>" >&2; exit 1; }
@@ -91,7 +93,7 @@ else
 	DISPLAY=:0 chromium --kiosk ${UNCAPPED:+--disable-gpu-vsync --disable-frame-rate-limit} --use-gl=angle --use-angle=gles --enable-webgl --ignore-gpu-blocklist \
 		--enable-gpu-rasterization --enable-zero-copy --incognito --no-first-run --noerrdialogs --hide-scrollbars \
 		--disable-session-crashed-bubble \
-		"http://127.0.0.1:3300/?place=$PLACE&clock=$CLOCK&weather=$WEATHER&blind=0&hud=0&audio=0&alt=$ALT$LAYERS" \
+		"http://127.0.0.1:3300/?place=$PLACE&clock=$CLOCK&weather=$WEATHER&seat=$SEAT&blind=0&hud=0&audio=0&alt=$ALT$LAYERS" \
 		> "$KIT/chromium.log" 2>&1 & BROWSER=$!
 	"$KIT/aero-rs" --watch "$SECS" --csv "$KIT/$STAMP.csv" > "$KIT/$STAMP.txt" & WATCH=$!
 	# aero-3's page posts Babylon's engine.getFps() (a rolling mean, not a median) every 30 s; keep every reading.

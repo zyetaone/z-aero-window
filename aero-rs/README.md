@@ -165,6 +165,12 @@ background thread and swapped in on its `applyAt` second (at most 15 s after it 
 main.ts). Checked on a Mac against aero-3's own server: the change landed +0.00 s from the
 wall's second. A wall pane flies on the real clock (aero-3's `Date.now()`), so panes agree.
 `--role left|right` turns the pane 24° off the centre (plan.ts ROLE_YAW); `--yaw` sets it exactly.
+Each pane is about 89° wide, so 24° apart the panes overlap by about 65°: three views of one
+scene, not one wide window stitched edge to edge.
+- **Sync holds within a 10-minute slot only.** The track, the weather day and the wing's row come
+  from the slot of the second a pane booted (or the push's applyAt). aero-3 reloads every slot;
+  aero-rs does not yet (plan B), so two panes booted in different slots fly different tracks.
+  The strobe is a 54 ms pulse on each Pi's own clock: the Pis' clocks must agree (check on site).
 
 - **Used:** place, weather, clock, alt, the street/building/far lamp gains and the haze gain
   (they replace the defaults, as main.ts's `mix`), and `mode` (blind and standby draw black).

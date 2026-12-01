@@ -227,7 +227,8 @@ impl Scene {
         let wing = a.wing.then(|| wing::load(&dirs.models.join("wing.glb"), &seat)).flatten();
         match &wing {
             Some((v, _)) => eprintln!("aero-rs: wing, {} seat, {} vertices", seat, v.len()),
-            None if a.wing => eprintln!("aero-rs: no wing ({} unreadable)", dirs.models.join("wing.glb").display()),
+            // A wingless rustfull against a winged aero3ported would bench less than it claims: refuse.
+            None if a.wing => panic!("no wing: {} unreadable (MODELS_DIR, or --wing 0 to run without)", dirs.models.join("wing.glb").display()),
             None => {}
         }
         Scene {
