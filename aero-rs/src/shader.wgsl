@@ -6,7 +6,7 @@ struct Frame {
     inv_view_proj: mat4x4<f32>,
     eye: vec4<f32>,
     sun: vec4<f32>,      // xyz direction, w = night 0..1
-    look: vec4<f32>,     // x exposure, y fog distance m, z night ground and windows' emissive (x dark)
+    look: vec4<f32>,     // x exposure, y fog distance m, z night ground and windows' emissive (x dark), w 1 for the brighter city (0: --look aero3)
     right: vec4<f32>,    // the camera's right and up, world space
     up: vec4<f32>,
     screen: vec4<f32>,   // x, y size px, z wall-clock s of the day, w lamp gain
@@ -92,10 +92,18 @@ fn ground_fs(in: GroundOut) -> @location(0) vec4<f32> {
     // Night: aero-3's nightGround (maps.ts), in the shader instead of baked at boot. Raw VIIRS
     // over a city is mid-bright almost everywhere, so the knee sits at 0.35..0.75: a faint
     // amber carpet (GLOW 0.12) and the real ground showing warm where a district is lit (REVEAL 0.3).
+    // nightGround sums canvas bytes (display space) and Babylon decodes the emissive texture from
+    // sRGB, so the sum is built in display space and decoded here; linear, it lit every field.
+    // ponytail: no ROAD_GLOW term (aero-rs has no road mask on the ground); lamps carry the roads.
     let k = smoothstep(0.35, 0.75, lamp) * (0.25 + 0.6 * lamp * lamp) * 0.12;
     let lit = smoothstep(0.3, 0.8, lamp) * 0.3;
-    c += (vec3(1.0, 0.31, 0.042) * k + albedo * vec3(1.0, 0.64, 0.36) * lit) * f.look.z;
-    c += albedo * vec3(0.05, 0.06, 0.09) * 0.25 * night;
+    let disp = vec3(1.0, 150.0 / 255.0, 60.0 / 255.0) * k + pow(albedo, vec3(1.0 / 2.2)) * vec3(1.0, 0.8, 0.6) * lit;
+    // The brighter city (look.w 1) keeps a quarter of it: VIIRS is ~600 m a pixel and reads 0.9+ over
+    // the whole near patch, fields too, so no knee can find the districts; the lamps and lit rooms
+    // carry the city instead (aero-1's lesson: soft VIIRS lit whole districts as one amber soak).
+    c += pow(min(disp, vec3(1.0)), vec3(2.2)) * f.look.z * mix(1.0, 0.25, f.look.w);
+    // Moonlight; the brighter city (look.w 1) keeps unlit ground and walls darker, as aero-1's dark void.
+    c += albedo * vec3(0.05, 0.06, 0.09) * 0.25 * night * mix(1.0, 0.35, f.look.w);
 
     let fog = 1.0 - exp(-dist / f.look.y);
     c = mix(c, sky(-v), fog * 0.9);
@@ -166,8 +174,9 @@ fn building_fs(in: BuildingOut) -> @location(0) vec4<f32> {
     let dist = length(to_eye);
     let albedo = 0.8 * in.color.rgb;
     var c = albedo * (max(dot(n, sun), 0.0) * sun_color(sun) * 1.5 + vec3(0.32, 0.38, 0.48) * 0.5) * occl * (1.0 - night);
-    c += textureSample(rooms, wrap_samp, in.uv).rgb * f.look.z;
-    c += albedo * vec3(0.05, 0.06, 0.09) * 0.25 * night;
+    c += textureSample(rooms, wrap_samp, in.uv).rgb * f.look.z * mix(1.0, 2.5, f.look.w);
+    // Moonlight; the brighter city (look.w 1) keeps unlit ground and walls darker, as aero-1's dark void.
+    c += albedo * vec3(0.05, 0.06, 0.09) * 0.25 * night * mix(1.0, 0.35, f.look.w);
     let fog = 1.0 - exp(-dist / f.look.y);
     c = mix(c, sky(-to_eye / dist), fog * 0.9);
     return vec4(tone(c), 1.0);

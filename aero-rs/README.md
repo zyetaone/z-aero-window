@@ -14,7 +14,11 @@ It draws aero-3's ground with the same tiles, grids, sizes and flight:
 - **Far ring:** z8 5×5, 160 subdivisions.
 - **Earth curvature:** both patches are bent by it.
 - **Flight:** `path.ts`, ported line for line. `cargo test` checks it against aero-3's own numbers.
-- **Night:** `maps.ts` nightGround.
+- **Night:** `maps.ts` nightGround, decoded from display space as Babylon does (before this fix the
+  ground term was linear and lit every field amber). By default the city is brighter than aero-3:
+  rooms lit 2.5× and in 0.3 of cells instead of 0.12, the VIIRS ground glow at a quarter (at ~600 m a
+  pixel it reads 0.9+ over the whole near patch, fields too), and moonlight at 0.35. Every change costs
+  the GPU nothing extra. `--look aero3` restores aero-3's values exactly, for like-for-like screenshots.
 - **Clouds:** `clouds.ts` and `weather.ts`, ported line for line: the same seeded puffs in four
   tiers (823 for Hyderabad on a scattered day), wind, wrap, shading and 30-frame back-to-front
   sort, as one instanced alpha-blended draw from the same sprite sheet, sampled as Babylon's
@@ -106,7 +110,7 @@ ssh -t <kiosk-user>@<pi> bash aero-bench-rs/run.sh aero3     --clock 12 --uncapp
 - **Password:** `run.sh` asks once for the kiosk user's sudo password, because `aero.sudoers`
   does not allow stopping the kiosk. Fan and power read `n/a` if that user is not in the `video` group.
 - **Cool-down:** between runs, wait until `vcgencmd measure_temp` is back to the start temperature.
-- **Night:** repeat with `--clock 21`.
+- **Night:** repeat with `--clock 21` (fps is the same with or without `--look aero3`; shots for the look comparison use it).
 - **Run length:** 10 minutes each, except the two 6-minute uncapped runs. They turn vsync off,
   so headroom past the 60 Hz cap shows. Without them, a 2× win is impossible once aero3 reaches 30 fps.
 - **Warm-up:** every `SUMMARY` skips the first 180 s (Rust's count starts at its first frame, after the ground loads; aero-3 builds its scene for a minute or more

@@ -175,7 +175,11 @@ pub fn build(features: &[Footprint], project: impl Fn(f64, f64) -> (f64, f64), g
 
 /// litRooms: rooms lit in short runs along each floor, warm mostly, a few cool; two cells of the
 /// top row hold the lamp pools (a door lamp up a wall, a lit terrace). Canvas row 0 is the top.
-pub fn lit_rooms() -> RgbaImage {
+/// The chance a run of lit rooms starts at a cell: aero-3's 0.12, and the brighter city's.
+pub const ROOMS_AERO3: f64 = 0.12;
+pub const ROOMS_CITY: f64 = 0.3;
+
+pub fn lit_rooms(start: f64) -> RgbaImage {
     let mut rng = Rng::new(0xf4c4de as f64);
     let mut img = RgbaImage::from_pixel(N, N, image::Rgba([0, 0, 0, 255]));
     let lamps = [[0xff, 0xb3, 0x5c], [0xff, 0xd9, 0xa0], [0xff, 0xf1, 0xd6], [0xff, 0xf1, 0xd6], [0xcf, 0xe0, 0xff]];
@@ -189,7 +193,7 @@ pub fn lit_rooms() -> RgbaImage {
     for row in 0..CELLS {
         let mut run: i32 = 0;
         for col in 0..CELLS {
-            if run <= 0 && rng.next() < 0.12 {
+            if run <= 0 && rng.next() < start {
                 run = 1 + (rng.next() * 5.0).floor() as i32;
             }
             let on = run > 0;

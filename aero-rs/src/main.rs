@@ -6,6 +6,7 @@
 //!           [--aa 0] [--novsync] [--seconds 600] [--csv out.csv]   window (Mac: Metal, Pi: Vulkan/GL)
 //!           [--weather scattered] [--clouds 1]       aero-3's ?weather= and ?clouds= (0: no clouds)
 //!           [--buildings 0]                          ablation only: aero-3 has no switch for them
+//!           [--look aero3]                           aero-3's night exactly (default: more lit rooms, darker fields)
 //!           [--role left|center|right] [--yaw deg]  aero-3's ?role= (outer panes ±24°) and ?yaw=
 //!           [--wall http://<lead-pi>:<port>]         follow aero-3's wall (/api/wall) on the real clock
 //!   aero-rs --shot out.png [--place ..] [--clock ..]  one 2560×1080 frame, no window
@@ -59,6 +60,8 @@ struct Args {
     haze_mix: f64,
     /// A wall in blind or standby mode: nothing drawn.
     blank: bool,
+    /// --look aero3: aero-3's night exactly (for like-for-like shots); default is the brighter city.
+    aero3_look: bool,
 }
 
 fn args() -> Args {
@@ -92,6 +95,7 @@ fn args() -> Args {
         groups: [1.0; 3],
         haze_mix: 0.12,
         blank: false,
+        aero3_look: get("--look").as_deref() == Some("aero3"),
     }
 }
 
@@ -157,6 +161,7 @@ struct Scene {
     groups: [f64; 3],
     haze_mix: f64,
     blank: bool,
+    aero3_look: bool,
 }
 
 impl Scene {
@@ -220,6 +225,7 @@ impl Scene {
             groups: a.groups,
             haze_mix: a.haze_mix,
             blank: a.blank,
+            aero3_look: a.aero3_look,
         }
     }
 
@@ -266,7 +272,7 @@ impl Scene {
             sun: [self.sun.x, self.sun.y, self.sun.z, self.night],
             // z: the night ground's and windows' emissive, lighting.ts emissive/carpet: it follows
             // dark (the sun's elevation, -8..2 deg) as aero-3's does, not the sky's night.
-            look: [1.6, 60_000.0, 0.45 * self.dark() as f32, 0.0],
+            look: [1.6, 60_000.0, 0.45 * self.dark() as f32, if self.aero3_look { 0.0 } else { 1.0 }],
             right: right.extend(0.0).to_array(),
             up: cam_up.extend(0.0).to_array(),
             screen: [w as f32, h as f32, sec.rem_euclid(86_400.0) as f32, self.lamp_gain()],
@@ -623,7 +629,7 @@ impl Renderer {
             });
             let clamp = device.create_sampler(&wgpu::SamplerDescriptor { mag_filter: wgpu::FilterMode::Linear, min_filter: wgpu::FilterMode::Linear, anisotropy_clamp: 1, ..Default::default() });
             let (rooms, relief, ao) = (
-                texture(&device, &queue, &buildings::lit_rooms(), true, true),
+                texture(&device, &queue, &buildings::lit_rooms(if scene.aero3_look { buildings::ROOMS_AERO3 } else { buildings::ROOMS_CITY }), true, true),
                 texture(&device, &queue, &buildings::facade_relief(), false, true),
                 texture(&device, &queue, &buildings::occlusion(), false, false),
             );
