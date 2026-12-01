@@ -4,7 +4,7 @@
 //! camera-facing cards from the same three-cell sheet, so the GPU sees the same overdraw.
 //! Skipped: lightning (storm.ts); the moon's light joins when the moon does.
 
-use crate::flight::Rng;
+use crate::flight::{js_round, smoothstep, Rng};
 use crate::terrain::drop;
 use crate::weather::{Layout, Weather};
 use std::f64::consts::PI;
@@ -100,14 +100,6 @@ pub struct Clouds {
     pos: Vec<[f64; 3]>,
 }
 
-/// JS Math.round: halves go up, also below zero.
-fn js_round(x: f64) -> f64 {
-    (x + 0.5).floor()
-}
-fn smoothstep(a: f64, b: f64, x: f64) -> f64 {
-    let t = ((x - a) / (b - a)).clamp(0.0, 1.0);
-    t * t * (3.0 - 2.0 * t)
-}
 fn dot(a: [f64; 3], b: [f64; 3]) -> f64 {
     a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
 }

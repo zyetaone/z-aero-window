@@ -2,7 +2,7 @@
 //! 48x48 sheet 450 m over the near patch, bent by the curve, carrying the near patch's VIIRS
 //! blurred into a dome and broken up by fbm. Drawn only while its gain is over 0.002, as aero-3.
 
-use crate::flight::fbm;
+use crate::flight::{fbm, smoothstep};
 use image::{imageops, RgbaImage};
 
 const ABOVE_M: f64 = 450.0;
@@ -30,11 +30,6 @@ pub fn dome(lights: &RgbaImage) -> RgbaImage {
         // Canvas bytes clamp: 255 * k past 1 saturates.
         image::Rgba([255.0 * k, 165.0 * k, 90.0 * k, 255.0].map(|v| v.round().clamp(0.0, 255.0) as u8))
     })
-}
-
-fn smoothstep(a: f64, b: f64, x: f64) -> f64 {
-    let t = ((x - a) / (b - a)).clamp(0.0, 1.0);
-    t * t * (3.0 - 2.0 * t)
 }
 
 /// createHaze's sheet: CreateGround(size, 48 subdivisions) lifted to ground + 450 m less the curve's drop.

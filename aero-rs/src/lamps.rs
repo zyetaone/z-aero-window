@@ -5,7 +5,7 @@
 //! the bench runs aero-3. Babylon draws them as GL points; wgpu points are 1 px, so each is a
 //! 3 px instanced quad.
 
-use crate::flight::{bits, hash, noise1};
+use crate::flight::{bits, hash, js_round, noise1};
 use image::RgbaImage;
 
 /// Metres between lamps, how bright they read, and the share of roads lit, by road class.
@@ -53,10 +53,6 @@ pub fn read_roads(path: &std::path::Path) -> Option<Vec<Road>> {
             })
             .collect(),
     )
-}
-
-fn js_round(x: f64) -> f64 {
-    (x + 0.5).floor()
 }
 
 /// kindFor: a lamp colour by weight, picked by where it stands.

@@ -49,6 +49,16 @@ pub fn mood(id: &str) -> Mood {
     Mood { glow, deck_m, cover, pitch_deg, dust }
 }
 
+/// JS Math.round: halves go up, also below zero.
+pub fn js_round(x: f64) -> f64 {
+    (x + 0.5).floor()
+}
+
+pub fn smoothstep(a: f64, b: f64, x: f64) -> f64 {
+    let t = ((x - a) / (b - a)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
 /// JS ToInt32 bits of a double: what `^` and `Math.imul` see in math.ts.
 pub fn bits(x: f64) -> u32 {
     x.trunc().rem_euclid(4_294_967_296.0) as u32
