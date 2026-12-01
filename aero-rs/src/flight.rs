@@ -198,6 +198,44 @@ impl Track {
     }
 }
 
+/// The airframe under the seat (flight/motion.ts rideAt): pitch and roll in rad, heave in m, all
+/// zero-mean. Hashed off the visit seed and the wall second, so three panes bump together.
+pub struct Ride {
+    pub pitch: f64,
+    pub roll: f64,
+    pub heave_m: f64,
+}
+
+pub fn ride_at(seed: f64, sec: f64, turbulence: f64, alt_m: f64) -> Ride {
+    const BREATH: f64 = 0.08 * RAD;
+    const WINDOW: f64 = 12.0;
+    const RATE: f64 = 0.3;
+    const BUMP: f64 = 0.9 * RAD;
+    const BUMP_SEC: f64 = 1.5;
+    const HEAVE_M: f64 = 4.0;
+    // Rough air thins to a fifth above 12 km.
+    let g = turbulence * (1.0 - 0.8 * smoothstep(8_000.0, 12_000.0, alt_m));
+    let n = |k: f64, hz: f64| 2.0 * noise1(seed + k, sec * hz) - 1.0;
+    let pitch = 0.35 * RAD * g * (0.6 * n(1.0, 0.12) + 0.3 * n(2.0, 0.37) + 0.1 * n(3.0, 1.1));
+    let roll = 0.5 * RAD * g * (0.6 * n(4.0, 0.09) + 0.3 * n(5.0, 0.31) + 0.1 * n(6.0, 0.9));
+    let heave_m = HEAVE_M * g * (0.7 * n(7.0, 0.15) + 0.3 * n(8.0, 0.5));
+    // A bump: in some 12 s windows, from somewhere inside it, a sharp onset ringing down.
+    let w = (sec / WINDOW).floor();
+    let draw = hash(((bits(seed) ^ (bits(w) as i32).wrapping_mul(0x27d4eb2d) as u32) as i32) as f64);
+    let t = sec - w * WINDOW - hash(seed + w) * (WINDOW - BUMP_SEC);
+    let bump = if draw < RATE * g && (0.0..BUMP_SEC).contains(&t) {
+        let sign = if draw < RATE * g * 0.5 { 1.0 } else { -1.0 };
+        sign * BUMP * g * (-3.0 * t).exp() * (14.0 * t).sin() * (1.0 - (-8.0 * t).exp())
+    } else {
+        0.0
+    };
+    Ride {
+        pitch: pitch + bump + BREATH * (2.0 * std::f64::consts::PI * sec / 22.0).sin(),
+        roll: roll + 0.4 * bump,
+        heave_m: heave_m + bump / BUMP * HEAVE_M,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -222,5 +260,21 @@ mod tests {
         close(p.heading, -1.7159780913673652);
         close(p.bank, 0.0676113436777164);
         close(p.look, 1.7278759594743862);
+    }
+
+    // rideAt under Bun (aero-3 src/flight/motion.ts): calm, rough, thinned at 11 km, and mid-bump.
+    #[test]
+    fn ride_matches_aero3() {
+        for [seed, sec, g, alt, pitch, roll, heave] in [
+            [123456789.0, 1790000000.25, 1.0, 6500.0, 0.004954123759968692, -0.004489510928158641, 1.8546548050663563],
+            [987654321.0, 1790000437.6, 2.0, 6500.0, 0.01623832390465966, 0.009835101264768033, 3.452270295992271],
+            [5.0, 12.3, 0.6, 11000.0, -0.00045054907499147615, 0.0008650526234411659, -0.023080404607170337],
+            [424242.0, 1790000011.2999892, 2.0, 6500.0, -0.00491996968080488, -0.0023031123681055126, -5.486834490247408],
+        ] {
+            let r = ride_at(seed, sec, g, alt);
+            for (got, want) in [(r.pitch, pitch), (r.roll, roll), (r.heave_m, heave)] {
+                assert!((got - want).abs() < 1e-9, "{seed} {sec}: {got} vs {want}");
+            }
+        }
     }
 }

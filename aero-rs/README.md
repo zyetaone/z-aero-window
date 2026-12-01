@@ -166,6 +166,21 @@ wall's second. A wall pane flies on the real clock (aero-3's `Date.now()`), so p
 
 ## Not built yet
 
+The plan, in order (each lands with its `run.sh aero3ported` switch dropped and a shot or test):
+
+- **A. Airframe (parity, on by default):** ride (done: `motion.ts`, pinned), wing with nav light
+  and strobe, seat rows (`seatFor`), moon. Done when a pane shows aero-3's wing from its own
+  angle and the camera and wing tip are pinned against aero-3 for one second.
+- **B. Time and sync:** the wall-clock rotation (`slotAt`, `destinationAt`), the real-sun clock,
+  slot rollover through the wall changeover. Done when three panes with nothing pushed change
+  city together on the slot second.
+- **C. Water, trees, instancing:** `waterMask`, `seaColour`, `paintSea`; trees as instanced
+  draws; lamps as instanced quads (the 4× vertex cost). Done with shots at Dubai and Mumbai.
+- **D. Bloom:** on the wall's `glow` gain, benched on its own.
+- **E. Past aero-3 (flags, off by default):** off-axis pane frusta, water glint, and the like.
+
+What is still missing today:
+
 - The wall-clock rotation (`destinationAt`) and the real-sun clock for a wall pane with nothing pushed.
 - Trees, wing, moon, roads in the ground's day texture, the ground's detail map and sea repaint,
   and the post passes (bloom). Add them before reading a win as a verdict.

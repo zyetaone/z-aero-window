@@ -6,6 +6,7 @@
 //!           [--aa 0] [--novsync] [--seconds 600] [--csv out.csv]   window (Mac: Metal, Pi: Vulkan/GL)
 //!           [--weather scattered] [--clouds 1]       aero-3's ?weather= and ?clouds= (0: no clouds)
 //!           [--buildings 0]                          ablation only: aero-3 has no switch for them
+//!           [--ride 0]                               aero-3's ?ride=0: no turbulence
 //!           [--look aero3]                           aero-3's night exactly (default: more lit rooms, darker fields)
 //!           [--role left|center|right] [--yaw deg]  aero-3's ?role= (outer panes ±24°) and ?yaw=
 //!           [--wall http://<lead-pi>:<port>]         follow aero-3's wall (/api/wall) on the real clock
@@ -62,6 +63,8 @@ struct Args {
     blank: bool,
     /// --look aero3: aero-3's night exactly (for like-for-like shots); default is the brighter city.
     aero3_look: bool,
+    /// aero-3's ?ride=: the airframe's pitch, roll and heave in rough air (--ride 0: a still camera).
+    ride: bool,
 }
 
 fn args() -> Args {
@@ -96,6 +99,7 @@ fn args() -> Args {
         haze_mix: 0.12,
         blank: false,
         aero3_look: get("--look").as_deref() == Some("aero3"),
+        ride: num("--ride") != Some(0.0),
     }
 }
 
@@ -162,6 +166,7 @@ struct Scene {
     haze_mix: f64,
     blank: bool,
     aero3_look: bool,
+    ride: bool,
 }
 
 impl Scene {
@@ -226,6 +231,7 @@ impl Scene {
             haze_mix: a.haze_mix,
             blank: a.blank,
             aero3_look: a.aero3_look,
+            ride: a.ride,
         }
     }
 
@@ -258,7 +264,10 @@ impl Scene {
         let (x, z) = (self.ground.pin.0 + p.x, self.ground.pin.1 + p.z);
         let floor = self.ground.ground_at(x, z) + 2000.0;
         let y = (self.ground_m + self.alt.unwrap_or(self.track.cruise_m + p.climb_m)).max(floor);
-        let aircraft = DQuat::from_rotation_y(p.heading) * DQuat::from_rotation_z(-p.bank);
+        // motion.ts: the air under the airframe, on the wall clock like the path (three panes, one bump).
+        let ride = if self.ride { flight::ride_at(self.weather.seed, sec, self.weather.turbulence, y - self.ground_m) } else { flight::Ride { pitch: 0.0, roll: 0.0, heave_m: 0.0 } };
+        let y = y + ride.heave_m;
+        let aircraft = DQuat::from_rotation_y(p.heading) * DQuat::from_rotation_x(ride.pitch) * DQuat::from_rotation_z(-p.bank + ride.roll);
         let q = aircraft * DQuat::from_rotation_y(p.look + self.yaw) * DQuat::from_rotation_x(self.pitch);
         let (fwd, up) = ((q * DVec3::Z).as_vec3(), (q * DVec3::Y).as_vec3());
         let eye = Vec3::new(x as f32, y as f32, z as f32);
