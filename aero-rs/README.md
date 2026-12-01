@@ -16,7 +16,7 @@ It draws aero-3's ground with the same tiles, grids, sizes and flight:
 - **Flight:** `path.ts`, ported line for line. `cargo test` checks it against aero-3's own numbers.
 - **Night:** `maps.ts` nightGround, decoded from display space as Babylon does (before this fix the
   ground term was linear and lit every field amber). By default the city is brighter than aero-3:
-  rooms lit 2.5× and in 0.3 of cells instead of 0.12, the VIIRS ground glow at 0.4 (at ~600 m a
+  rooms lit 2.5× and in 0.3 of cells instead of 0.12, the VIIRS ground glow at 0.12 and the ground's moonlight at a fifth (at ~600 m a
   pixel it reads 0.9+ over the whole near patch, fields too), and the walls' moonlight at 0.35. Every change costs
   the GPU nothing extra. `--look aero3` restores aero-3's values exactly, for like-for-like screenshots.
 - **Ride:** `motion.ts` rideAt, pinned: pitch, roll and heave in rough air on the wall second and

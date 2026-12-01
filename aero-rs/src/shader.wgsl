@@ -100,13 +100,13 @@ fn ground_fs(in: GroundOut) -> @location(0) vec4<f32> {
     let k = smoothstep(0.35, 0.75, lamp) * (0.25 + 0.6 * lamp * lamp) * 0.12;
     let lit = smoothstep(0.3, 0.8, lamp) * 0.3;
     let disp = vec3(1.0, 150.0 / 255.0, 60.0 / 255.0) * k + pow(albedo, vec3(1.0 / 2.2)) * vec3(1.0, 0.8, 0.6) * lit;
-    // The brighter city (look.w 1) keeps 0.4 of it: VIIRS is ~600 m a pixel and reads 0.9+ over
+    // The brighter city (look.w 1) keeps 0.12 of it: VIIRS is ~600 m a pixel and reads 0.9+ over
     // the whole near patch, fields too, so no knee can find the districts; the lamps and lit rooms
     // carry the city instead (aero-1's lesson: soft VIIRS lit whole districts as one amber soak).
-    c += pow(min(disp, vec3(1.0)), vec3(2.2)) * f.look.z * mix(1.0, 0.4, f.look.w);
+    c += pow(min(disp, vec3(1.0)), vec3(2.2)) * f.look.z * mix(1.0, 0.12, f.look.w);
     // Moonlight; the brighter city (look.w 1) keeps unlit ground and walls darker, as aero-1's dark void.
-    // The ground keeps aero-3's full moonlight (fields read as land, cool and dim); the walls don't.
-    c += albedo * vec3(0.05, 0.06, 0.09) * 0.25 * night;
+    // The brighter city keeps a fifth of the moonlight: night is the lamps, not a dusk-lit ground.
+    c += albedo * vec3(0.05, 0.06, 0.09) * 0.25 * night * mix(1.0, 0.2, f.look.w);
 
     let fog = 1.0 - exp(-dist / f.look.y);
     c = mix(c, sky(-v), fog * 0.9);
@@ -293,7 +293,7 @@ fn wing_fs(in: WingOut) -> @location(0) vec4<f32> {
     // lamps washing the skin near them, the strobe flashing it white.
     let v = normalize(f.eye.xyz - in.world);
     let glint = pow(max(dot(reflect(-sun, n), v), 0.0), 40.0) * 0.6 * (1.0 - night);
-    let wash = in.color.a * in.color.a * 1.2;
+    let wash = in.color.a * in.color.a * 0.5;
     c += (sun_color(sun) * glint + in.color.rgb * (pow(f.wing_light.rgb, vec3(2.2)) * wash * night + vec3(f.wing_light.w * wash * 2.0))) * f.look.w;
     return vec4(tone(c), 1.0);
 }
