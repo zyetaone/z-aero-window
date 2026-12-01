@@ -100,12 +100,13 @@ fn ground_fs(in: GroundOut) -> @location(0) vec4<f32> {
     let k = smoothstep(0.35, 0.75, lamp) * (0.25 + 0.6 * lamp * lamp) * 0.12;
     let lit = smoothstep(0.3, 0.8, lamp) * 0.3;
     let disp = vec3(1.0, 150.0 / 255.0, 60.0 / 255.0) * k + pow(albedo, vec3(1.0 / 2.2)) * vec3(1.0, 0.8, 0.6) * lit;
-    // The brighter city (look.w 1) keeps a quarter of it: VIIRS is ~600 m a pixel and reads 0.9+ over
+    // The brighter city (look.w 1) keeps 0.4 of it: VIIRS is ~600 m a pixel and reads 0.9+ over
     // the whole near patch, fields too, so no knee can find the districts; the lamps and lit rooms
     // carry the city instead (aero-1's lesson: soft VIIRS lit whole districts as one amber soak).
-    c += pow(min(disp, vec3(1.0)), vec3(2.2)) * f.look.z * mix(1.0, 0.25, f.look.w);
+    c += pow(min(disp, vec3(1.0)), vec3(2.2)) * f.look.z * mix(1.0, 0.4, f.look.w);
     // Moonlight; the brighter city (look.w 1) keeps unlit ground and walls darker, as aero-1's dark void.
-    c += albedo * vec3(0.05, 0.06, 0.09) * 0.25 * night * mix(1.0, 0.35, f.look.w);
+    // The ground keeps aero-3's full moonlight (fields read as land, cool and dim); the walls don't.
+    c += albedo * vec3(0.05, 0.06, 0.09) * 0.25 * night;
 
     let fog = 1.0 - exp(-dist / f.look.y);
     c = mix(c, sky(-v), fog * 0.9);
@@ -261,12 +262,13 @@ fn haze_fs(in: HazeOut) -> @location(0) vec4<f32> {
 }
 
 // ---- Wing: wing.ts, aero-2's 737 wing on the airframe; lambert as the buildings, its own night fill ----
-struct WingOut { @builtin(position) pos: vec4<f32>, @location(0) normal: vec3<f32>, @location(1) color: vec4<f32> };
+struct WingOut { @builtin(position) pos: vec4<f32>, @location(0) normal: vec3<f32>, @location(1) color: vec4<f32>, @location(2) world: vec3<f32> };
 
 @vertex
 fn wing_vs(@location(0) pos: vec3<f32>, @location(1) normal: vec3<f32>, @location(2) color: vec4<f32>) -> WingOut {
     // The mount mirrors a left window's wing; a mirror is its own inverse transpose, so normals take it too.
-    return WingOut(f.view_proj * (f.wing * vec4(pos, 1.0)), (f.wing * vec4(normal, 0.0)).xyz, color);
+    let world = f.wing * vec4(pos, 1.0);
+    return WingOut(f.view_proj * world, (f.wing * vec4(normal, 0.0)).xyz, color, world.xyz);
 }
 
 @fragment
@@ -287,5 +289,11 @@ fn wing_fs(in: WingOut) -> @location(0) vec4<f32> {
     var c = in.color.rgb * (max(dot(n, sun), 0.0) * sun_color(sun) * 0.6 + vec3(0.32, 0.38, 0.48) * 0.5) * (1.0 - night);
     // wing.ts: at night a faint cool fill, as moonlight and the cabin's spill catch the near metal.
     c += in.color.rgb * vec3(0.05, 0.06, 0.09) * 0.3 * night;
+    // Past aero-3 (off under --look aero3): the sun glancing off the painted metal, and the tip
+    // lamps washing the skin near them, the strobe flashing it white.
+    let v = normalize(f.eye.xyz - in.world);
+    let glint = pow(max(dot(reflect(-sun, n), v), 0.0), 40.0) * 0.6 * (1.0 - night);
+    let wash = in.color.a * in.color.a * 1.2;
+    c += (sun_color(sun) * glint + in.color.rgb * (pow(f.wing_light.rgb, vec3(2.2)) * wash * night + vec3(f.wing_light.w * wash * 2.0))) * f.look.w;
     return vec4(tone(c), 1.0);
 }

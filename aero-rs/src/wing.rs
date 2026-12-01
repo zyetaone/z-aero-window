@@ -22,7 +22,8 @@ const TIP: DVec3 = DVec3::new(7.0, 0.55, -3.5);
 pub struct Vertex {
     pub pos: [f32; 3],
     pub normal: [f32; 3],
-    /// Linear albedo; a 0 surface, 1 the nav light, 2 the strobe.
+    /// Linear albedo; a under 0.5 a surface (0.45 at the tip lamps falling to 0 a few metres off:
+    /// how much of their light it catches), 1 the nav light, 2 the strobe.
     pub color: [f32; 4],
 }
 
@@ -105,6 +106,7 @@ pub fn load(path: &std::path::Path, seat: &str) -> Option<(Vec<Vertex>, Vec<u32>
         Some((out, n))
     };
     let base = root(seat);
+    let tip = base.transform_point3(TIP);
     let (mut vertices, mut indices) = (Vec::new(), Vec::new());
     // Depth-first from the scene's roots, each node's matrix or TRS under its parent's.
     let mut stack: Vec<(u64, DMat4)> = j["scenes"][j["scene"].as_u64().unwrap_or(0) as usize]["nodes"].as_array()?.iter().filter_map(|n| Some((n.as_u64()?, base))).collect();
@@ -133,7 +135,8 @@ pub fn load(path: &std::path::Path, seat: &str) -> Option<(Vec<Vertex>, Vec<u32>
             for (q, n) in pos.chunks(3).zip(nrm.chunks(3)) {
                 let w = world.transform_point3(DVec3::new(q[0], q[1], q[2]));
                 let n = normal_m.transform_vector3(DVec3::new(n[0], n[1], n[2])).normalize_or_zero();
-                vertices.push(Vertex { pos: w.as_vec3().to_array(), normal: n.as_vec3().to_array(), color: [rgb[0] as f32, rgb[1] as f32, rgb[2] as f32, 0.0] });
+                let near_tip = 0.45 * (-w.distance(tip) / (0.7 * SCALE)).exp();
+                vertices.push(Vertex { pos: w.as_vec3().to_array(), normal: n.as_vec3().to_array(), color: [rgb[0] as f32, rgb[1] as f32, rgb[2] as f32, near_tip as f32] });
             }
             match p["indices"].as_u64() {
                 Some(i) => indices.extend(read(i)?.0.iter().map(|&k| first + k as u32)),

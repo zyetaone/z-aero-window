@@ -70,6 +70,7 @@ struct Args {
     /// aero-3's ?wing= and ?seat=: the wing out of the window, and which row (else the visit's own).
     wing: bool,
     seat: Option<String>,
+    role: Option<String>,
 }
 
 fn args() -> Args {
@@ -106,6 +107,7 @@ fn args() -> Args {
         aero3_look: get("--look").as_deref() == Some("aero3"),
         ride: num("--ride") != Some(0.0),
         wing: num("--wing") != Some(0.0),
+        role: get("--role"),
         seat: get("--seat").filter(|s| ["behind", "over", "ahead"].contains(&s.as_str())),
     }
 }
@@ -223,7 +225,17 @@ impl Scene {
         };
         // plan.ts seatFor: the visit's row, unless pinned.
         let slot = (a.sec / flight::DWELL_SEC).floor();
-        let seat = a.seat.clone().unwrap_or_else(|| wing::seat_for(flight::hash(slot * 0x9e3779b1u32 as f64 + 7.0)).into());
+        // A wall pane sits in its own row, as the windows of one cabin do (aero-1's fuselageOffset):
+        // the pane toward the nose ahead of the wing, the centre over it, the aft one behind. Out of
+        // a right window the nose is to the left. A lone pane takes the visit's row, as aero-3.
+        let side = flight::track_at(a.sec, ground_m, orbit_m).pose(a.sec).look.sin();
+        let by_role = match (a.role.as_deref(), side < 0.0) {
+            (Some("center"), _) => Some("over"),
+            (Some("left"), false) | (Some("right"), true) => Some("ahead"),
+            (Some("left"), true) | (Some("right"), false) => Some("behind"),
+            _ => None,
+        };
+        let seat = a.seat.clone().or(by_role.map(String::from)).unwrap_or_else(|| wing::seat_for(flight::hash(slot * 0x9e3779b1u32 as f64 + 7.0)).into());
         let wing = a.wing.then(|| wing::load(&dirs.models.join("wing.glb"), &seat)).flatten();
         match &wing {
             Some((v, _)) => eprintln!("aero-rs: wing, {} seat, {} vertices", seat, v.len()),
@@ -271,7 +283,8 @@ impl Scene {
             to_sun: sun.to_array(),
             dark,
             sun_color,
-            ambient: [0.3, 0.34, 0.4].map(|c| c * (1.0 - dark)),
+            // Raised from 0.3..0.4: the deck read grey beside aero-3's white noon cumulus (smoke shot).
+            ambient: [0.55, 0.6, 0.68].map(|c| c * (1.0 - dark)),
             to_moon: [0.0, 1.0, 0.0],
             moon_gain: 0.0,
             city_glow: dark * self.weather.lights,
