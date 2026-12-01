@@ -39,6 +39,35 @@ fn sky(dir: vec3<f32>) -> vec3<f32> {
     return c;
 }
 
+fn hash2(p: vec2<f32>) -> f32 {
+    return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453);
+}
+
+fn vnoise(p: vec2<f32>) -> f32 {
+    let i = floor(p);
+    let u = fract(p) * fract(p) * (3.0 - 2.0 * fract(p));
+    return mix(mix(hash2(i), hash2(i + vec2(1.0, 0.0)), u.x), mix(hash2(i + vec2(0.0, 1.0)), hash2(i + vec2(1.0, 1.0)), u.x), u.y);
+}
+
+// Past aero-3 (off under --look aero3): a sheet of high cloud drawn in the sky itself, no cards.
+// The day's weather deals its amount (ui.w, the cirrus tier's cover) and its kind from the seed
+// (sky.x is unused by it; the pattern's offset rides in ui.w's fraction): long wind-combed streaks
+// on some days, a mackerel ripple on others. It drifts on the wall clock, so panes agree.
+fn high_cloud(dir: vec3<f32>) -> f32 {
+    let cover = floor(f.ui.w) * 0.01;
+    if cover <= 0.0 || dir.y < 0.015 { return 0.0; }
+    let kind = fract(f.ui.w);
+    // A plane 4 km over the aircraft; uv in units of 6 km.
+    let uv = dir.xz / dir.y * 0.66 + vec2(f.screen.z * 0.0004, kind * 97.0);
+    let stretch = mix(vec2(0.35, 1.6), vec2(1.0, 1.0), step(0.5, kind));
+    var n = vnoise(uv * stretch) * 0.55 + vnoise(uv * stretch * 2.3 + 7.0) * 0.3 + vnoise(uv * stretch * 5.1 + 3.0) * 0.15;
+    // Mackerel days: fine ripples across the sheet.
+    n -= step(0.5, kind) * 0.12 * (0.5 + 0.5 * sin(uv.x * 9.0 + n * 6.0));
+    let body = smoothstep(1.0 - 0.6 * cover, 1.15 - 0.6 * cover, n + 0.25);
+    // Thin toward the horizon, where the cards and the haze take over.
+    return body * smoothstep(0.015, 0.12, dir.y) * 0.75;
+}
+
 // The sun's colour on a lit surface: white high, orange low.
 fn sun_color(sun: vec3<f32>) -> vec3<f32> {
     return mix(vec3(1.0, 0.96, 0.9), vec3(1.0, 0.55, 0.3), pow(1.0 - max(sun.y, 0.0), 4.0));
@@ -61,7 +90,15 @@ fn sky_vs(@builtin(vertex_index) i: u32) -> SkyOut {
 fn sky_fs(in: SkyOut) -> @location(0) vec4<f32> {
     let far = f.inv_view_proj * vec4(in.ndc, 0.5, 1.0);
     let dir = normalize(far.xyz / far.w - f.eye.xyz);
-    return vec4(tone(sky(dir)), 1.0);
+    var c = sky(dir);
+    let hc = high_cloud(dir) * f.look.w;
+    if hc > 0.0 {
+        let sun = f.sun.xyz;
+        // Lit white by day, the sun's colour when it is low, a faint grey by night; brighter toward the sun.
+        let lit = (sun_color(sun) * (0.85 + 0.6 * pow(max(dot(dir, sun), 0.0), 8.0)) * (1.0 - f.sun.w) + vec3(0.012, 0.014, 0.02) * f.sun.w);
+        c = mix(c, lit, hc);
+    }
+    return vec4(tone(c), 1.0);
 }
 
 struct GroundOut {
@@ -92,6 +129,10 @@ fn ground_fs(in: GroundOut) -> @location(0) vec4<f32> {
     let sun_col = sun_color(sun);
     var c = albedo * (ndl * sun_col * 1.5 + vec3(0.32, 0.38, 0.48) * 0.5) * (1.0 - night);
     c += sun_col * pow(max(dot(reflect(-sun, n), v), 0.0), 120.0) * wet * 2.0 * (1.0 - night);
+    // Past aero-3: water takes the sky at a glance (Schlick, F0 0.02) and a wide wind-roughened glint.
+    let fres = (0.02 + 0.98 * pow(1.0 - max(dot(n, v), 0.0), 5.0)) * wet * f.look.w;
+    c = mix(c, sky(reflect(-v, n)), fres * 0.8);
+    c += sun_col * pow(max(dot(reflect(-sun, n), v), 0.0), 18.0) * wet * 0.35 * (1.0 - night) * f.look.w;
     // Night: aero-3's nightGround (maps.ts), in the shader instead of baked at boot. Raw VIIRS
     // over a city is mid-bright almost everywhere, so the knee sits at 0.35..0.75: a faint
     // amber carpet (GLOW 0.12) and the real ground showing warm where a district is lit (REVEAL 0.3).
@@ -109,7 +150,7 @@ fn ground_fs(in: GroundOut) -> @location(0) vec4<f32> {
     // The brighter city keeps a fifth of the moonlight: night is the lamps, not a dusk-lit ground.
     c += albedo * vec3(0.05, 0.06, 0.09) * 0.25 * night * mix(1.0, 0.08, f.look.w);
 
-    let fog = 1.0 - exp(-dist / f.look.y);
+    let fog = 1.0 - exp(-dist / (f.look.y * mix(1.0, 1.7, f.look.w)));
     c = mix(c, sky(-v), fog * 0.9);
     return vec4(tone(c), 1.0);
 }

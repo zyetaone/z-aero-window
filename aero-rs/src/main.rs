@@ -336,7 +336,8 @@ impl Scene {
             groups: [self.groups[0] as f32, self.groups[1] as f32, self.groups[2] as f32, if self.blank { 1.0 } else { 0.0 }],
             wing: wing.to_cols_array_2d(),
             wing_light: wing::lights(side, self.dark(), sec),
-            ui: [0.0, self.clock as f32, 0.0, 0.0],
+            // w: the sky's own high cloud: whole part its cover in hundredths (the day's cirrus tier), fraction its kind.
+            ui: [0.0, self.clock as f32, 0.0, (self.weather.cover[2] * 40.0).min(99.0).floor() as f32 + (flight::hash(self.weather.seed + 21.0) * 0.98) as f32],
         }
     }
 
@@ -937,7 +938,7 @@ fn shot(a: &Args, path: &str) {
     let mut f = scene.frame(a.sec, w, h);
     // AERO_SHOT_UI=blind,clock: the cabin overlay in a shot (the blind's fall, the clock up), for checking it.
     if let Some(v) = std::env::var("AERO_SHOT_UI").ok().and_then(|v| v.split(',').map(|x| x.parse::<f32>().ok()).collect::<Option<Vec<_>>>()).filter(|v| v.len() == 2) {
-        f.ui = [v[0], f.ui[1], v[1], 0.0];
+        f.ui = [v[0], f.ui[1], v[1], f.ui[3]];
     }
     r.draw(&out.create_view(&Default::default()), &f, scene.cards(a.sec, f.eye));
     let buf = r.device.create_buffer(&wgpu::BufferDescriptor { label: None, size: (w * h * 4) as u64, usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ, mapped_at_creation: false });
@@ -1035,7 +1036,7 @@ impl App {
     }
 
     /// Once a frame: ease the blind, run the day under a held finger. Returns the uniform's ui.
-    fn cabin(&mut self) -> [f32; 4] {
+    fn cabin(&mut self) -> [f32; 3] {
         let now = Instant::now();
         let dt = self.touch.last.replace(now).map_or(0.0, |t| (now - t).as_secs_f32());
         let t = &mut self.touch;
@@ -1044,11 +1045,11 @@ impl App {
         }
         // A finger held still for 0.6 s runs the sun at two hours a second, with the clock up.
         let held = t.press.is_some_and(|(t0, _)| !t.dragging && t0.elapsed().as_secs_f64() > 0.6);
-        let Some(scene) = self.scene.as_mut() else { return [0.0; 4] };
+        let Some(scene) = self.scene.as_mut() else { return [0.0; 3] };
         if held {
             scene.set_clock(scene.clock + 2.0 * dt as f64);
         }
-        [t.blind, scene.clock as f32, if t.clock_on || held { 1.0 } else { 0.0 }, 0.0]
+        [t.blind, scene.clock as f32, if t.clock_on || held { 1.0 } else { 0.0 }]
     }
 }
 
@@ -1181,7 +1182,7 @@ impl ApplicationHandler for App {
                 // A wall pane flies on the real clock, as aero-3's Date.now(), so its panes agree.
                 let sec = if self.wall.is_some() { unix_now() } else { self.args.sec + self.start.elapsed().as_secs_f64() };
                 let mut f = scene.frame(sec, cfg.width, cfg.height);
-                f.ui = ui;
+                f.ui = [ui[0], ui[1], ui[2], f.ui[3]];
                 r.draw(&frame.texture.create_view(&Default::default()), &f, scene.cards(sec, f.eye));
                 let cpu_ms = cpu.elapsed().as_secs_f64() * 1000.0;
                 window.pre_present_notify();

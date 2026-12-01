@@ -37,6 +37,12 @@ It draws aero-3's ground with the same tiles, grids, sizes and flight:
   and the blind follows the finger; past 120 px it comes down, a different city loads behind it,
   and it lifts. A tap shows the solar clock (seven segments, no font). A finger held still runs
   the sun at two hours a second (not in aero-3). Touch or mouse. Not yet tried on a touchscreen.
+- **Sky, water and air past aero-3 (all off under `--look aero3`):** a sheet of high cloud drawn
+  in the sky shader, no cards: its amount is the day's cirrus cover and its kind (wind-combed
+  streaks or a mackerel ripple) comes from the day's seed, drifting on the wall clock; water takes
+  the sky at a glance (Schlick) and a wide glint; the air is 1.7× clearer. The high cloud costs
+  three noise lookups on every sky pixel: not measured on a Pi, so `rust`/`rustfull` numbers taken
+  with it are not like-for-like with aero-3 (bench with `--look aero3` for that).
 - **Clouds:** `clouds.ts` and `weather.ts`, ported line for line: the same seeded puffs in four
   tiers (823 for Hyderabad on a scattered day), wind, wrap, shading and 30-frame back-to-front
   sort, as one instanced alpha-blended draw from the same sprite sheet, sampled as Babylon's
