@@ -56,6 +56,11 @@ pub struct Weather {
 }
 
 /// weatherFor(place, ms, named). An unknown `named` deals the day's own, as aero-3 does.
+/// weather.ts REGIME_NAMES.includes: a name a wall push may carry.
+pub fn is_regime(name: &str) -> bool {
+    REGIMES.iter().any(|g| g.name == name)
+}
+
 pub fn weather_for(place: &str, ms: f64, named: Option<&str>) -> Weather {
     let day = (ms / 86_400_000.0).floor();
     let place_h = place.chars().fold(7.0, |h, c| h * 31.0 + c as u32 as f64);

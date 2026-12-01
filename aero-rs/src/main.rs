@@ -6,6 +6,8 @@
 //!           [--aa 0] [--novsync] [--seconds 600] [--csv out.csv]   window (Mac: Metal, Pi: Vulkan/GL)
 //!           [--weather scattered] [--clouds 1]       aero-3's ?weather= and ?clouds= (0: no clouds)
 //!           [--buildings 0]                          ablation only: aero-3 has no switch for them
+//!           [--role left|center|right] [--yaw deg]  aero-3's ?role= (outer panes ±24°) and ?yaw=
+//!           [--wall http://<lead-pi>:<port>]         follow aero-3's wall (/api/wall) on the real clock
 //!   aero-rs --shot out.png [--place ..] [--clock ..]  one 2560×1080 frame, no window
 //!   aero-rs --watch 600 [--csv out.csv]               meter only: run it beside aero-3
 
@@ -17,6 +19,7 @@ mod stars;
 mod terrain;
 mod buildings;
 mod clouds;
+mod wall;
 mod weather;
 
 use glam::{DQuat, DVec3, Mat4, Vec3, Vec4};
@@ -32,6 +35,7 @@ use winit::window::{Fullscreen, Window, WindowId};
 const DEPTH: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 const FOV_Y: f32 = 45.0 * std::f32::consts::PI / 180.0; // aero-3 main.ts camera.fov
 
+#[derive(Clone)]
 struct Args {
     place: String,
     clock: f64,
@@ -47,6 +51,14 @@ struct Args {
     weather: Option<String>,
     clouds: f64,
     buildings: bool,
+    /// The pane's yaw off the centre, rad (plan.ts paneYaw).
+    yaw: f64,
+    wall: Option<String>,
+    /// The Lights mix (main.ts `mix`): street, building and far lamp groups, and the haze sheet's gain.
+    groups: [f64; 3],
+    haze_mix: f64,
+    /// A wall in blind or standby mode: nothing drawn.
+    blank: bool,
 }
 
 fn args() -> Args {
@@ -70,7 +82,39 @@ fn args() -> Args {
         weather: get("--weather"),
         clouds: num("--clouds").unwrap_or(1.0),
         buildings: num("--buildings") != Some(0.0),
+        // plan.ts ROLE_YAW: the outer two panes look 24° off the centre; ?yaw= sets it exactly.
+        yaw: num("--yaw").unwrap_or(match get("--role").as_deref() {
+            Some("left") => -24.0,
+            Some("right") => 24.0,
+            _ => 0.0,
+        }) * flight::RAD,
+        wall: get("--wall"),
+        groups: [1.0; 3],
+        haze_mix: 0.12,
+        blank: false,
     }
+}
+
+impl Args {
+    /// This run with a wall push over it: plan.ts's URL > wall, except that aero-rs's own flags
+    /// always carry a value, so the wall wins where it says something (a wall pane passes none).
+    /// Gains replace the mix, never multiply it (main.ts).
+    fn with(&self, w: &wall::Wall) -> Args {
+        Args {
+            place: w.place.clone().unwrap_or_else(|| self.place.clone()),
+            weather: w.weather.clone().or_else(|| self.weather.clone()),
+            clock: w.clock.unwrap_or(self.clock),
+            alt: w.alt.or(self.alt),
+            groups: [w.street.unwrap_or(1.0), w.building.unwrap_or(1.0), w.far.unwrap_or(1.0)],
+            haze_mix: w.haze.unwrap_or(0.12),
+            blank: w.mode.is_some(),
+            ..self.clone()
+        }
+    }
+}
+
+fn unix_now() -> f64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64())
 }
 
 #[repr(C)]
@@ -87,6 +131,8 @@ struct FrameUniform {
     screen: [f32; 4],
     /// x latitude rad, y local sidereal angle rad, z stars' gain, w city haze's gain.
     sky: [f32; 4],
+    /// The lamp groups' gains: x street, y building, z far towns; w 1 for a blank (blind, standby) wall.
+    groups: [f32; 4],
 }
 
 /// The scene this run renders: the place, its ground, its flight, its sun.
@@ -107,6 +153,10 @@ struct Scene {
     lst: f64,
     stars: Vec<stars::Star>,
     haze: (image::RgbaImage, Vec<haze::Vertex>, Vec<u32>),
+    yaw: f64,
+    groups: [f64; 3],
+    haze_mix: f64,
+    blank: bool,
 }
 
 impl Scene {
@@ -166,6 +216,10 @@ impl Scene {
             lst,
             stars: stars::build(),
             haze,
+            yaw: a.yaw,
+            groups: a.groups,
+            haze_mix: a.haze_mix,
+            blank: a.blank,
         }
     }
 
@@ -199,7 +253,7 @@ impl Scene {
         let floor = self.ground.ground_at(x, z) + 2000.0;
         let y = (self.ground_m + self.alt.unwrap_or(self.track.cruise_m + p.climb_m)).max(floor);
         let aircraft = DQuat::from_rotation_y(p.heading) * DQuat::from_rotation_z(-p.bank);
-        let q = aircraft * DQuat::from_rotation_y(p.look) * DQuat::from_rotation_x(self.pitch);
+        let q = aircraft * DQuat::from_rotation_y(p.look + self.yaw) * DQuat::from_rotation_x(self.pitch);
         let (fwd, up) = ((q * DVec3::Z).as_vec3(), (q * DVec3::Y).as_vec3());
         let eye = Vec3::new(x as f32, y as f32, z as f32);
         let right = up.cross(fwd).normalize();
@@ -210,11 +264,14 @@ impl Scene {
             inv_view_proj: vp.inverse().to_cols_array_2d(),
             eye: [eye.x, eye.y, eye.z, 1.0],
             sun: [self.sun.x, self.sun.y, self.sun.z, self.night],
-            look: [1.6, 60_000.0, 0.45, 0.0],
+            // z: the night ground's and windows' emissive, lighting.ts emissive/carpet: it follows
+            // dark (the sun's elevation, -8..2 deg) as aero-3's does, not the sky's night.
+            look: [1.6, 60_000.0, 0.45 * self.dark() as f32, 0.0],
             right: right.extend(0.0).to_array(),
             up: cam_up.extend(0.0).to_array(),
             screen: [w as f32, h as f32, sec.rem_euclid(86_400.0) as f32, self.lamp_gain()],
             sky: [self.lat as f32, self.lst as f32, self.stars_gain(), self.haze_gain()],
+            groups: [self.groups[0] as f32, self.groups[1] as f32, self.groups[2] as f32, if self.blank { 1.0 } else { 0.0 }],
         }
     }
 
@@ -232,10 +289,10 @@ impl Scene {
         1.0 - smoothstep(-14.0, -4.0, self.elevation_deg())
     }
 
-    /// lighting.ts haze: mix.haze (0.12) x the day's haze x dark. Under 0.002 aero-3 disables the sheet.
+    /// lighting.ts haze: mix.haze (0.12, or the wall's) x the day's haze x dark. Under 0.002 aero-3 disables the sheet.
     /// ponytail: aero-3 divides by its exposure, which multiplies the frame back; aero-rs has no exposure.
     fn haze_gain(&self) -> f32 {
-        (0.12 * self.weather.haze * self.dark()) as f32
+        (self.haze_mix * self.weather.haze * self.dark()) as f32
     }
 
     /// lighting.ts lampAlpha: the lamps follow the sun's elevation (dark), scaled by today's lights.
@@ -322,6 +379,11 @@ async fn adapter_device(instance: &wgpu::Instance, surface: Option<&wgpu::Surfac
     // lavapipe or llvmpipe would bench the CPU, not the V3D: refuse rather than report it.
     if info.device_type == wgpu::DeviceType::Cpu && std::env::var("AERO_ALLOW_CPU").is_err() {
         panic!("software adapter {}: not a GPU result (AERO_ALLOW_CPU=1 to run anyway)", info.name);
+    }
+    // No V3D Vulkan driver (mesa-vulkan-drivers) and wgpu falls back to GL quietly: a different
+    // renderer from the one the A/B is about, so refuse it on Linux rather than report it.
+    if cfg!(target_os = "linux") && info.backend == wgpu::Backend::Gl && std::env::var("AERO_ALLOW_GL").is_err() {
+        panic!("GL backend on {}: install mesa-vulkan-drivers (AERO_ALLOW_GL=1 to run anyway)", info.name);
     }
     let (device, queue) = adapter
         .request_device(&wgpu::DeviceDescriptor { label: Some("aero-rs"), required_limits: pi_limits(), ..Default::default() })
@@ -678,6 +740,12 @@ impl Renderer {
                 }),
                 ..Default::default()
             });
+            // A wall in blind or standby: the cleared black frame and nothing on it.
+            if frame.groups[3] > 0.5 {
+                drop(pass);
+                self.queue.submit([enc.finish()]);
+                return;
+            }
             pass.set_bind_group(0, &self.frame_bind, &[]);
             pass.set_pipeline(&self.sky);
             pass.draw(0..3, 0..1);
@@ -792,6 +860,35 @@ struct App {
     renderer: Option<Renderer>,
     meter: Option<meter::Meter>,
     start: Instant,
+    /// The wall's new versions, and a changeover being built: its due second and the next scene.
+    wall: Option<std::sync::mpsc::Receiver<wall::Wall>>,
+    next: Option<(f64, std::thread::JoinHandle<Scene>)>,
+    /// Frames in a row with no surface texture: X restarted or the device was lost.
+    lost: u32,
+}
+
+impl App {
+    /// A wall push: build its scene off the render thread now; swap it in on applyAt (main.ts
+    /// reloads then, under its blind). ponytail: no blind, the frame just changes on the second.
+    fn changeover(&mut self) {
+        if let Some(w) = self.wall.as_ref().and_then(|rx| rx.try_iter().last()) {
+            let due = w.apply_at.min(unix_now() + wall::MAX_WAIT_SEC);
+            let mut a = self.args.with(&w);
+            a.sec = due;
+            eprintln!("aero-rs: wall v{} ({}) due in {:.1}s", w.version, a.place, due - unix_now());
+            self.next = Some((due, std::thread::spawn(move || Scene::load(&a))));
+        }
+        let ready = self.next.as_ref().is_some_and(|(due, h)| unix_now() >= *due && h.is_finished());
+        let (Some(r), Some(cfg)) = (self.renderer.as_ref(), self.config.as_ref()) else { return };
+        if !ready {
+            return;
+        }
+        let (due, h) = self.next.take().unwrap();
+        let Ok(scene) = h.join() else { return eprintln!("aero-rs: the wall's scene failed to load; staying put") };
+        eprintln!("aero-rs: changed over {:+.2}s from the wall's second", unix_now() - due);
+        self.renderer = Some(Renderer::new(r.device.clone(), r.queue.clone(), cfg.format, self.args.msaa, &scene, cfg.width, cfg.height));
+        self.scene = Some(scene);
+    }
 }
 
 impl ApplicationHandler for App {
@@ -870,18 +967,31 @@ impl ApplicationHandler for App {
                 r.resize(s.width, s.height);
             }
             WindowEvent::RedrawRequested => {
+                self.changeover();
                 let (Some(surface), Some(r), Some(scene), Some(cfg), Some(window)) = (&self.surface, &self.renderer, self.scene.as_mut(), &self.config, &self.window) else { return };
                 let frame = match surface.get_current_texture() {
                     wgpu::CurrentSurfaceTexture::Success(t) | wgpu::CurrentSurfaceTexture::Suboptimal(t) => t,
-                    _ => {
+                    other => {
+                        // ponytail: reconfigure and retry; ~5 s of nothing (the surface is gone for
+                        // good) ends the run with its summary, and run.sh brings the kiosk back.
+                        self.lost += 1;
+                        if self.lost > 300 {
+                            eprintln!("aero-rs: no surface for 300 frames ({other:?}): giving up");
+                            if let Some(m) = self.meter.as_mut() {
+                                m.summary();
+                            }
+                            return el.exit();
+                        }
                         surface.configure(&r.device, cfg);
                         window.request_redraw();
                         return;
                     }
                 };
+                self.lost = 0;
                 // CPU ms: from a free swapchain image to submitted work, vsync wait excluded.
                 let cpu = Instant::now();
-                let sec = self.args.sec + self.start.elapsed().as_secs_f64();
+                // A wall pane flies on the real clock, as aero-3's Date.now(), so its panes agree.
+                let sec = if self.wall.is_some() { unix_now() } else { self.args.sec + self.start.elapsed().as_secs_f64() };
                 let f = scene.frame(sec, cfg.width, cfg.height);
                 r.draw(&frame.texture.create_view(&Default::default()), &f, scene.cards(sec, f.eye));
                 let cpu_ms = cpu.elapsed().as_secs_f64() * 1000.0;
@@ -909,7 +1019,18 @@ fn main() {
     if let Some(secs) = a.watch {
         return meter::watch(secs, a.csv.as_deref());
     }
+    // main.ts: the wall as it stands at boot (three tries), then a poll every 5 s.
+    let (a, wall) = match a.wall.clone() {
+        Some(origin) => {
+            let boot = wall::fetch(&origin);
+            eprintln!("aero-rs: wall {origin}: {}", boot.as_ref().map_or("unreachable, flying the flags".into(), |w| format!("v{}", w.version)));
+            let mut run = boot.as_ref().map_or_else(|| a.clone(), |w| a.with(w));
+            run.sec = unix_now();
+            (run, Some(wall::follow(origin, boot.map_or(0.0, |w| w.version))))
+        }
+        None => (a, None),
+    };
     let el = EventLoop::new().expect("event loop");
-    let mut app = App { args: a, scene: None, window: None, surface: None, config: None, renderer: None, meter: None, start: Instant::now() };
+    let mut app = App { args: a, scene: None, window: None, surface: None, config: None, renderer: None, meter: None, start: Instant::now(), wall, next: None, lost: 0 };
     el.run_app(&mut app).expect("run");
 }

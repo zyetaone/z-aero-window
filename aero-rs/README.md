@@ -62,6 +62,7 @@ which aero-rs does not. Both halves draw buildings, lamps, stars and the city ha
 | `src/haze.rs` | aero-3's haze.ts or lightDome changed |
 | `src/terrain.rs` | which tiles and meshes make the ground |
 | `src/shader.wgsl` | how it looks |
+| `src/wall.rs` | aero-3's ops/wall.ts changed (the test pins parsePush's rules) |
 | `src/meter.rs` | how it is measured (aero-1's fixed meter: 1000 / median period; plus fan and power) |
 | `src/main.rs` | wiring: window, GPU, `--shot` |
 
@@ -95,8 +96,13 @@ ssh -t <kiosk-user>@<pi> bash aero-bench-rs/run.sh aero3     --clock 12 --uncapp
 ```
 
 - **Before anything stops:** `run.sh` checks for `libxkbcommon-x11-0` and `libvulkan1` and prints the
-  `apt install` line if one is missing. If the run dies or ssh drops, a root timer brings the kiosk
-  back 15 minutes after the run's planned end.
+  `apt install` line if one is missing. If the run dies, a root timer brings the kiosk
+  back 15 minutes after the run's planned end. A dropped ssh no longer ends the run (`run.sh`
+  ignores the hangup and `tee -p` keeps the log), and sudo is kept fresh so the kiosk comes back
+  at the end, not 15 minutes later.
+- **Vulkan or nothing:** on Linux aero-rs refuses wgpu's quiet fall back to GL (no
+  `mesa-vulkan-drivers`): that would bench a different renderer. `AERO_ALLOW_GL=1` runs it anyway.
+  A surface that stays lost for 300 frames ends the run with its summary instead of spinning.
 - **Password:** `run.sh` asks once for the kiosk user's sudo password, because `aero.sudoers`
   does not allow stopping the kiosk. Fan and power read `n/a` if that user is not in the `video` group.
 - **Cool-down:** between runs, wait until `vcgencmd measure_temp` is back to the start temperature.
@@ -137,10 +143,26 @@ This visit can **kill** Rust, but it cannot crown it, because aero-rs draws less
   keeps since-boot bits (`0x50000` after any earlier hot run), so compare it with the run's `start` line:
   a since-boot bit that was not set at the start also voids the run.
 
+## On the wall (not for the bench)
+
+`--wall http://<lead-pi>:<port>` follows aero-3's wall (`src/wall.rs`, ops/wall.ts): the push
+standing at boot (three tries), then a poll every 5 s; a new version's scene is built on a
+background thread and swapped in on its `applyAt` second (at most 15 s after it is seen, as
+main.ts). Checked on a Mac against aero-3's own server: the change landed +0.00 s from the
+wall's second. A wall pane flies on the real clock (aero-3's `Date.now()`), so panes agree.
+`--role left|right` turns the pane 24° off the centre (plan.ts ROLE_YAW); `--yaw` sets it exactly.
+
+- **Used:** place, weather, clock, alt, the street/building/far lamp gains and the haze gain
+  (they replace the defaults, as main.ts's `mix`), and `mode` (blind and standby draw black).
+- **Checked but ignored:** scale, glow (no bloom), volume and media (no sound). A push with any
+  field out of range is ignored whole, as parsePush drops it.
+- **Not the same as aero-3:** with no place pushed, aero-rs stays on `--place` (aero-3 follows
+  the wall-clock rotation), and with no clock pushed it stays on `--clock` (aero-3 follows the
+  real sun). No blind comes down over a changeover: the frame changes on the second.
+
 ## Not built yet
 
-- The Bun server handing over `planFlight` and the wall. The scene is pinned by `--place`,
-  `--clock` and `--sec` for now.
+- The wall-clock rotation (`destinationAt`) and the real-sun clock for a wall pane with nothing pushed.
 - Trees, wing, moon, roads in the ground's day texture, the ground's detail map and sea repaint,
   and the post passes (bloom). Add them before reading a win as a verdict.
 - Lightning in a storm deck, and the moon's light on the clouds (it is 0 until the moon lands;

@@ -6,11 +6,12 @@ struct Frame {
     inv_view_proj: mat4x4<f32>,
     eye: vec4<f32>,
     sun: vec4<f32>,      // xyz direction, w = night 0..1
-    look: vec4<f32>,     // x exposure, y fog distance m, z lamp gain
+    look: vec4<f32>,     // x exposure, y fog distance m, z night ground and windows' emissive (x dark)
     right: vec4<f32>,    // the camera's right and up, world space
     up: vec4<f32>,
     screen: vec4<f32>,   // x, y size px, z wall-clock s of the day, w lamp gain
     sky: vec4<f32>,      // x latitude rad, y local sidereal rad, z stars' gain, w haze gain
+    groups: vec4<f32>,   // lamp group gains: x street, y building, z far towns; w blank wall
 };
 @group(0) @binding(0) var<uniform> f: Frame;
 
@@ -93,7 +94,7 @@ fn ground_fs(in: GroundOut) -> @location(0) vec4<f32> {
     // amber carpet (GLOW 0.12) and the real ground showing warm where a district is lit (REVEAL 0.3).
     let k = smoothstep(0.35, 0.75, lamp) * (0.25 + 0.6 * lamp * lamp) * 0.12;
     let lit = smoothstep(0.3, 0.8, lamp) * 0.3;
-    c += (vec3(1.0, 0.31, 0.042) * k + albedo * vec3(1.0, 0.64, 0.36) * lit) * f.look.z * night;
+    c += (vec3(1.0, 0.31, 0.042) * k + albedo * vec3(1.0, 0.64, 0.36) * lit) * f.look.z;
     c += albedo * vec3(0.05, 0.06, 0.09) * 0.25 * night;
 
     let fog = 1.0 - exp(-dist / f.look.y);
@@ -165,7 +166,7 @@ fn building_fs(in: BuildingOut) -> @location(0) vec4<f32> {
     let dist = length(to_eye);
     let albedo = 0.8 * in.color.rgb;
     var c = albedo * (max(dot(n, sun), 0.0) * sun_color(sun) * 1.5 + vec3(0.32, 0.38, 0.48) * 0.5) * occl * (1.0 - night);
-    c += textureSample(rooms, wrap_samp, in.uv).rgb * f.look.z * night;
+    c += textureSample(rooms, wrap_samp, in.uv).rgb * f.look.z;
     c += albedo * vec3(0.05, 0.06, 0.09) * 0.25 * night;
     let fog = 1.0 - exp(-dist / f.look.y);
     c = mix(c, sky(-to_eye / dist), fog * 0.9);
@@ -188,9 +189,10 @@ fn lamp_vs(@builtin(vertex_index) i: u32, @location(0) pos: vec3<f32>, @location
     let h = lamp_hash(floor(pos.xz));
     let far = 1.0 / (1.0 + pow(distance(pos, f.eye.xyz) / 18000.0, 2.0));
     let twinkle = 0.92 + 0.08 * sin(f.screen.z * (0.4 + 1.2 * h) + h * 6.2832);
-    // Haze dims distant lights and reddens them. The group gains (color.a) are all 1, as by default.
+    // Haze dims distant lights and reddens them; colour.a picks the group's gain (lights.ts).
     let hazed = mix(color.rgb * vec3(1.0, 0.72, 0.45), color.rgb, far);
-    return LampOut(vec4(clip.xy + size, clip.zw), corner, hazed * far * twinkle);
+    let group = select(select(f.groups.z, f.groups.y, color.a < 2.5), f.groups.x, color.a < 1.5);
+    return LampOut(vec4(clip.xy + size, clip.zw), corner, hazed * far * twinkle * group);
 }
 
 @fragment

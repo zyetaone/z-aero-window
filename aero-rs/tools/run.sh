@@ -13,6 +13,9 @@
 # --watch beside it for temp and CPU, and samples aero-3's own fps from /api/status.
 # Needs: tools/ship-pack.ts run once (the tiles), and for `aero3` the aero-3 bench kit in ~/aero-bench.
 set -euo pipefail
+# A dropped ssh must not end the run: ignore its hangup here and in every child, and `tee -p` keeps
+# writing the log after the terminal is gone (a dead tee would kill aero-rs on its next println).
+trap '' HUP
 KIT="$(cd "$(dirname "$0")" && pwd)"
 MODE="${1:?usage: run.sh rust|rustfull|aero3|aero3ported|aero3full [--place P] [--clock H] [--alt M] [--weather W] [--seconds S] [--uncapped]}"; shift
 # The weather is pinned on both halves: unpinned, aero-3 asks for the live sky and deals a cloud
@@ -45,8 +48,10 @@ done
 sudo -v || { echo "needs the kiosk user's sudo password: aero.sudoers does not allow systemctl stop" >&2; exit 1; }
 SAFETY="aero-bench-restore-$$"
 sudo systemd-run --quiet --unit "$SAFETY" --on-active="$((SECS + 900))" /bin/systemctl start aero-kiosk aero-updater.timer
+# sudo's cache lapses after 15 min, and an aero3 run (server wait + 600 s) ends near that: keep it fresh.
+(while sleep 60; do sudo -n -v 2>/dev/null; done) & KEEP=$!
 restore() {
-	kill ${BROWSER:-} ${SERVER:-} ${WATCH:-} 2>/dev/null || true
+	kill ${BROWSER:-} ${SERVER:-} ${WATCH:-} ${KEEP:-} 2>/dev/null || true
 	if sudo -n systemctl start aero-kiosk aero-updater.timer; then
 		sudo -n systemctl stop "$SAFETY.timer" 2>/dev/null || true
 		echo "kiosk and updater timer restored"
@@ -66,7 +71,7 @@ if [[ "$MODE" == rust* ]]; then
 	LAYERS=(--clouds 0)
 	[[ "$MODE" == rustfull ]] && LAYERS=()
 	DISPLAY=:0 "$KIT/aero-rs" --place "$PLACE" --clock "$CLOCK" --alt "$ALT" --weather "$WEATHER" "${LAYERS[@]}" --sec "$(date +%s)" --seconds "$SECS" ${UNCAPPED:+--novsync} \
-		--csv "$KIT/$STAMP.csv" | tee "$KIT/$STAMP.txt"
+		--csv "$KIT/$STAMP.csv" | tee -p "$KIT/$STAMP.txt"
 else
 	[[ -x "$HOME/aero-bench/aero-3-server" ]] || { echo "no ~/aero-bench/aero-3-server: run aero-3/tools/bench-kit.ts <user>@<pi>" >&2; exit 1; }
 	# No live kiosk state: the kiosk's pushed wall.json may carry a render `scale` (fewer pixels than
@@ -91,7 +96,7 @@ else
 	# aero-3's page posts Babylon's engine.getFps() (a rolling mean, not a median) every 30 s; keep every reading.
 	for _ in $(seq 1 $((SECS / 30))); do
 		sleep 30
-		echo "$(date +%T) $(curl -s http://127.0.0.1:3300/api/status)" | tee -a "$KIT/$STAMP-fps.txt"
+		echo "$(date +%T) $(curl -s http://127.0.0.1:3300/api/status)" | tee -p -a "$KIT/$STAMP-fps.txt"
 	done
 	wait $WATCH || true
 	tail -1 "$KIT/$STAMP.txt"
