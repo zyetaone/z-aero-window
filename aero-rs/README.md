@@ -16,7 +16,7 @@ It draws aero-3's ground with the same tiles, grids, sizes and flight:
 - **Flight:** `path.ts`, ported line for line. `cargo test` checks it against aero-3's own numbers.
 - **Night:** `maps.ts` nightGround, decoded from display space as Babylon does (before this fix the
   ground term was linear and lit every field amber). By default the city is brighter than aero-3:
-  rooms lit 2.5× and in 0.3 of cells instead of 0.12, the VIIRS ground glow at 0.12 and the ground's moonlight at a fifth (at ~600 m a
+  rooms lit 2.5× and in 0.3 of cells instead of 0.12, the VIIRS ground glow at 0.06 and the ground's moonlight at 0.08 (at ~600 m a
   pixel it reads 0.9+ over the whole near patch, fields too), and the walls' moonlight at 0.35. Every change costs
   the GPU nothing extra. `--look aero3` restores aero-3's values exactly, for like-for-like screenshots.
 - **Ride:** `motion.ts` rideAt, pinned: pitch, roll and heave in rough air on the wall second and
@@ -33,6 +33,10 @@ It draws aero-3's ground with the same tiles, grids, sizes and flight:
   cabin do: the pane toward the nose ahead of the wing, the centre over it, the aft one behind
   (`--seat` overrides). aero-3 gives all three panes the visit's one row. The wing also takes a sun
   glint and a small wash from its tip lamps; `--look aero3` turns those two off.
+- **Cabin gestures (a lone pane only, as cabin.ts loneGestures; never with `--wall`):** drag down
+  and the blind follows the finger; past 120 px it comes down, a different city loads behind it,
+  and it lifts. A tap shows the solar clock (seven segments, no font). A finger held still runs
+  the sun at two hours a second (not in aero-3). Touch or mouse. Not yet tried on a touchscreen.
 - **Clouds:** `clouds.ts` and `weather.ts`, ported line for line: the same seeded puffs in four
   tiers (823 for Hyderabad on a scattered day), wind, wrap, shading and 30-frame back-to-front
   sort, as one instanced alpha-blended draw from the same sprite sheet, sampled as Babylon's

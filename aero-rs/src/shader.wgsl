@@ -14,6 +14,7 @@ struct Frame {
     groups: vec4<f32>,   // lamp group gains: x street, y building, z far towns; w blank wall
     wing: mat4x4<f32>,   // the wing's mount, model to world (wing.ts)
     wing_light: vec4<f32>, // nav rgb (display values), w 1 while the strobe flashes
+    ui: vec4<f32>,       // the cabin: x blind 0 open..1 down, y solar hour shown, z 1 while the clock shows
 };
 @group(0) @binding(0) var<uniform> f: Frame;
 
@@ -103,10 +104,10 @@ fn ground_fs(in: GroundOut) -> @location(0) vec4<f32> {
     // The brighter city (look.w 1) keeps 0.12 of it: VIIRS is ~600 m a pixel and reads 0.9+ over
     // the whole near patch, fields too, so no knee can find the districts; the lamps and lit rooms
     // carry the city instead (aero-1's lesson: soft VIIRS lit whole districts as one amber soak).
-    c += pow(min(disp, vec3(1.0)), vec3(2.2)) * f.look.z * mix(1.0, 0.12, f.look.w);
+    c += pow(min(disp, vec3(1.0)), vec3(2.2)) * f.look.z * mix(1.0, 0.06, f.look.w);
     // Moonlight; the brighter city (look.w 1) keeps unlit ground and walls darker, as aero-1's dark void.
     // The brighter city keeps a fifth of the moonlight: night is the lamps, not a dusk-lit ground.
-    c += albedo * vec3(0.05, 0.06, 0.09) * 0.25 * night * mix(1.0, 0.2, f.look.w);
+    c += albedo * vec3(0.05, 0.06, 0.09) * 0.25 * night * mix(1.0, 0.08, f.look.w);
 
     let fog = 1.0 - exp(-dist / f.look.y);
     c = mix(c, sky(-v), fog * 0.9);
@@ -296,4 +297,55 @@ fn wing_fs(in: WingOut) -> @location(0) vec4<f32> {
     let wash = in.color.a * in.color.a * 0.5;
     c += (sun_color(sun) * glint + in.color.rgb * (pow(f.wing_light.rgb, vec3(2.2)) * wash * night + vec3(f.wing_light.w * wash * 2.0))) * f.look.w;
     return vec4(tone(c), 1.0);
+}
+
+// ---- Cabin: the blind (drag it down to depart) and the tap clock, over everything ----
+fn seg_box(p: vec2<f32>, c: vec2<f32>, h: vec2<f32>) -> f32 {
+    let d = abs(p - c) - h;
+    return 1.0 - smoothstep(-0.02, 0.02, max(d.x, d.y));
+}
+
+// One seven-segment digit in a 1 x 2 box (y down).
+fn digit(p: vec2<f32>, n: i32) -> f32 {
+    // Bits a..g: top, top right, bottom right, bottom, bottom left, top left, middle.
+    var mask = 0x3F;
+    switch n {
+        case 1 { mask = 0x06; } case 2 { mask = 0x5B; } case 3 { mask = 0x4F; } case 4 { mask = 0x66; }
+        case 5 { mask = 0x6D; } case 6 { mask = 0x7D; } case 7 { mask = 0x07; } case 8 { mask = 0x7F; }
+        case 9 { mask = 0x6F; } default {}
+    }
+    let w = vec2(0.3, 0.07);
+    let t = vec2(0.07, 0.33);
+    var c = seg_box(p, vec2(0.5, 0.1), w) * f32(mask & 1);
+    c += seg_box(p, vec2(0.9, 0.55), t) * f32((mask >> 1) & 1);
+    c += seg_box(p, vec2(0.9, 1.45), t) * f32((mask >> 2) & 1);
+    c += seg_box(p, vec2(0.5, 1.9), w) * f32((mask >> 3) & 1);
+    c += seg_box(p, vec2(0.1, 1.45), t) * f32((mask >> 4) & 1);
+    c += seg_box(p, vec2(0.1, 0.55), t) * f32((mask >> 5) & 1);
+    c += seg_box(p, vec2(0.5, 1.0), w) * f32((mask >> 6) & 1);
+    return min(c, 1.0);
+}
+
+@fragment
+fn cabin_fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+    let edge = f.ui.x * f.screen.y;
+    if pos.y < edge {
+        // A plain cabin blind: warm plastic, faint ribs, a darker lip with its handle at the bottom.
+        let rib = 0.96 + 0.04 * sin(pos.y * 0.35);
+        let lip = smoothstep(edge - 26.0, edge - 20.0, pos.y);
+        let grip = lip * (1.0 - smoothstep(60.0, 70.0, abs(pos.x - f.screen.x * 0.5)));
+        let c = vec3(0.62, 0.6, 0.56) * rib * (1.0 - 0.25 * lip) * (1.0 - 0.3 * grip);
+        return vec4(pow(c, vec3(2.2)), 1.0);
+    }
+    if f.ui.z < 0.5 { discard; }
+    // HH:MM, solar, low on the glass.
+    let unit = f.screen.y * 0.03;
+    let p = (pos.xy - vec2(f.screen.x * 0.5 - 2.9 * unit, f.screen.y * 0.86)) / unit;
+    if p.x < -0.2 || p.x > 6.0 || p.y < -0.2 || p.y > 2.2 { discard; }
+    let hh = i32(floor(f.ui.y));
+    let mm = i32(floor(fract(f.ui.y) * 60.0));
+    var a = digit(p, hh / 10) + digit(p - vec2(1.4, 0.0), hh % 10);
+    a += digit(p - vec2(3.4, 0.0), mm / 10) + digit(p - vec2(4.8, 0.0), mm % 10);
+    a += seg_box(p, vec2(2.9, 0.65), vec2(0.08, 0.08)) + seg_box(p, vec2(2.9, 1.35), vec2(0.08, 0.08));
+    return vec4(vec3(1.0), min(a, 1.0) * 0.85);
 }

@@ -154,6 +154,8 @@ struct FrameUniform {
     wing: [[f32; 4]; 4],
     /// The tip lamps: nav rgb (display values), w 1 while the strobe flashes.
     wing_light: [f32; 4],
+    /// The cabin over the glass: x the blind (0 open, 1 down), y the solar hour shown, z 1 while the clock shows.
+    ui: [f32; 4],
 }
 
 /// The scene this run renders: the place, its ground, its flight, its sun.
@@ -181,6 +183,8 @@ struct Scene {
     aero3_look: bool,
     ride: bool,
     wing: Option<(Vec<wing::Vertex>, Vec<u32>)>,
+    /// The solar hour the sun stands at; a held finger runs it through the day.
+    clock: f64,
 }
 
 impl Scene {
@@ -191,9 +195,7 @@ impl Scene {
         let ground = terrain::Ground::load(&dirs, lat, lon);
         eprintln!("aero-rs: {} ground loaded in {:.1}s", a.place, t.elapsed().as_secs_f64());
         // ponytail: sun from the solar hour on a plain arc, not aero-3's ephemeris.
-        let ang = ((a.clock - 6.0) / 12.0 * std::f64::consts::PI) as f32;
-        let sun = Vec3::new(ang.cos(), ang.sin() * 0.85, -0.35).normalize();
-        let night = smoothstep(0.12, -0.12, sun.y);
+        let (sun, night) = sun_at(a.clock);
         // plan.ts: today's weather is keyed on the visit's slot start.
         let slot_ms = (a.sec / flight::DWELL_SEC).floor() * flight::DWELL_SEC * 1000.0;
         let weather = weather::weather_for(&a.place, slot_ms, a.weather.as_deref());
@@ -267,7 +269,13 @@ impl Scene {
             aero3_look: a.aero3_look,
             ride: a.ride,
             wing,
+            clock: a.clock,
         }
+    }
+
+    fn set_clock(&mut self, hour: f64) {
+        self.clock = hour.rem_euclid(24.0);
+        (self.sun, self.night) = sun_at(self.clock);
     }
 
     /// This frame's cloud cards, lit as aero-3 lights them, back to front.
@@ -328,6 +336,7 @@ impl Scene {
             groups: [self.groups[0] as f32, self.groups[1] as f32, self.groups[2] as f32, if self.blank { 1.0 } else { 0.0 }],
             wing: wing.to_cols_array_2d(),
             wing_light: wing::lights(side, self.dark(), sec),
+            ui: [0.0, self.clock as f32, 0.0, 0.0],
         }
     }
 
@@ -356,6 +365,14 @@ impl Scene {
     fn lamp_gain(&self) -> f32 {
         (0.22 * self.weather.lights * self.dark()).min(0.999) as f32
     }
+}
+
+/// The sun's direction and the sky's night (0..1) at a solar hour.
+/// ponytail: a plain arc from the hour, not aero-3's ephemeris.
+fn sun_at(clock: f64) -> (Vec3, f32) {
+    let ang = ((clock - 6.0) / 12.0 * std::f64::consts::PI) as f32;
+    let sun = Vec3::new(ang.cos(), ang.sin() * 0.85, -0.35).normalize();
+    (sun, smoothstep(0.12, -0.12, sun.y))
 }
 
 /// Left-handed view (x right, y up, z forward), as Babylon's frame: z north, x east.
@@ -410,6 +427,7 @@ struct Renderer {
     stars: (wgpu::Buffer, u32),
     haze_pipe: wgpu::RenderPipeline,
     haze: PatchGpu,
+    cabin: wgpu::RenderPipeline,
     wing_pipe: wgpu::RenderPipeline,
     wing: Option<(wgpu::Buffer, wgpu::Buffer, u32)>,
     cards: wgpu::Buffer,
@@ -775,7 +793,9 @@ impl Renderer {
                 i.len() as u32,
             )
         });
-        Renderer { device, queue, format, msaa, uniform, frame_bind, sky, ground, patches, cloud, cloud_bind, building, city, lamp, lamps, star, stars, haze_pipe, haze, wing_pipe, wing, cards, color, depth }
+        // The cabin: the blind and the tap clock, one triangle over everything, drawn only while either shows.
+        let cabin = pipeline(&lamp_pl, "sky_vs", "cabin_fs", &[], false, wgpu::CompareFunction::Always, Some(wgpu::BlendState::ALPHA_BLENDING), tri);
+        Renderer { device, queue, format, msaa, uniform, frame_bind, sky, ground, patches, cloud, cloud_bind, building, city, lamp, lamps, star, stars, haze_pipe, haze, cabin, wing_pipe, wing, cards, color, depth }
     }
 
     fn resize(&mut self, w: u32, h: u32) {
@@ -867,6 +887,10 @@ impl Renderer {
                 pass.set_vertex_buffer(0, self.cards.slice(..));
                 pass.draw(0..4, 0..cards.len() as u32);
             }
+            if frame.ui[0] > 0.001 || frame.ui[2] > 0.5 {
+                pass.set_pipeline(&self.cabin);
+                pass.draw(0..3, 0..1);
+            }
         }
         self.queue.submit([enc.finish()]);
     }
@@ -910,7 +934,11 @@ fn shot(a: &Args, path: &str) {
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
         view_formats: &[],
     });
-    let f = scene.frame(a.sec, w, h);
+    let mut f = scene.frame(a.sec, w, h);
+    // AERO_SHOT_UI=blind,clock: the cabin overlay in a shot (the blind's fall, the clock up), for checking it.
+    if let Some(v) = std::env::var("AERO_SHOT_UI").ok().and_then(|v| v.split(',').map(|x| x.parse::<f32>().ok()).collect::<Option<Vec<_>>>()).filter(|v| v.len() == 2) {
+        f.ui = [v[0], f.ui[1], v[1], 0.0];
+    }
     r.draw(&out.create_view(&Default::default()), &f, scene.cards(a.sec, f.eye));
     let buf = r.device.create_buffer(&wgpu::BufferDescriptor { label: None, size: (w * h * 4) as u64, usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ, mapped_at_creation: false });
     let mut enc = r.device.create_command_encoder(&Default::default());
@@ -943,6 +971,85 @@ struct App {
     next: Option<(f64, std::thread::JoinHandle<Scene>)>,
     /// Frames in a row with no surface texture: X restarted or the device was lost.
     lost: u32,
+    touch: Touch,
+}
+
+/// A lone pane's gestures (cabin.ts loneGestures, and a hold): drag the blind down to depart for
+/// another city, tap for the clock, hold to run the day. Never on a wall pane: it would split the wall.
+#[derive(Default)]
+struct Touch {
+    at: (f64, f64),
+    press: Option<(Instant, (f64, f64))>,
+    dragging: bool,
+    /// The blind: 0 open, 1 down; it eases to `target` when no finger holds it.
+    blind: f32,
+    target: f32,
+    departing: bool,
+    clock_on: bool,
+    last: Option<Instant>,
+}
+
+impl App {
+    fn press(&mut self) {
+        if self.wall.is_none() && !self.touch.departing {
+            self.touch.press = Some((Instant::now(), self.touch.at));
+            self.touch.dragging = false;
+        }
+    }
+
+    fn moved(&mut self, x: f64, y: f64) {
+        self.touch.at = (x, y);
+        let (Some((_, (x0, y0))), Some(cfg)) = (self.touch.press, self.config.as_ref()) else { return };
+        // cabin.ts: 12 px of travel makes it a drag, not a tap or a hold.
+        if (x - x0).hypot(y - y0) > 12.0 {
+            self.touch.dragging = true;
+        }
+        if self.touch.dragging {
+            self.touch.blind = ((y - y0) / cfg.height as f64).clamp(0.0, 1.0) as f32;
+        }
+    }
+
+    fn release(&mut self) {
+        let Some((t0, (_, y0))) = self.touch.press.take() else { return };
+        let (dy, dt) = (self.touch.at.1 - y0, t0.elapsed().as_secs_f64());
+        if self.touch.dragging {
+            // cabin.ts BLIND_DEPART_PX: past 120 px down the finger has voted for a new city.
+            if dy > 120.0 {
+                let ids: Vec<&str> = flight::PLACE_IDS.iter().copied().filter(|p| *p != self.args.place).collect();
+                let place = ids[((flight::hash(unix_now() * 1000.0) * ids.len() as f64) as usize).min(ids.len() - 1)];
+                let mut a = self.args.clone();
+                a.place = place.into();
+                a.sec = unix_now();
+                a.clock = self.scene.as_ref().map_or(a.clock, |s| s.clock);
+                eprintln!("aero-rs: blind down, departing for {place}");
+                self.args = a.clone();
+                self.next = Some((0.0, std::thread::spawn(move || Scene::load(&a))));
+                (self.touch.target, self.touch.departing) = (1.0, true);
+            } else {
+                self.touch.target = 0.0;
+            }
+        } else if dt < 0.4 {
+            self.touch.clock_on = !self.touch.clock_on;
+        }
+        self.touch.dragging = false;
+    }
+
+    /// Once a frame: ease the blind, run the day under a held finger. Returns the uniform's ui.
+    fn cabin(&mut self) -> [f32; 4] {
+        let now = Instant::now();
+        let dt = self.touch.last.replace(now).map_or(0.0, |t| (now - t).as_secs_f32());
+        let t = &mut self.touch;
+        if !t.dragging {
+            t.blind += (t.target - t.blind).clamp(-1.5 * dt, 1.5 * dt);
+        }
+        // A finger held still for 0.6 s runs the sun at two hours a second, with the clock up.
+        let held = t.press.is_some_and(|(t0, _)| !t.dragging && t0.elapsed().as_secs_f64() > 0.6);
+        let Some(scene) = self.scene.as_mut() else { return [0.0; 4] };
+        if held {
+            scene.set_clock(scene.clock + 2.0 * dt as f64);
+        }
+        [t.blind, scene.clock as f32, if t.clock_on || held { 1.0 } else { 0.0 }, 0.0]
+    }
 }
 
 impl App {
@@ -956,7 +1063,8 @@ impl App {
             eprintln!("aero-rs: wall v{} ({}) due in {:.1}s", w.version, a.place, due - unix_now());
             self.next = Some((due, std::thread::spawn(move || Scene::load(&a))));
         }
-        let ready = self.next.as_ref().is_some_and(|(due, h)| unix_now() >= *due && h.is_finished());
+        // A departure waits for its blind to be fully down, so the city changes behind it.
+        let ready = self.next.as_ref().is_some_and(|(due, h)| unix_now() >= *due && h.is_finished()) && (!self.touch.departing || self.touch.blind > 0.999);
         let (Some(r), Some(cfg)) = (self.renderer.as_ref(), self.config.as_ref()) else { return };
         if !ready {
             return;
@@ -966,6 +1074,7 @@ impl App {
         eprintln!("aero-rs: changed over {:+.2}s from the wall's second", unix_now() - due);
         self.renderer = Some(Renderer::new(r.device.clone(), r.queue.clone(), cfg.format, self.args.msaa, &scene, cfg.width, cfg.height));
         self.scene = Some(scene);
+        (self.touch.target, self.touch.departing) = (0.0, false);
     }
 }
 
@@ -1046,6 +1155,7 @@ impl ApplicationHandler for App {
             }
             WindowEvent::RedrawRequested => {
                 self.changeover();
+                let ui = self.cabin();
                 let (Some(surface), Some(r), Some(scene), Some(cfg), Some(window)) = (&self.surface, &self.renderer, self.scene.as_mut(), &self.config, &self.window) else { return };
                 let frame = match surface.get_current_texture() {
                     wgpu::CurrentSurfaceTexture::Success(t) | wgpu::CurrentSurfaceTexture::Suboptimal(t) => t,
@@ -1070,7 +1180,8 @@ impl ApplicationHandler for App {
                 let cpu = Instant::now();
                 // A wall pane flies on the real clock, as aero-3's Date.now(), so its panes agree.
                 let sec = if self.wall.is_some() { unix_now() } else { self.args.sec + self.start.elapsed().as_secs_f64() };
-                let f = scene.frame(sec, cfg.width, cfg.height);
+                let mut f = scene.frame(sec, cfg.width, cfg.height);
+                f.ui = ui;
                 r.draw(&frame.texture.create_view(&Default::default()), &f, scene.cards(sec, f.eye));
                 let cpu_ms = cpu.elapsed().as_secs_f64() * 1000.0;
                 window.pre_present_notify();
@@ -1083,6 +1194,19 @@ impl ApplicationHandler for App {
                     return;
                 }
                 window.request_redraw();
+            }
+            WindowEvent::CursorMoved { position, .. } => self.moved(position.x, position.y),
+            WindowEvent::MouseInput { state, button: winit::event::MouseButton::Left, .. } => match state {
+                ElementState::Pressed => self.press(),
+                ElementState::Released => self.release(),
+            },
+            WindowEvent::Touch(t) => {
+                self.moved(t.location.x, t.location.y);
+                match t.phase {
+                    winit::event::TouchPhase::Started => self.press(),
+                    winit::event::TouchPhase::Ended | winit::event::TouchPhase::Cancelled => self.release(),
+                    winit::event::TouchPhase::Moved => {}
+                }
             }
             _ => {}
         }
@@ -1109,6 +1233,6 @@ fn main() {
         None => (a, None),
     };
     let el = EventLoop::new().expect("event loop");
-    let mut app = App { args: a, scene: None, window: None, surface: None, config: None, renderer: None, meter: None, start: Instant::now(), wall, next: None, lost: 0 };
+    let mut app = App { args: a, scene: None, window: None, surface: None, config: None, renderer: None, meter: None, start: Instant::now(), wall, next: None, lost: 0, touch: Touch::default() };
     el.run_app(&mut app).expect("run");
 }

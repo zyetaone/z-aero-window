@@ -8,6 +8,9 @@ pub const RAD: f64 = PI / 180.0;
 pub const DWELL_SEC: f64 = 600.0;
 const ORBIT_M: f64 = 9000.0;
 
+/// places.ts PLACES' ids, for a blind-drag departure.
+pub const PLACE_IDS: [&str; 9] = ["hyderabad", "mumbai", "dubai", "dallas", "phoenix", "las_vegas", "denver", "chicago_midway", "himalayas"];
+
 /// [lat, lon, ground elevation m, orbit radius m] at each place's pin (places.ts).
 pub fn place(id: &str) -> Option<(f64, f64, f64, f64)> {
     Some(match id {
