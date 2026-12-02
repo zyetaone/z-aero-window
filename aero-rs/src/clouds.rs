@@ -88,6 +88,8 @@ pub struct Light {
     pub to_moon: [f64; 3],
     pub moon_gain: f64,
     pub city_glow: f64,
+    /// A lightning strike: flash 0..1 and where it is from the pin (m).
+    pub bolt: Option<(f64, f64, f64)>,
 }
 
 pub struct Clouds {
@@ -214,8 +216,10 @@ impl Clouds {
             // After dusk the moon and the city below take over (clouds.ts nightTerms).
             let moon_body = 0.55 * l.moon_gain + dot(p.normal, l.to_moon).max(0.0) * l.moon_gain;
             let city = l.city_glow * (-(dx.hypot(dz) / CITY_SIGMA_M).powi(2)).exp();
+            // clouds.ts boltTerm: a strike lights the deck around it, 12 km wide.
+            let bolt = l.bolt.map_or(0.0, |(f, bx, bz)| f * 3.0 * (-((dx - bx).hypot(dz - bz) / 12_000.0).powi(2)).exp());
             let ch = |k: usize| {
-                ((l.ambient[k] + l.sun_color[k] * lit) * p.shade + NIGHT_FLOOR[k] + MOON[k] * moon_body * p.shade + UNDERGLOW[k] * city).min(1.0) as f32
+                ((l.ambient[k] + l.sun_color[k] * lit) * p.shade + NIGHT_FLOOR[k] + MOON[k] * moon_body * p.shade + UNDERGLOW[k] * city + [0.85, 0.9, 1.0][k] * bolt).min(1.0) as f32
             };
             // Babylon insets each cell by its sprite epsilon (0.01), so a card never samples its neighbour.
             let (u0, du) = ((p.cell as f32 + EPS) / 3.0, (1.0 - 2.0 * EPS) / 3.0);

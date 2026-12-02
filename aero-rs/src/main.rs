@@ -193,8 +193,11 @@ struct FrameUniform {
     wing_light: [f32; 4],
     /// The cabin over the glass: x the blind (0 open, 1 down), y the solar hour shown, z 1 while the clock shows.
     ui: [f32; 4],
-    /// Today's air: x the sunlight's strength (weather.ts sun), y rain on the glass 0..1.
+    /// Today's air: x the sunlight's strength (weather.ts sun), y rain on the glass 0..1, z how
+    /// overcast the sky is 0..1, w a lightning flash 0..1.
     air: [f32; 4],
+    /// To the moon, and its disc's gain (moon.ts); the sun lights its phase.
+    moon: [f32; 4],
 }
 
 /// The scene this run renders: the place, its ground, its flight, its sun.
@@ -325,6 +328,25 @@ impl Scene {
         }
     }
 
+    /// The moon now (ephemeris.ts moonAt at the sky's moment): to the disc and its gain (moon.ts), and
+    /// its light for the clouds (lighting.ts moonlightAt at aero-3's default strength 0.4).
+    fn moon(&self) -> ([f32; 4], [f64; 3], f64) {
+        let m = ephemeris::moon_at(ephemeris::at_solar_hour(self.day_ms, self.lon_deg, self.clock), self.lat_deg, self.lon_deg);
+        let dark = self.dark();
+        let disc = (0.25 + 0.75 * dark) * flight::smoothstep(-1.0, 5.0, m.elevation_deg);
+        if std::env::var("AERO_SHOT_MOON").is_ok() {
+            eprintln!("aero-rs: moon {:.0} deg up, bearing {:.0} deg, {:.0}% lit", m.elevation_deg, m.dir[0].atan2(m.dir[2]).to_degrees(), m.illumination * 100.0);
+        }
+        let up = m.illumination * flight::smoothstep(-1.0, 12.0, m.elevation_deg);
+        let to = DVec3::new(m.dir[0] * up, m.dir[1].max(0.0) * up + (1.0 - up), m.dir[2] * up).normalize_or_zero();
+        ([m.dir[0] as f32, m.dir[1] as f32, m.dir[2] as f32, disc as f32], to.to_array(), 0.4 * dark * (0.25 + 0.75 * up))
+    }
+
+    /// A storm day's strike at `sec`, if one is lighting the sky.
+    fn bolt(&self, sec: f64) -> Option<(f64, f64, f64)> {
+        (self.weather.name == "storm").then(|| weather::strike_at(self.weather.seed, sec)).flatten()
+    }
+
     fn set_clock(&mut self, hour: f64) {
         self.clock = hour.rem_euclid(24.0);
         (self.sun, self.night) = sun_at(self.day_ms, self.lat_deg, self.lon_deg, self.clock);
@@ -334,7 +356,8 @@ impl Scene {
     fn cards(&mut self, sec: f64, eye: [f32; 4]) -> &[clouds::Card] {
         let (sun, dark) = (self.sun.as_dvec3(), self.night as f64);
         // ponytail: the ground shader's sun tint and a flat sky ambient stand in for the atmosphere's
-        // transmitted sun and ambient, which aero-rs does not compute; the moon's light is 0 until the moon lands.
+        // transmitted sun and ambient, which aero-rs does not compute.
+        let (_, to_moon, moon_gain) = self.moon();
         let warm = (1.0 - sun.y.max(0.0)).powi(4);
         // weather.ts sun: under an overcast or a storm the deck is lit at about half, so it goes grey and heavy.
         let dim = self.weather.sun;
@@ -347,9 +370,10 @@ impl Scene {
             sun_color,
             // Raised from 0.3..0.4: the deck read grey beside aero-3's white noon cumulus (smoke shot).
             ambient: [0.55, 0.6, 0.68].map(|c| c * (1.0 - dark) * (0.3 + 0.7 * dim)),
-            to_moon: [0.0, 1.0, 0.0],
-            moon_gain: 0.0,
+            to_moon,
+            moon_gain,
             city_glow: dark * self.weather.lights,
+            bolt: self.bolt(sec),
         };
         self.clouds.cards(&light, &mut self.cards);
         &self.cards
@@ -394,7 +418,8 @@ impl Scene {
             groups: [self.groups[0] as f32, self.groups[1] as f32, self.groups[2] as f32, if self.blank { 1.0 } else { 0.0 }],
             wing: wing.to_cols_array_2d(),
             wing_light: wing::lights(side, self.dark(), sec),
-            air: [self.weather.sun as f32, self.weather.rain as f32, 0.0, 0.0],
+            air: [self.weather.sun as f32, self.weather.rain as f32, ((0.95 - self.weather.sun) / 0.4).clamp(0.0, 1.0) as f32, self.bolt(sec).map_or(0.0, |b| b.0 as f32)],
+            moon: self.moon().0,
             // w: the sky's own high cloud: whole part its cover in hundredths (the day's cirrus tier), fraction its kind.
             ui: [0.0, self.clock as f32, 0.0, (self.weather.cover[2] * 40.0).min(99.0).floor() as f32 + (flight::hash(self.weather.seed + 21.0) * 0.98) as f32],
         }
@@ -994,12 +1019,14 @@ fn shot(a: &Args, path: &str) {
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
         view_formats: &[],
     });
-    let mut f = scene.frame(a.sec, w, h);
+    // AERO_SHOT_STRIKE=1: the shot is taken at the storm's next strike, for checking the flash.
+    let sec = if std::env::var("AERO_SHOT_STRIKE").is_ok() { (0..40_000).map(|i| a.sec + i as f64 * 0.02).find(|&t| scene.bolt(t).is_some_and(|b| b.0 > 0.9)).unwrap_or(a.sec) } else { a.sec };
+    let mut f = scene.frame(sec, w, h);
     // AERO_SHOT_UI=blind,clock: the cabin overlay in a shot (the blind's fall, the clock up), for checking it.
     if let Some(v) = std::env::var("AERO_SHOT_UI").ok().and_then(|v| v.split(',').map(|x| x.parse::<f32>().ok()).collect::<Option<Vec<_>>>()).filter(|v| v.len() == 2) {
         f.ui = [v[0], f.ui[1], v[1], f.ui[3]];
     }
-    r.draw(&out.create_view(&Default::default()), &f, scene.cards(a.sec, f.eye));
+    r.draw(&out.create_view(&Default::default()), &f, scene.cards(sec, f.eye));
     let buf = r.device.create_buffer(&wgpu::BufferDescriptor { label: None, size: (w * h * 4) as u64, usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ, mapped_at_creation: false });
     let mut enc = r.device.create_command_encoder(&Default::default());
     // 2560 × 4 bytes is a multiple of 256, so rows need no padding.

@@ -19,4 +19,11 @@ const slots = Array.from({ length: 60 }, (_, i) => {
 	return [sec, slotAt(sec), ids.indexOf(destinationAt(sec))];
 });
 await Bun.write(`${here}pin-time.slot.in`, `[\n${slots.map((r) => `[${r.map(f).join(', ')}]`).join(',\n')}\n]\n`);
+const { strikeAt } = await import(`${AERO3}src/flight/storm.ts`);
+const storm = [123456789, 2040506070].flatMap((seed) => Array.from({ length: 1600 }, (_, i) => {
+	const sec = 1_790_000_000 + i * 0.25 + 0.013;
+	const s = strikeAt(seed, sec);
+	return [seed, sec, s?.flash ?? 0, s?.x ?? 0, s?.z ?? 0];
+}));
+await Bun.write(`${here}pin-time.storm.in`, `[\n${storm.map((r) => `[${r.map(f).join(', ')}]`).join(',\n')}\n]\n`);
 console.log(sky.length, 'sky rows,', slots.length, 'slot rows');

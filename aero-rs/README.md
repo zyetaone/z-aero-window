@@ -24,6 +24,13 @@ It draws aero-3's ground with the same tiles, grids, sizes and flight:
 - **Weather light and rain:** weather.ts `sun` scales the sunlight per regime (1.05 clear to 0.55
   storm) and greys the shade; `rain` (a shower 0.4, overcast and storm 1) draws beads streaking aft
   on the glass in the cabin overlay (aero-3 draws DOM beads). No rain sound, no lightning.
+- **Sky:** the moon as moon.ts draws it (a lit sphere, its phase from the sun, 3.5x size) from
+  ephemeris.ts moonAt, and its light on the clouds (lighting.ts moonlightAt at 0.4). Lightning on a
+  storm day is flight/storm.ts strikeAt, pinned: it lights the cloud cards around the strike
+  (clouds.ts boltTerm) and, past aero-3, the sky. Past aero-3 (off under `--look aero3`): an
+  overcast or storm sky is a grey lid with the sun lost in it, and twilight warms the horizon toward
+  the sun and deepens the sky overhead. Not built: thunder, the moon's light on the ground (the
+  ground's night fill is still a constant), a night colour grade.
 - **Manoeuvres (past aero-3; off under `--look aero3`, `--ride 0` or a pinned `--alt`):** over each
   visit the aircraft descends about 2 km through the near cloud layer and climbs back above it, nose
   following the climb (to about 6°), and now and then rolls into a held bank of up to 15°, which tips

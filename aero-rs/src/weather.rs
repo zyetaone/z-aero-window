@@ -96,8 +96,47 @@ pub fn weather_for(place: &str, ms: f64, named: Option<&str>) -> Weather {
     }
 }
 
+/// Lightning on a storm day (flight/storm.ts), pure on the wall clock, so the wall flashes as one:
+/// the strike lighting the sky at `wall_sec` as (flash 0..1, x, z from the pin in m), or None.
+pub fn strike_at(seed: f64, wall_sec: f64) -> Option<(f64, f64, f64)> {
+    use crate::flight::{bits, hash};
+    let s = wall_sec.floor();
+    for k in [s, s - 1.0] {
+        let h = |i: f64| hash((bits(seed) ^ (bits(k * 4.0 + i) as i32).wrapping_mul(0x2c1b3c6d) as u32) as f64);
+        if h(0.0) >= 1.0 / 9.0 {
+            continue;
+        }
+        let t = wall_sec - (k + 0.9 * h(1.0));
+        // flashAt: the return stroke, a dip, a re-strike, the fade.
+        let flash = match t {
+            t if !(0.0..=0.8).contains(&t) => 0.0,
+            t if t < 0.05 => 1.0,
+            t if t < 0.11 => 0.25,
+            t if t < 0.17 => 0.8,
+            t => 0.8 * (-(t - 0.17) / 0.12).exp(),
+        };
+        if flash == 0.0 {
+            continue;
+        }
+        let (bearing, dist) = (2.0 * std::f64::consts::PI * h(2.0), 4_000.0 + 26_000.0 * h(3.0));
+        return Some((flash, dist * bearing.sin(), dist * bearing.cos()));
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
+    // tools/pin-time.ts: aero-3's strikeAt over 400 s of two storm days, quarter-second steps.
+    #[test]
+    fn lightning_matches_aero3() {
+        let rows: &[[f64; 5]] = &include!("../tools/pin-time.storm.in");
+        assert!(rows.iter().filter(|r| r[2] > 0.0).count() > 20);
+        for r in rows {
+            let got = super::strike_at(r[0], r[1]).unwrap_or((0.0, 0.0, 0.0));
+            assert!((got.0 - r[2]).abs() < 1e-9 && (got.1 - r[3]).abs() < 1e-6 && (got.2 - r[4]).abs() < 1e-6, "{r:?} vs {got:?}");
+        }
+    }
+
     use super::*;
 
     // weatherFor under Bun on aero-3 at ms 1.79e12 (tools/pin-aero3.ts).

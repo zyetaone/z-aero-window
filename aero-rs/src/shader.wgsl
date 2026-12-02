@@ -15,7 +15,8 @@ struct Frame {
     wing: mat4x4<f32>,   // the wing's mount, model to world (wing.ts)
     wing_light: vec4<f32>, // nav rgb (display values), w 1 while the strobe flashes
     ui: vec4<f32>,       // the cabin: x blind 0 open..1 down, y solar hour shown, z 1 while the clock shows, w high cloud
-    air: vec4<f32>,      // x today's sunlight strength (weather.ts sun), y rain on the glass 0..1
+    air: vec4<f32>,      // x today's sunlight strength (weather.ts sun), y rain on the glass 0..1, z overcast 0..1, w lightning flash
+    moon: vec4<f32>,     // to the moon, w its disc's gain
 };
 @group(0) @binding(0) var<uniform> f: Frame;
 
@@ -30,13 +31,27 @@ fn sky(dir: vec3<f32>) -> vec3<f32> {
     let night = f.sun.w;
     let up = clamp(dir.y, -1.0, 1.0);
     let t = pow(1.0 - max(up, 0.0), 5.0);
-    let day = mix(vec3(0.16, 0.32, 0.72), vec3(0.62, 0.74, 0.9), t);
+    var day = mix(vec3(0.16, 0.32, 0.72), vec3(0.62, 0.74, 0.9), t);
+    // Past aero-3: an overcast or storm day's sky is a grey lid, darker overhead, the sun lost in it.
+    let over = f.air.z * f.look.w;
+    day = mix(day, mix(vec3(0.2, 0.22, 0.26), vec3(0.4, 0.42, 0.45), t), over * 0.9);
     let dark = mix(vec3(0.0006, 0.001, 0.003), vec3(0.004, 0.006, 0.012), t);
     var c = mix(day, dark, night);
     let s = max(dot(dir, sun), 0.0);
     let low = pow(1.0 - abs(sun.y), 6.0);
-    c += vec3(1.0, 0.45, 0.18) * pow(s, 6.0) * low * 0.7 * (1.0 - 0.7 * night);
-    c += vec3(1.0, 0.95, 0.85) * smoothstep(0.99955, 0.9998, s) * 30.0 * (1.0 - night);
+    c += vec3(1.0, 0.45, 0.18) * pow(s, 6.0) * low * 0.7 * (1.0 - 0.7 * night) * (1.0 - 0.7 * over);
+    // Past aero-3: twilight. With the sun within a few degrees of the horizon the whole horizon warms,
+    // most toward the sun, rose away from it, and the sky overhead deepens to indigo.
+    let tw = (1.0 - smoothstep(0.02, 0.3, sun.y)) * smoothstep(-0.2, -0.03, sun.y) * f.look.w * (1.0 - 0.8 * over);
+    if tw > 0.0 {
+        let toward = 0.5 + 0.5 * dot(normalize(dir.xz + vec2(1e-5)), normalize(sun.xz + vec2(1e-5)));
+        let band = pow(1.0 - abs(up), 8.0);
+        c = mix(c, c * vec3(0.55, 0.6, 1.05), tw * 0.5 * (1.0 - band));
+        c += mix(vec3(0.5, 0.3, 0.38), vec3(1.0, 0.5, 0.16), toward) * band * tw * (0.25 + 0.75 * toward) * 0.55;
+    }
+    c += vec3(1.0, 0.95, 0.85) * smoothstep(0.99955, 0.9998, s) * 30.0 * (1.0 - night) * (1.0 - over);
+    // Lightning: the lid lights up, brightest low down where the cloud is thick.
+    c += vec3(0.5, 0.55, 0.7) * f.air.w * (0.04 + 0.28 * t) * over;
     return c;
 }
 
@@ -92,6 +107,23 @@ fn sky_fs(in: SkyOut) -> @location(0) vec4<f32> {
     let far = f.inv_view_proj * vec4(in.ndc, 0.5, 1.0);
     let dir = normalize(far.xyz / far.w - f.eye.xyz);
     var c = sky(dir);
+    // The moon (moon.ts): a sphere facing the eye, lit where it faces the sun, earthshine on the
+    // rest; 3.5x its true size so it reads across a room. The ground, drawn after, hides it when set.
+    let md = dot(dir, f.moon.xyz);
+    let edge_cos = 0.99987; // cos(0.26 deg * 3.5)
+    if f.moon.w > 0.01 && md > edge_cos {
+        let fwd = -f.moon.xyz;
+        let rt = normalize(cross(vec3(0.0, 1.0, 0.0), fwd));
+        let upv = cross(fwd, rt);
+        let rad = sqrt(1.0 - edge_cos * edge_cos);
+        let uv = vec2(dot(dir, rt), dot(dir, upv)) / rad;
+        let r2 = min(dot(uv, uv), 1.0);
+        let n = normalize(uv.x * rt + uv.y * upv + sqrt(1.0 - r2) * fwd);
+        let lit = smoothstep(-0.04, 0.06, dot(n, f.sun.xyz));
+        let maria = 0.8 + 0.2 * sin(uv.x * 7.0 + 1.3) * sin(uv.y * 6.0 - 0.7);
+        let limb = 0.75 + 0.25 * sqrt(1.0 - r2);
+        c += vec3(1.0, 0.97, 0.9) * (lit * maria * limb + 0.03) * (1.0 - smoothstep(0.9, 1.0, r2)) * f.moon.w * 1.4 * (1.0 - 0.9 * f.air.z * f.look.w);
+    }
     let hc = high_cloud(dir) * f.look.w;
     if hc > 0.0 {
         let sun = f.sun.xyz;
