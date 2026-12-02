@@ -361,11 +361,15 @@ impl Scene {
         let p = self.track.pose(sec);
         let (x, z) = (self.ground.pin.0 + p.x, self.ground.pin.1 + p.z);
         let floor = self.ground.ground_at(x, z) + 2000.0;
-        let y = (self.ground_m + self.alt.unwrap_or(self.track.cruise_m + p.climb_m)).max(floor);
+        // Past aero-3: the visit's descent through the clouds and its banks (a pinned --alt stays level).
+        let fly = self.ride && !self.aero3_look;
+        let m = if fly { flight::manoeuvre(self.weather.seed, sec) } else { flight::Manoeuvre { bank: 0.0, pitch: 0.0, climb_m: 0.0 } };
+        let y = (self.ground_m + self.alt.unwrap_or(self.track.cruise_m + p.climb_m + m.climb_m)).max(floor);
         // motion.ts: the air under the airframe, on the wall clock like the path (three panes, one bump).
         let ride = if self.ride { flight::ride_at(self.weather.seed, sec, self.weather.turbulence, y - self.ground_m) } else { flight::Ride { pitch: 0.0, roll: 0.0, heave_m: 0.0 } };
         let y = y + ride.heave_m;
-        let aircraft = flight::aircraft(p.heading, p.bank, ride.pitch, ride.roll);
+        let level = if self.alt.is_some() { 0.0 } else { m.pitch };
+        let aircraft = flight::aircraft(p.heading, p.bank + m.bank, ride.pitch + level, ride.roll);
         let q = aircraft * DQuat::from_rotation_y(p.look + self.yaw) * DQuat::from_rotation_x(self.pitch);
         let (fwd, up) = ((q * DVec3::Z).as_vec3(), (q * DVec3::Y).as_vec3());
         let eye = Vec3::new(x as f32, y as f32, z as f32);

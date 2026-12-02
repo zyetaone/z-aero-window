@@ -24,6 +24,10 @@ It draws aero-3's ground with the same tiles, grids, sizes and flight:
 - **Weather light and rain:** weather.ts `sun` scales the sunlight per regime (1.05 clear to 0.55
   storm) and greys the shade; `rain` (a shower 0.4, overcast and storm 1) draws beads streaking aft
   on the glass in the cabin overlay (aero-3 draws DOM beads). No rain sound, no lightning.
+- **Manoeuvres (past aero-3; off under `--look aero3`, `--ride 0` or a pinned `--alt`):** over each
+  visit the aircraft descends about 2 km through the near cloud layer and climbs back above it, nose
+  following the climb (to about 6°), and now and then rolls into a held bank of up to 15°, which tips
+  a side window toward the ground or the sky. From the visit seed and the wall second, so panes agree.
 - **Ride:** `motion.ts` rideAt, pinned: pitch, roll and heave in rough air on the wall second and
   the visit seed, so three panes bump together. `--ride 0` holds the camera still.
 - **Wing:** `wing.ts`, aero-2's 737 wing (`MODELS_DIR`, default `../aero-2/static/models`, as

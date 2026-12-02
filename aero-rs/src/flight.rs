@@ -217,6 +217,25 @@ impl Track {
     }
 }
 
+/// The flying on top of the path (past aero-3): over each visit the aircraft comes down through the
+/// near cloud layer and climbs back above it, nose following the climb, and now and then rolls into
+/// a held bank, which tips a side window toward the ground or the sky. From the visit seed and the
+/// wall second, so three panes fly it together. Pitch positive is nose down, as the ride's.
+pub struct Manoeuvre {
+    pub bank: f64,
+    pub pitch: f64,
+    pub climb_m: f64,
+}
+
+pub fn manoeuvre(seed: f64, sec: f64) -> Manoeuvre {
+    // One descent and climb a visit (the near cumulus sit 0.3 to 1.7 km under cruise), plus a wander.
+    let alt = |s: f64| 2_200.0 * (2.0 * PI * s / DWELL_SEC + hash(seed + 42.0) * 2.0 * PI).sin() + 400.0 * (2.0 * noise1(seed + 41.0, s / 120.0) - 1.0);
+    let vz = (alt(sec + 1.0) - alt(sec - 1.0)) / 2.0;
+    // Level most of the time; past the knee it rolls in and holds, to 15 degrees.
+    let n = 2.0 * noise1(seed + 31.0, sec / 40.0) - 1.0;
+    Manoeuvre { bank: n.signum() * smoothstep(0.2, 0.7, n.abs()) * 15.0 * RAD, pitch: -(vz / SPEED_M_S).atan(), climb_m: alt(sec) }
+}
+
 /// The airframe under the seat (flight/motion.ts rideAt): pitch and roll in rad, heave in m, all
 /// zero-mean. Hashed off the visit seed and the wall second, so three panes bump together.
 pub struct Ride {
@@ -263,6 +282,16 @@ pub fn aircraft(heading: f64, bank: f64, ride_pitch: f64, ride_roll: f64) -> gla
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn manoeuvre_crosses_the_cloud_layer_smoothly() {
+        let m: Vec<_> = (0..6000).map(|i| super::manoeuvre(1234.0, 5e8 + i as f64 * 0.1)).collect();
+        assert!(m.iter().any(|m| m.climb_m < -1_700.0) && m.iter().any(|m| m.climb_m > 300.0));
+        assert!(m.iter().all(|m| m.bank.abs() <= 15.01 * super::RAD && m.pitch.abs() < 8.0 * super::RAD));
+        assert!(m.iter().any(|m| m.bank.abs() > 8.0 * super::RAD) && m.iter().any(|m| m.bank == 0.0));
+        // No jumps: a roll rate under 5 deg/s (an airliner's) and under 40 m/s of climb, frames 0.1 s apart.
+        assert!(m.windows(2).all(|w| (w[1].bank - w[0].bank).abs() < 0.5 * super::RAD && (w[1].climb_m - w[0].climb_m).abs() < 4.0));
+    }
+
     // tools/pin-time.ts: aero-3's slotAt and destinationAt over 60 wall seconds.
     #[test]
     fn rotation_matches_aero3() {
