@@ -16,6 +16,7 @@
 //!   aero-rs --watch 600 [--csv out.csv]               meter only: run it beside aero-3
 
 mod audio;
+mod ephemeris;
 mod flight;
 mod haze;
 mod lamps;
@@ -77,6 +78,13 @@ struct Args {
     audio: bool,
     tracks: Vec<String>,
     volume: f64,
+    /// plan.ts: with no place pinned a wall pane follows the day's rotation; with no clock pinned
+    /// the sun stands where it really does. `live` is this run's answer for the clock.
+    follow_place: bool,
+    live_clock: bool,
+    live: bool,
+    /// The kiosk server on this machine that takes the pane's fps and errors (loopback only there).
+    status: Option<String>,
 }
 
 fn args() -> Args {
@@ -118,6 +126,11 @@ fn args() -> Args {
         tracks: vec![],
         volume: 0.6,
         seat: get("--seat").filter(|s| ["behind", "over", "ahead"].contains(&s.as_str())),
+        follow_place: get("--wall").is_some() && get("--place").is_none(),
+        live_clock: num("--clock").is_none() && (get("--wall").is_some() || get("--clock").as_deref() == Some("live")),
+        live: get("--clock").as_deref() == Some("live"),
+        // --status, else the wall's own server when that is this machine.
+        status: get("--status").or_else(|| get("--wall").filter(|w| w.contains("//localhost") || w.contains("//127.0.0.1"))),
     }
 }
 
@@ -138,6 +151,19 @@ impl Args {
             volume: w.volume.unwrap_or(0.6),
             ..self.clone()
         }
+    }
+}
+
+impl Args {
+    /// plan.ts planFlight: this run at wall second `sec` under the wall as it stands (None: no push yet).
+    fn plan(&self, w: Option<&wall::Wall>, sec: f64) -> Args {
+        let mut a = w.map_or_else(|| self.clone(), |w| self.with(w));
+        a.sec = sec;
+        if self.follow_place && w.is_none_or(|w| w.place.is_none()) {
+            a.place = flight::destination_at(sec).into();
+        }
+        a.live = self.live_clock && w.is_none_or(|w| w.clock.is_none());
+        a
     }
 }
 
@@ -198,6 +224,11 @@ struct Scene {
     wing: Option<(Vec<wing::Vertex>, Vec<u32>)>,
     /// The solar hour the sun stands at; a held finger runs it through the day.
     clock: f64,
+    /// The clock follows the real sun (no hour pinned); the place and the run's day, for the ephemeris.
+    live: bool,
+    lat_deg: f64,
+    lon_deg: f64,
+    day_ms: f64,
 }
 
 impl Scene {
@@ -207,8 +238,9 @@ impl Scene {
         let dirs = terrain::Dirs::from_env();
         let ground = terrain::Ground::load(&dirs, lat, lon);
         eprintln!("aero-rs: {} ground loaded in {:.1}s", a.place, t.elapsed().as_secs_f64());
-        // ponytail: sun from the solar hour on a plain arc, not aero-3's ephemeris.
-        let (sun, night) = sun_at(a.clock);
+        // main.ts: the sky's moment is now, or today at the pinned solar hour.
+        let clock = if a.live { ephemeris::solar_hour(a.sec * 1000.0, lon) } else { a.clock };
+        let (sun, night) = sun_at(a.sec * 1000.0, lat, lon, clock);
         // plan.ts: today's weather is keyed on the visit's slot start.
         let slot_ms = (a.sec / flight::DWELL_SEC).floor() * flight::DWELL_SEC * 1000.0;
         let weather = weather::weather_for(&a.place, slot_ms, a.weather.as_deref());
@@ -235,7 +267,7 @@ impl Scene {
         eprintln!("aero-rs: {} roads, {} lamps in all", roads.len(), lamps.len());
         // stars.ts: the sky turned to the run's clock on today's date.
         // ponytail: held for the run (aero-3 turns it once a second, about 2.5 deg over a 10 min run).
-        let sky_ms = ((a.sec / 86_400.0).floor() * 86_400.0 + (a.clock - lon / 15.0) * 3_600.0) * 1000.0;
+        let sky_ms = ephemeris::at_solar_hour(a.sec * 1000.0, lon, clock);
         let lst = stars::sidereal_deg(sky_ms, lon) * flight::RAD;
         let haze = {
             let (v, i) = haze::sheet(ground.near_size_m(), ground_m);
@@ -285,13 +317,17 @@ impl Scene {
             aero3_look: a.aero3_look,
             ride: a.ride,
             wing,
-            clock: a.clock,
+            clock,
+            live: a.live,
+            lat_deg: lat,
+            lon_deg: lon,
+            day_ms: a.sec * 1000.0,
         }
     }
 
     fn set_clock(&mut self, hour: f64) {
         self.clock = hour.rem_euclid(24.0);
-        (self.sun, self.night) = sun_at(self.clock);
+        (self.sun, self.night) = sun_at(self.day_ms, self.lat_deg, self.lon_deg, self.clock);
     }
 
     /// This frame's cloud cards, lit as aero-3 lights them, back to front.
@@ -387,11 +423,11 @@ impl Scene {
     }
 }
 
-/// The sun's direction and the sky's night (0..1) at a solar hour.
-/// ponytail: a plain arc from the hour, not aero-3's ephemeris.
-fn sun_at(clock: f64) -> (Vec3, f32) {
-    let ang = ((clock - 6.0) / 12.0 * std::f64::consts::PI) as f32;
-    let sun = Vec3::new(ang.cos(), ang.sin() * 0.85, -0.35).normalize();
+/// The sun's direction over the place (ephemeris.ts sunAt) at solar hour `clock` on the day of
+/// `day_ms`, and the sky's night (0..1).
+fn sun_at(day_ms: f64, lat: f64, lon: f64, clock: f64) -> (Vec3, f32) {
+    let s = ephemeris::sun_at(ephemeris::at_solar_hour(day_ms, lon, clock), lat, lon).dir;
+    let sun = Vec3::new(s[0] as f32, s[1] as f32, s[2] as f32);
     (sun, smoothstep(0.12, -0.12, sun.y))
 }
 
@@ -991,6 +1027,11 @@ struct App {
     next: Option<(f64, std::thread::JoinHandle<Scene>)>,
     /// Frames in a row with no surface texture: X restarted or the device was lost.
     lost: u32,
+    /// The visit slot flying (or being built), and the wall as last pushed: the slot rollover's plan.
+    slot: f64,
+    last_wall: Option<wall::Wall>,
+    /// Frames presented, for the heartbeat thread.
+    frames: std::sync::Arc<std::sync::atomic::AtomicU32>,
     touch: Touch,
     sound: Option<audio::Sound>,
 }
@@ -1079,13 +1120,26 @@ impl App {
     fn changeover(&mut self) {
         if let Some(w) = self.wall.as_ref().and_then(|rx| rx.try_iter().last()) {
             let due = w.apply_at.min(unix_now() + wall::MAX_WAIT_SEC);
-            let mut a = self.args.with(&w);
-            a.sec = due;
+            let a = self.args.plan(Some(&w), due);
+            (self.slot, self.last_wall) = (flight::slot_at(due), Some(w.clone()));
             // The push's sound starts with its build: a playlist or volume change is not held for the picture.
             self.sound = None;
             self.sound = sound_for(&a);
             eprintln!("aero-rs: wall v{} ({}) due in {:.1}s", w.version, a.place, due - unix_now());
             self.next = Some((due, std::thread::spawn(move || Scene::load(&a))));
+        }
+        // main.ts: every 10-minute slot is a fresh flight (a new city when following the rotation, new
+        // weather, a new track). The next visit is built ahead and swapped in on the slot's second, the
+        // same second on every pane. ponytail: two scenes in memory for the lead; shorten it if the Pi minds.
+        else if self.wall.is_some() && self.next.is_none() && self.last_wall.as_ref().is_none_or(|w| w.mode.is_none()) {
+            let ahead = flight::slot_at(unix_now() + ROLLOVER_LEAD_SEC);
+            if ahead > self.slot {
+                let due = ahead * flight::DWELL_SEC;
+                let a = self.args.plan(self.last_wall.as_ref(), due);
+                eprintln!("aero-rs: slot {ahead} ({}) due in {:.1}s", a.place, due - unix_now());
+                self.slot = ahead;
+                self.next = Some((due, std::thread::spawn(move || Scene::load(&a))));
+            }
         }
         // A departure waits for its blind to be fully down, so the city changes behind it.
         let ready = self.next.as_ref().is_some_and(|(due, h)| unix_now() >= *due && h.is_finished()) && (!self.touch.departing || self.touch.blind > 0.999);
@@ -1209,12 +1263,16 @@ impl ApplicationHandler for App {
                 let cpu = Instant::now();
                 // A wall pane flies on the real clock, as aero-3's Date.now(), so its panes agree.
                 let sec = if self.wall.is_some() { unix_now() } else { self.args.sec + self.start.elapsed().as_secs_f64() };
+                if scene.live {
+                    scene.set_clock(ephemeris::solar_hour(sec * 1000.0, scene.lon_deg));
+                }
                 let mut f = scene.frame(sec, cfg.width, cfg.height);
                 f.ui = [ui[0], ui[1], ui[2], f.ui[3]];
                 r.draw(&frame.texture.create_view(&Default::default()), &f, scene.cards(sec, f.eye));
                 let cpu_ms = cpu.elapsed().as_secs_f64() * 1000.0;
                 window.pre_present_notify();
                 r.queue.present(frame);
+                self.frames.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 let Some(m) = self.meter.as_mut() else { return };
                 m.frame(cpu_ms);
                 if self.args.seconds.is_some_and(|s| self.start.elapsed().as_secs_f64() >= s) {
@@ -1247,6 +1305,26 @@ fn sound_for(a: &Args) -> Option<audio::Sound> {
     (a.audio && !a.blank && a.role.as_deref().is_none_or(|r| r == "center")).then(|| audio::start(a.wall.as_deref(), &a.tracks, a.volume)).flatten()
 }
 
+/// The slot's next visit starts building this long before its second.
+const ROLLOVER_LEAD_SEC: f64 = 45.0;
+
+/// What aero-3's page tells the kiosk server on its own machine (ops/kiosk.ts): the frame rate every
+/// 30 s (a hung renderer reports 0), and a panic's message as the pane's last error. health-check.sh
+/// carries both to /admin, so a Rust pane shows there as a browser pane does.
+fn heartbeat(origin: String, frames: std::sync::Arc<std::sync::atomic::AtomicU32>) {
+    let o = origin.clone();
+    let hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let _ = wall::post(&o, "/api/error", &format!("aero-rs: {info}").chars().take(180).collect::<String>());
+        hook(info);
+    }));
+    std::thread::spawn(move || loop {
+        std::thread::sleep(std::time::Duration::from_secs(30));
+        let fps = frames.swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / 30.0;
+        let _ = wall::post(&origin, "/api/fps", &format!("{fps:.1}"));
+    });
+}
+
 fn main() {
     let a = args();
     if let Some(path) = a.shot.clone() {
@@ -1256,18 +1334,21 @@ fn main() {
         return meter::watch(secs, a.csv.as_deref());
     }
     // main.ts: the wall as it stands at boot (three tries), then a poll every 5 s.
-    let (a, wall) = match a.wall.clone() {
+    let (a, wall, last_wall) = match a.wall.clone() {
         Some(origin) => {
             let boot = wall::fetch(&origin);
             eprintln!("aero-rs: wall {origin}: {}", boot.as_ref().map_or("unreachable, flying the flags".into(), |w| format!("v{}", w.version)));
-            let mut run = boot.as_ref().map_or_else(|| a.clone(), |w| a.with(w));
-            run.sec = unix_now();
-            (run, Some(wall::follow(origin, boot.map_or(0.0, |w| w.version))))
+            let run = a.plan(boot.as_ref(), unix_now());
+            (run, Some(wall::follow(origin, boot.as_ref().map_or(0.0, |w| w.version))), boot)
         }
-        None => (a, None),
+        None => (a, None, None),
     };
+    let frames = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
+    if let Some(origin) = a.status.clone() {
+        heartbeat(origin, frames.clone());
+    }
     let el = EventLoop::new().expect("event loop");
     let sound = sound_for(&a);
-    let mut app = App { args: a, scene: None, window: None, surface: None, config: None, renderer: None, meter: None, start: Instant::now(), wall, next: None, lost: 0, touch: Touch::default(), sound };
+    let mut app = App { args: a, scene: None, window: None, surface: None, config: None, renderer: None, meter: None, start: Instant::now(), wall, next: None, lost: 0, slot: flight::slot_at(unix_now()), last_wall, frames, touch: Touch::default(), sound };
     el.run_app(&mut app).expect("run");
 }

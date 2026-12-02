@@ -151,6 +151,22 @@ pub struct Track {
     step: f64,
 }
 
+/// places.ts slotAt: which 10-minute visit a wall-clock second is in.
+pub fn slot_at(wall_sec: f64) -> f64 {
+    (wall_sec.max(0.0) / DWELL_SEC).floor()
+}
+
+/// places.ts destinationAt: the city the whole wall is over at `wall_sec`: the day's Fisher-Yates
+/// order of the rotation, the same on every pane, another tomorrow.
+pub fn destination_at(wall_sec: f64) -> &'static str {
+    let mut order = ["hyderabad", "mumbai", "dubai", "dallas", "phoenix", "denver", "las_vegas", "chicago_midway"];
+    let mut rng = Rng::new((wall_sec.max(0.0) / 86_400.0).floor() * 7919.0);
+    for i in (1..order.len()).rev() {
+        order.swap(i, (rng.next() * (i + 1) as f64).floor() as usize);
+    }
+    order[slot_at(wall_sec) as usize % order.len()]
+}
+
 /// plan.ts: the visit's seed from its slot and the place's ground.
 pub fn track_at(wall_sec: f64, ground_m: f64, orbit_m: f64) -> Track {
     let slot = (wall_sec / DWELL_SEC).floor();
@@ -247,6 +263,17 @@ pub fn aircraft(heading: f64, bank: f64, ride_pitch: f64, ride_roll: f64) -> gla
 
 #[cfg(test)]
 mod tests {
+    // tools/pin-time.ts: aero-3's slotAt and destinationAt over 60 wall seconds.
+    #[test]
+    fn rotation_matches_aero3() {
+        let ids = ["hyderabad", "mumbai", "dubai", "dallas", "phoenix", "denver", "las_vegas", "chicago_midway"];
+        let rows: &[[f64; 3]] = &include!("../tools/pin-time.slot.in");
+        for r in rows {
+            assert_eq!(super::slot_at(r[0]), r[1]);
+            assert_eq!(super::destination_at(r[0]), ids[r[2] as usize], "at {}", r[0]);
+        }
+    }
+
     use super::*;
 
     // Values from aero-3's math.ts under Bun, so the port cannot drift silently.

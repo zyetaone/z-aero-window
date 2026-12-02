@@ -196,9 +196,17 @@ wall's second. A wall pane flies on the real clock (aero-3's `Date.now()`), so p
 `--role left|right` turns the pane 24° off the centre (plan.ts ROLE_YAW); `--yaw` sets it exactly.
 Each pane is about 89° wide, so 24° apart the panes overlap by about 65°: three views of one
 scene, not one wide window stitched edge to edge.
-- **Sync holds within a 10-minute slot only.** The track, the weather day and the wing's row come
-  from the slot of the second a pane booted (or the push's applyAt). aero-3 reloads every slot;
-  aero-rs does not yet (plan B), so two panes booted in different slots fly different tracks.
+- **Time and rotation (plan.ts, places.ts, ephemeris.ts), pinned by `tools/pin-time.ts`:** with no
+  place pushed (and no `--place`) a wall pane follows the day's rotation (`destinationAt`); with no
+  clock pushed (and no `--clock`) the sun stands where it really does over the place today. Every
+  10-minute slot is a fresh flight: the next visit is built 45 s ahead and swapped in on the slot's
+  second. Checked on a Mac against aero-3's server: Chicago to Mumbai +0.01 s from the second.
+  The swap is a hard cut (no blind yet), and two scenes are in memory for the 45 s.
+- **Heartbeat:** `--status http://127.0.0.1:<port>` (default: the wall's server when it is this
+  machine) gets the pane's fps every 30 s on `/api/fps` and a panic's message on `/api/error`, as
+  aero-3's page does, so health-check.sh carries a Rust pane to /admin unchanged. Checked on a Mac.
+- `--clock live` gives a lone pane the real sun too. A lone pane's sun is now the ephemeris's at
+  `--clock` on the run's day, not the old plain arc.
   The strobe is a 54 ms pulse on each Pi's own clock: the Pis' clocks must agree (check on site).
 
 - **Used:** place, weather, clock, alt, the street/building/far lamp gains and the haze gain
@@ -216,9 +224,8 @@ The plan, in order (each lands with its `run.sh aero3ported` switch dropped and 
 - **A. Airframe (parity, on by default):** ride (done: `motion.ts`, pinned), wing with nav light
   and strobe and seat rows (done: `wing.rs`, camera and tip pinned by `tools/pin-wing.ts`), moon. Done when a pane shows aero-3's wing from its own
   angle and the camera and wing tip are pinned against aero-3 for one second.
-- **B. Time and sync:** the wall-clock rotation (`slotAt`, `destinationAt`), the real-sun clock,
-  slot rollover through the wall changeover. Done when three panes with nothing pushed change
-  city together on the slot second.
+- **B. Time and sync:** built (see On the wall). Left: three panes together on Pis, whose clocks
+  must agree, and the cost of building a scene there.
 - **C. Water, trees, instancing:** `waterMask`, `seaColour`, `paintSea`; trees as instanced
   draws; lamps as instanced quads (the 4× vertex cost). Done with shots at Dubai and Mumbai.
 - **D. Bloom:** on the wall's `glow` gain, benched on its own.

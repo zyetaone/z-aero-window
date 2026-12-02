@@ -129,6 +129,18 @@ fn get(origin: &str) -> Option<String> {
     (head.split(' ').nth(1) == Some("200") && !head.to_ascii_lowercase().contains("chunked")).then(|| body.to_string())
 }
 
+/// POST a short text body to a local server's route (the kiosk's /api/fps and /api/error). Best effort.
+pub fn post(origin: &str, path: &str, body: &str) -> Option<()> {
+    let host = origin.strip_prefix("http://")?.trim_end_matches('/');
+    let addr = if host.contains(':') { host.to_string() } else { format!("{host}:80") };
+    let mut s = TcpStream::connect_timeout(&addr.to_socket_addrs().ok()?.next()?, TIMEOUT).ok()?;
+    s.set_read_timeout(Some(TIMEOUT)).ok()?;
+    s.set_write_timeout(Some(TIMEOUT)).ok()?;
+    write!(s, "POST {path} HTTP/1.0\r\nHost: {host}\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).ok()?;
+    let mut buf = [0u8; 64];
+    s.read(&mut buf).ok().map(|_| ())
+}
+
 /// The wall now, with main.ts's three tries at boot; None if it can't be had.
 pub fn fetch(origin: &str) -> Option<Wall> {
     (0..3).find_map(|_| get(origin).and_then(|b| parse(&b)))
