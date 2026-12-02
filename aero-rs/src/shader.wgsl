@@ -18,6 +18,7 @@ struct Frame {
     air: vec4<f32>,      // x today's sunlight strength (weather.ts sun), y rain on the glass 0..1, z overcast 0..1, w lightning flash
     moon: vec4<f32>,     // to the moon, w its disc's gain
     label: array<vec4<f32>, 4>, // the place's name for the blind: 16 letter codes, 0 a space
+    origin: array<vec4<f32>, 4>, // where the wall is leaving, while it changes; all 0 otherwise
 };
 @group(0) @binding(0) var<uniform> f: Frame;
 
@@ -446,11 +447,20 @@ fn glyph(code: i32) -> u32 {
 }
 
 // The label's ink at `p`, in the face's pixels (a letter every 6 across, 5 tall), 16 letters.
-fn label_ink(p: vec2<f32>) -> f32 {
+fn label_ink(p: vec2<f32>, origin: bool) -> f32 {
     let i = i32(floor(p.x / 6.0));
     let c = vec2<i32>(i32(floor(p.x)) - i * 6, i32(floor(p.y)));
     if p.x < 0.0 || i > 15 || c.x > 4 || c.y < 0 || c.y > 4 { return 0.0; }
-    return f32((glyph(i32(f.label[i / 4][i % 4])) >> u32(c.y * 5 + c.x)) & 1u);
+    var code = f.label[i / 4][i % 4];
+    if origin { code = f.origin[i / 4][i % 4]; }
+    return f32((glyph(i32(code)) >> u32(c.y * 5 + c.x)) & 1u);
+}
+
+// Inside the heart curve (x^2 + y^2 - 1)^3 < x^2 y^3, y up, about 2.3 wide and 2 tall.
+fn heart_in(p: vec2<f32>) -> bool {
+    let y = p.y + 0.2;
+    let k = p.x * p.x + y * y - 1.0;
+    return k * k * k - p.x * p.x * y * y * y < 0.0;
 }
 
 @fragment
@@ -469,12 +479,32 @@ fn cabin_fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
         let d = (pos.xy - vec2(f.screen.x * 0.5 - 2.9 * unit, edge - f.screen.y * 0.44)) / unit;
         let hh = i32(floor(f.ui.y));
         let mm = i32(floor(fract(f.ui.y) * 60.0));
-        var ink = label_ink(q);
+        var ink = label_ink(q, false);
+        // Leaving one city for the next: the origin above, fainter, and a chevron down to the destination.
+        let leaving = f.origin[0] + f.origin[1] + f.origin[2] + f.origin[3];
+        if leaving.x + leaving.y + leaving.z + leaving.w > 0.0 {
+            ink += 0.5 * label_ink(q + vec2(0.0, 22.0), true);
+            let v = q - vec2(48.0, -8.0);
+            ink += 0.7 * step(abs(abs(v.x) - (3.0 - v.y)), 0.7) * step(0.0, v.y) * step(v.y, 3.0);
+        }
         if d.x > -0.2 && d.x < 6.0 && d.y > -0.2 && d.y < 2.2 {
             ink += digit(d, hh / 10) + digit(d - vec2(1.4, 0.0), hh % 10) + digit(d - vec2(3.4, 0.0), mm / 10) + digit(d - vec2(4.8, 0.0), mm % 10);
             ink += seg_box(d, vec2(2.9, 0.65), vec2(0.08, 0.08)) + seg_box(d, vec2(2.9, 1.35), vec2(0.08, 0.08));
         }
-        c *= 1.0 - 0.45 * min(ink, 1.0) * smoothstep(0.6, 0.9, f.ui.x);
+        let shown = smoothstep(0.6, 0.9, f.ui.x);
+        c *= 1.0 - 0.45 * min(ink, 1.0) * shown;
+        // The airline's heart over the names: blue, red and yellow bands in a silver rim.
+        // ponytail: drawn from a formula, an approximation; swap in the official artwork as a texture if the brand team minds.
+        let hp = (pos.xy - vec2(f.screen.x * 0.5, edge - f.screen.y * 0.9)) / (f.screen.y * 0.05) * vec2(0.85, -1.0);
+        if heart_in(hp) {
+            // Inside a silver rim: blue, red and yellow bands, leaning.
+            let band = hp.x * 0.95 - hp.y * 0.4;
+            var hc = vec3(0.84, 0.08, 0.18);
+            if band < -0.28 { hc = vec3(0.19, 0.29, 0.69); }
+            if band > 0.3 { hc = vec3(1.0, 0.75, 0.15); }
+            if !heart_in(hp * 1.16 + vec2(0.0, 0.02)) { hc = vec3(0.74, 0.76, 0.79); }
+            c = mix(c, hc, shown);
+        }
         return vec4(pow(c, vec3(2.2)), 1.0);
     }
     // Rain on the glass (weather.ts rain: 0.4 a shower, 1 overcast or storm): beads driven aft along

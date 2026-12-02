@@ -30,6 +30,12 @@ It draws aero-3's ground with the same tiles, grids, sizes and flight:
   (a 5x5 pixel face in the shader, no font file). The wall's blind mode draws the blind down;
   standby stays black. Past aero-3: the glass darkens into its corners (a full-screen blended pass
   every frame in the default look; unmeasured on the Pi, off under `--look aero3`).
+- **On the blind:** a heart in blue, red and yellow bands with a silver rim (drawn from a formula,
+  an approximation of the airline's mark: replace it with the official artwork before a brand
+  review), and during a change the city being left, a chevron, and the city ahead.
+- **Touch guards (lone pane; a wall pane takes no touch):** one finger drives the glass; a second
+  finger landing cancels the gesture; a departure is ignored for 30 s after the last one; a hold
+  stops running the day after 45 s. The routing is tested (`one_finger_drives_the_glass`).
 - **Sky:** the moon as moon.ts draws it (a lit sphere, its phase from the sun, 3.5x size) from
   ephemeris.ts moonAt, and its light on the clouds (lighting.ts moonlightAt at 0.4). Lightning on a
   storm day is flight/storm.ts strikeAt, pinned: it lights the cloud cards around the strike

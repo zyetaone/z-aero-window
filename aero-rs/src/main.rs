@@ -204,6 +204,8 @@ struct FrameUniform {
     moon: [f32; 4],
     /// The place's name on the blind (flight::label).
     label: [[f32; 4]; 4],
+    /// Where the wall is leaving while it changes (the blind shows origin, chevron, destination); zeros otherwise.
+    origin: [[f32; 4]; 4],
 }
 
 /// The scene this run renders: the place, its ground, its flight, its sun.
@@ -432,6 +434,7 @@ impl Scene {
             air: [self.weather.sun as f32, self.weather.rain as f32, ((0.95 - self.weather.sun) / 0.4).clamp(0.0, 1.0) as f32, self.bolt(sec).map_or(0.0, |b| b.0 as f32)],
             moon: self.moon().0,
             label: flight::label(&self.place),
+            origin: [[0.0; 4]; 4],
             // w: the sky's own high cloud: whole part its cover in hundredths (the day's cirrus tier), fraction its kind.
             ui: [0.0, self.clock as f32, 0.0, (self.weather.cover[2] * 40.0).min(99.0).floor() as f32 + (flight::hash(self.weather.seed + 21.0) * 0.98) as f32],
         }
@@ -1044,6 +1047,10 @@ fn shot(a: &Args, path: &str) {
     if let Some(v) = std::env::var("AERO_SHOT_UI").ok().and_then(|v| v.split(',').map(|x| x.parse::<f32>().ok()).collect::<Option<Vec<_>>>()).filter(|v| v.len() == 2) {
         f.ui = [v[0], f.ui[1], v[1], f.ui[3]];
     }
+    // AERO_SHOT_FROM=<place>: the blind as it reads mid-change, leaving that place for this one.
+    if let Ok(from) = std::env::var("AERO_SHOT_FROM") {
+        f.origin = flight::label(&from);
+    }
     r.draw(&out.create_view(&Default::default()), &f, scene.cards(sec, f.eye));
     let buf = r.device.create_buffer(&wgpu::BufferDescriptor { label: None, size: (w * h * 4) as u64, usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ, mapped_at_creation: false });
     let mut enc = r.device.create_command_encoder(&Default::default());
@@ -1100,7 +1107,47 @@ struct Touch {
     departing: bool,
     clock_on: bool,
     last: Option<Instant>,
+    /// The one finger that counts, and when the last departure was (its cooldown).
+    finger: Option<u64>,
+    departed: Option<Instant>,
 }
+
+/// What a touch event does, given the finger already down. One finger drives the glass: a second
+/// one landing cancels the gesture (a palm, a child's other hand), and stray fingers are ignored.
+#[derive(Debug, PartialEq)]
+enum Act {
+    Press,
+    Move,
+    Release,
+    Cancel,
+    Ignore,
+}
+
+fn route(finger: &mut Option<u64>, id: u64, phase: winit::event::TouchPhase) -> Act {
+    use winit::event::TouchPhase::*;
+    match (phase, *finger) {
+        (Started, None) => {
+            *finger = Some(id);
+            Act::Press
+        }
+        (Started, Some(_)) => Act::Cancel,
+        (Moved, Some(f)) if f == id => Act::Move,
+        (Ended, Some(f)) if f == id => {
+            *finger = None;
+            Act::Release
+        }
+        (Cancelled, Some(f)) if f == id => {
+            *finger = None;
+            Act::Cancel
+        }
+        _ => Act::Ignore,
+    }
+}
+
+/// After a departure the blind ignores another for this long: a wall is not a slot machine.
+const DEPART_COOLDOWN_SEC: f64 = 30.0;
+/// A hold stops running the day after this long: something leaning on the glass, not a finger.
+const HOLD_MAX_SEC: f64 = 45.0;
 
 impl App {
     fn press(&mut self) {
@@ -1127,7 +1174,8 @@ impl App {
         let (dy, dt) = (self.touch.at.1 - y0, t0.elapsed().as_secs_f64());
         if self.touch.dragging {
             // cabin.ts BLIND_DEPART_PX: past 120 px down the finger has voted for a new city.
-            if dy > 120.0 {
+            if dy > 120.0 && self.touch.departed.is_none_or(|t| t.elapsed().as_secs_f64() > DEPART_COOLDOWN_SEC) {
+                self.touch.departed = Some(Instant::now());
                 let ids: Vec<&str> = flight::PLACE_IDS.iter().copied().filter(|p| *p != self.args.place).collect();
                 let place = ids[((flight::hash(unix_now() * 1000.0) * ids.len() as f64) as usize).min(ids.len() - 1)];
                 let mut a = self.args.clone();
@@ -1148,6 +1196,14 @@ impl App {
         self.touch.dragging = false;
     }
 
+    /// A gesture abandoned: nothing happens, the blind goes back up.
+    fn cancel(&mut self) {
+        (self.touch.press, self.touch.dragging) = (None, false);
+        if !self.touch.departing {
+            self.touch.target = 0.0;
+        }
+    }
+
     /// Once a frame: ease the blind, run the day under a held finger. Returns the uniform's ui.
     fn cabin(&mut self) -> [f32; 3] {
         let now = Instant::now();
@@ -1157,7 +1213,7 @@ impl App {
             t.blind += (t.target - t.blind).clamp(-1.5 * dt, 1.5 * dt);
         }
         // A finger held still for 0.6 s runs the sun at two hours a second, with the clock up.
-        let held = t.press.is_some_and(|(t0, _)| !t.dragging && t0.elapsed().as_secs_f64() > 0.6);
+        let held = t.press.is_some_and(|(t0, _)| !t.dragging && (0.6..HOLD_MAX_SEC).contains(&t0.elapsed().as_secs_f64()));
         let Some(scene) = self.scene.as_mut() else { return [0.0; 3] };
         if scene.blind_mode {
             t.blind = 1.0;
@@ -1330,8 +1386,8 @@ impl ApplicationHandler for App {
                 }
                 let mut f = scene.frame(sec, cfg.width, cfg.height);
                 f.ui = [ui[0], ui[1], ui[2], f.ui[3]];
-                if let Some(p) = &self.next_place {
-                    f.label = flight::label(p);
+                if let Some(p) = self.next_place.as_ref().filter(|p| **p != scene.place) {
+                    (f.origin, f.label) = (f.label, flight::label(p));
                 }
                 r.draw(&frame.texture.create_view(&Default::default()), &f, scene.cards(sec, f.eye));
                 let cpu_ms = cpu.elapsed().as_secs_f64() * 1000.0;
@@ -1353,11 +1409,18 @@ impl ApplicationHandler for App {
                 ElementState::Released => self.release(),
             },
             WindowEvent::Touch(t) => {
-                self.moved(t.location.x, t.location.y);
-                match t.phase {
-                    winit::event::TouchPhase::Started => self.press(),
-                    winit::event::TouchPhase::Ended | winit::event::TouchPhase::Cancelled => self.release(),
-                    winit::event::TouchPhase::Moved => {}
+                match route(&mut self.touch.finger, t.id, t.phase) {
+                    Act::Press => {
+                        self.moved(t.location.x, t.location.y);
+                        self.press();
+                    }
+                    Act::Move => self.moved(t.location.x, t.location.y),
+                    Act::Release => {
+                        self.moved(t.location.x, t.location.y);
+                        self.release();
+                    }
+                    Act::Cancel => self.cancel(),
+                    Act::Ignore => {}
                 }
             }
             _ => {}
@@ -1416,4 +1479,27 @@ fn main() {
     let sound = sound_for(&a);
     let mut app = App { args: a, scene: None, window: None, surface: None, config: None, renderer: None, meter: None, start: Instant::now(), wall, next: None, lost: 0, slot: flight::slot_at(unix_now()), last_wall, next_place: None, frames, touch: Touch::default(), sound };
     el.run_app(&mut app).expect("run");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{route, Act};
+    use winit::event::TouchPhase::*;
+
+    #[test]
+    fn one_finger_drives_the_glass() {
+        let mut f = None;
+        assert_eq!(route(&mut f, 1, Started), Act::Press);
+        assert_eq!(route(&mut f, 1, Moved), Act::Move);
+        // A second finger cancels the gesture; its own moves and lift do nothing.
+        assert_eq!(route(&mut f, 2, Started), Act::Cancel);
+        assert_eq!(route(&mut f, 2, Moved), Act::Ignore);
+        assert_eq!(route(&mut f, 2, Ended), Act::Ignore);
+        assert_eq!(route(&mut f, 1, Ended), Act::Release);
+        // Lifts with nothing down (a lost Started) are ignored, and the next finger starts clean.
+        assert_eq!(route(&mut f, 3, Ended), Act::Ignore);
+        assert_eq!(route(&mut f, 3, Started), Act::Press);
+        assert_eq!(route(&mut f, 3, Cancelled), Act::Cancel);
+        assert_eq!(f, None);
+    }
 }
