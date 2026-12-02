@@ -111,8 +111,7 @@ It draws aero-3's ground with the same tiles, grids, sizes and flight:
 - **Filtering:** 4× MSAA, mipmaps, vsync, and anisotropic 4× on the imagery only, as aero-3's
   terrain.ts sets it (lights and water at 1×). The `RUN` line prints `aniso=1` if the GPU cannot.
 
-**It does not draw:** trees, moon, the bloom (`glow`), roads painted into the
-ground, the ground's detail map, the cabin, or the Babylon atmosphere. **Its number is a ceiling, not a verdict.** `run.sh rust` and `run.sh aero3` turn
+**It does not draw:** trees, the ground's detail map, the cabin, or the Babylon atmosphere. **Its number is a ceiling, not a verdict.** `run.sh rust` and `run.sh aero3` turn
 the same layers off (clouds and wing included); `run.sh rustfull` turns aero-rs's clouds on and pairs with
 `run.sh aero3ported`, which turns off only what aero-rs has not ported. aero-3 still draws its atmosphere, its ground detail and its post chain,
 which aero-rs does not. Both halves draw buildings, lamps, stars and the city haze.
@@ -263,8 +262,10 @@ The plan, in order (each lands with its `run.sh aero3ported` switch dropped and 
 What is still missing today:
 
 - The wall-clock rotation (`destinationAt`) and the real-sun clock for a wall pane with nothing pushed.
-- Trees, moon, roads in the ground's day texture, the ground's detail map,
-  and the post passes (bloom). Add them before reading a win as a verdict.
+- Trees and the ground's detail map. Add them before reading a win as a verdict.
+- **Roads in the day ground:** built (maps.ts paintRoads; `--paint-roads 0` for the bare
+  imagery). OSM roads are stroked into the near imagery at load, so they cost nothing per
+  frame. Not ported: the road mask's sodium glow in the night ground (nightGround's ROAD_GLOW).
 - Lightning in a storm deck, and the moon's light on the clouds (it is 0 until the moon lands;
   `run.sh aero3` has `moon=0` too). The clouds' sun and ambient are stand-ins for the
   atmosphere's, so their look is close, not tuned.

@@ -76,6 +76,8 @@ struct Args {
     role: Option<String>,
     /// aero-3's ?audio=: the cabin's sound on this pane; the wall's playlist and volume.
     audio: bool,
+    /// --paint-roads 0: the ground's imagery as the satellite saw it, no roads drawn in.
+    paint_roads: bool,
     /// --bloom 0: no night glow or grade (the post pass never runs).
     bloom: bool,
     tracks: Vec<String>,
@@ -129,6 +131,7 @@ fn args() -> Args {
         role: get("--role"),
         audio: num("--audio") != Some(0.0),
         bloom: num("--bloom") != Some(0.0),
+        paint_roads: num("--paint-roads") != Some(0.0),
         tracks: vec![],
         volume: 0.6,
         seat: get("--seat").filter(|s| ["behind", "over", "ahead"].contains(&s.as_str())),
@@ -254,7 +257,8 @@ impl Scene {
         let (lat, lon, ground_m, orbit_m) = flight::place(&a.place).unwrap_or_else(|| panic!("unknown --place {}", a.place));
         let t = Instant::now();
         let dirs = terrain::Dirs::from_env();
-        let ground = terrain::Ground::load(&dirs, lat, lon);
+        let roads = lamps::read_roads(&dirs.roads.join(format!("{}.geojson", a.place))).unwrap_or_default();
+        let ground = terrain::Ground::load(&dirs, lat, lon, if a.paint_roads { &roads } else { &[] });
         eprintln!("aero-rs: {} ground loaded in {:.1}s", a.place, t.elapsed().as_secs_f64());
         // main.ts: the sky's moment is now, or today at the pinned solar hour.
         let clock = if a.live { ephemeris::solar_hour(a.sec * 1000.0, lon) } else { a.clock };
@@ -279,7 +283,6 @@ impl Scene {
         }
         // main.ts createLights: street lamps on the road pack, the buildings' roof lights and
         // windows, the far ring's towns. Uncapped (?caps is off by default).
-        let roads = lamps::read_roads(&dirs.roads.join(format!("{}.geojson", a.place))).unwrap_or_default();
         let (roofs, windows) = buildings.as_ref().map_or((&[][..], &[][..]), |b| (&b.roof_lights[..], &b.windows[..]));
         let lamps = lamps::build(&roads, |lo, la| ground.project(lo, la), |x, z| ground.ground_at(x, z), roofs, &ground.sites(), windows);
         eprintln!("aero-rs: {} roads, {} lamps in all", roads.len(), lamps.len());

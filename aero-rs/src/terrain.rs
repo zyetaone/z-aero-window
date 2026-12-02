@@ -181,6 +181,56 @@ fn sea_colour(img: &RgbaImage, g: Grid, h: &Heights) -> Option<[f64; 3]> {
     (n > 500).then(|| sum.map(|s| s / n as f64))
 }
 
+/// maps.ts ROAD_M: a road's painted width by OSM class, m.
+const ROAD_M: [(&str, f64); 6] = [("residential", 8.0), ("tertiary", 11.0), ("secondary", 15.0), ("primary", 20.0), ("trunk", 26.0), ("motorway", 32.0)];
+
+/// maps.ts paintRoads: OSM roads as asphalt lines in the near imagery, before it becomes a
+/// texture: the satellite's roads are smeared by resampling, these stay crisp. A road thinner
+/// than a pixel draws one pixel wide at partial alpha. Each class is one stroke (a coverage mask,
+/// then one blend), as the canvas path is, so crossings do not darken twice.
+/// ponytail: distance-to-segment coverage, not the canvas's rasteriser; edges differ by a hair.
+fn paint_roads(img: &mut RgbaImage, g: Grid, roads: &[crate::lamps::Road], m_per_merc: f64) {
+    let (w, h) = (img.width() as usize, img.height() as usize);
+    let s = 2f64.powi(g.z as i32);
+    let px_per_merc = w as f64 / (g.span as f64 / s);
+    let (gx, gy) = (g.x0 as f64 / s, g.y0 as f64 / s);
+    let mut mask = vec![0u8; w * h];
+    for (cls, metres) in ROAD_M {
+        let wide = metres * px_per_merc / m_per_merc;
+        let half = wide.max(1.0) / 2.0;
+        let alpha = ((0.22 + 0.6 * wide.min(1.0)) * 100.0).round() / 100.0;
+        mask.fill(0);
+        for (coords, _) in roads.iter().filter(|(_, c)| c == cls) {
+            let pts: Vec<(f64, f64)> = coords.iter().map(|c| ((merc_x(c[0]) - gx) * px_per_merc, (merc_y(c[1]) - gy) * px_per_merc)).collect();
+            for seg in pts.windows(2) {
+                let ((x0, y0), (x1, y1)) = (seg[0], seg[1]);
+                let (dx, dy) = (x1 - x0, y1 - y0);
+                let len2 = (dx * dx + dy * dy).max(1e-12);
+                let r = half + 1.0;
+                let (ax, bx) = (((x0.min(x1) - r).floor().max(0.0)) as usize, ((x0.max(x1) + r).ceil().min(w as f64)) as usize);
+                let (ay, by) = (((y0.min(y1) - r).floor().max(0.0)) as usize, ((y0.max(y1) + r).ceil().min(h as f64)) as usize);
+                for py in ay..by {
+                    for px in ax..bx {
+                        let (cx, cy) = (px as f64 + 0.5 - x0, py as f64 + 0.5 - y0);
+                        let t = ((cx * dx + cy * dy) / len2).clamp(0.0, 1.0);
+                        let d = (cx - t * dx).hypot(cy - t * dy);
+                        let cov = ((half + 0.5 - d).clamp(0.0, 1.0) * 255.0) as u8;
+                        let m = &mut mask[py * w + px];
+                        *m = (*m).max(cov);
+                    }
+                }
+            }
+        }
+        // rgba(60,56,52): a touch warm, so the water mask never reads a road as water.
+        for (p, m) in img.pixels_mut().zip(&mask).filter(|(_, m)| **m > 0) {
+            let k = alpha * *m as f64 / 255.0;
+            for (v, ink) in p.0.iter_mut().zip([60.0, 56.0, 52.0]) {
+                *v = (*v as f64 + (ink - *v as f64) * k).round() as u8;
+            }
+        }
+    }
+}
+
 /// maps.ts paintSea: one sea. Over the sea floor, cloud and no-data become `sea`, and real water
 /// moves `blend` of the way to it; the coast fades over a few metres of depth.
 fn paint_sea(img: &mut RgbaImage, g: Grid, h: &Heights, sea: [f64; 3], blend: f64) {
@@ -238,7 +288,8 @@ fn water_mask(img: &RgbaImage) -> RgbaImage {
 }
 
 impl Ground {
-    pub fn load(dirs: &Dirs, lat: f64, lon: f64) -> Self {
+    /// `roads` (the place's OSM pack, or none) are painted into the near imagery by day.
+    pub fn load(dirs: &Dirs, lat: f64, lon: f64, roads: &[crate::lamps::Road]) -> Self {
         let (near, far) = grids_for(lat, lon);
         let s10 = 1024.0;
         let (mx0, my0) = ((near.x0 as f64 + near.span as f64 / 2.0) / s10, (near.y0 as f64 + near.span as f64 / 2.0) / s10);
@@ -264,6 +315,7 @@ impl Ground {
             paint_sea(&mut near_img, near, &g.near_h, sea, 0.0);
             paint_sea(&mut far_img, far, &g.far_h, sea, 0.85);
         }
+        paint_roads(&mut near_img, near, roads, m_per_merc);
         let near_lights = mosaic(&dirs.lights, "png", near, 12, &[8], [0, 0, 0, 255], false);
         let far_lights = mosaic(&dirs.lights, "png", far, 8, &[8], [0, 0, 0, 255], false);
         g.near = g.patch(near, 256, false, near_img, near_lights);
@@ -361,6 +413,23 @@ fn empty_patch() -> Patch {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_road_is_painted_once_and_only_where_it_runs() {
+        let (lat, lon) = (17.4435, 78.3772);
+        let g = grids_for(lat, lon).0;
+        let mut img = RgbaImage::from_pixel(512, 512, image::Rgba([200, 200, 200, 255]));
+        // Two motorways crossing at the pin: east-west and north-south.
+        let roads = vec![(vec![[lon - 0.2, lat], [lon + 0.2, lat]], "motorway".to_string()), (vec![[lon, lat - 0.2], [lon, lat + 0.2]], "motorway".to_string())];
+        paint_roads(&mut img, g, &roads, 40_075_017.0 * lat.to_radians().cos());
+        let s = 2f64.powi(g.z as i32);
+        let at = |m: f64, o: i64| ((m - o as f64 / s) * 512.0 / (g.span as f64 / s)) as u32;
+        let (cx, cy) = (at(merc_x(lon), g.x0), at(merc_y(lat), g.y0));
+        let (on, crossing, off) = (img.get_pixel(cx + 60, cy).0[0], img.get_pixel(cx, cy).0[0], img.get_pixel(cx + 60, cy + 60).0[0]);
+        assert!(on < 190, "the road darkens its pixels: {on}");
+        assert_eq!(off, 200, "and no others");
+        assert!(crossing.abs_diff(on) <= 2, "a crossing is not painted twice: {crossing} vs {on}");
+    }
 
     #[test]
     fn hyderabad_grid_matches_aero3() {
