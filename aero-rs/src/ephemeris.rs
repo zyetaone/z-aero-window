@@ -37,6 +37,8 @@ pub fn at_solar_hour(ms: f64, lon_deg: f64, hour: f64) -> f64 {
     (ms / DAY_MS).floor() * DAY_MS + (hour - lon_deg / 15.0) * 3_600_000.0
 }
 
+// The asin arguments are clamped: rounding can leave one a hair past 1 (the sun or moon
+// overhead, in the tropics) and asin would answer NaN for that frame.
 pub fn sun_at(ms: f64, lat_deg: f64, lon_deg: f64) -> Body {
     // JS: (ms - Date.UTC(year, 0, 0)) / DAY, and day 0 of January is 31 December.
     let day_of_year = ms / DAY_MS - (jan1(ms / DAY_MS) - 1.0);
@@ -45,7 +47,7 @@ pub fn sun_at(ms: f64, lat_deg: f64, lon_deg: f64) -> Body {
     let eot_min = 9.87 * (2.0 * b).sin() - 7.53 * b.cos() - 1.5 * b.sin();
     let ha = (solar_hour(ms, lon_deg) + eot_min / 60.0 - 12.0) * 15.0 * RAD;
     let lat = lat_deg * RAD;
-    let el = (lat.sin() * decl.sin() + lat.cos() * decl.cos() * ha.cos()).asin();
+    let el = (lat.sin() * decl.sin() + lat.cos() * decl.cos() * ha.cos()).clamp(-1.0, 1.0).asin();
     let az = (-ha.sin()).atan2(decl.tan() * lat.cos() - lat.sin() * ha.cos());
     Body { dir: [az.sin() * el.cos(), el.sin(), az.cos() * el.cos()], elevation_deg: el / RAD, illumination: 1.0 }
 }
@@ -58,11 +60,11 @@ pub fn moon_at(ms: f64, lat_deg: f64, lon_deg: f64) -> Body {
     let lambda = l + 6.289 * RAD * m.sin();
     let beta = 5.128 * RAD * f.sin();
     let eps = 23.439 * RAD;
-    let dec = (beta.sin() * eps.cos() + beta.cos() * eps.sin() * lambda.sin()).asin();
+    let dec = (beta.sin() * eps.cos() + beta.cos() * eps.sin() * lambda.sin()).clamp(-1.0, 1.0).asin();
     let ra = (lambda.sin() * eps.cos() - beta.tan() * eps.sin()).atan2(lambda.cos());
     let ha = crate::stars::sidereal_deg(ms, lon_deg) * RAD - ra;
     let lat = lat_deg * RAD;
-    let alt = (lat.sin() * dec.sin() + lat.cos() * dec.cos() * ha.cos()).asin();
+    let alt = (lat.sin() * dec.sin() + lat.cos() * dec.cos() * ha.cos()).clamp(-1.0, 1.0).asin();
     let az = ha.sin().atan2(ha.cos() * lat.sin() - dec.tan() * lat.cos()) + PI;
     let sun_m = (357.528 + 0.985_600_3 * d) * RAD;
     let sun_lambda = (280.46 + 0.985_647_4 * d) * RAD + (1.915 * sun_m.sin() + 0.02 * (2.0 * sun_m).sin()) * RAD;

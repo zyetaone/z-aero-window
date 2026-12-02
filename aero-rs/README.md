@@ -251,7 +251,13 @@ The plan, in order (each lands with its `run.sh aero3ported` switch dropped and 
   must agree, and the cost of building a scene there.
 - **C. Water, trees, instancing:** `waterMask`, `seaColour`, `paintSea`; trees as instanced
   draws; lamps as instanced quads (the 4× vertex cost). Done with shots at Dubai and Mumbai.
-- **D. Bloom:** on the wall's `glow` gain, benched on its own.
+- **D. Bloom and night grade:** built (`--bloom 0` turns both off; never under `--look aero3`).
+  At night the scene is drawn to a texture, its bright parts are shrunk to a quarter and blurred
+  (three small passes), and one full-screen pass adds the glow and a blue-shadow, warm-light
+  grade. By day and on a blank wall none of it runs: the frame is byte-identical to before
+  (checked with `cmp` on a day shot). Not benched: the cost at night on a Pi is unmeasured, and
+  the wall's `glow` gain does not drive it yet. ponytail: the vignette is still its own
+  full-screen draw; fold it into the compose if the Pi minds.
 - **E. Past aero-3 (flags, off by default):** off-axis pane frusta, water glint, and the like.
 
 What is still missing today:

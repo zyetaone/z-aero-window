@@ -115,7 +115,8 @@ fn sky_fs(in: SkyOut) -> @location(0) vec4<f32> {
     let edge_cos = 0.99987; // cos(0.26 deg * 3.5)
     if f.moon.w > 0.01 && md > edge_cos {
         let fwd = -f.moon.xyz;
-        let rt = normalize(cross(vec3(0.0, 1.0, 0.0), fwd));
+        // At the zenith the up axis is parallel to the moon: take another, or normalize has nothing.
+        let rt = normalize(cross(select(vec3(0.0, 1.0, 0.0), vec3(1.0, 0.0, 0.0), abs(fwd.y) > 0.999), fwd));
         let upv = cross(fwd, rt);
         let rad = sqrt(1.0 - edge_cos * edge_cos);
         let uv = vec2(dot(dir, rt), dot(dir, upv)) / rad;
@@ -477,7 +478,7 @@ fn cabin_fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
         let q = (pos.xy - vec2(f.screen.x * 0.5 - 48.0 * px, edge - f.screen.y * 0.56)) / px;
         let unit = f.screen.y * 0.022;
         let d = (pos.xy - vec2(f.screen.x * 0.5 - 2.9 * unit, edge - f.screen.y * 0.44)) / unit;
-        let hh = i32(floor(f.ui.y));
+        let hh = i32(floor(f.ui.y)) % 24;
         let mm = i32(floor(fract(f.ui.y) * 60.0));
         var ink = label_ink(q, false);
         // Leaving one city for the next: the origin above, fainter, and a chevron down to the destination.
@@ -537,10 +538,60 @@ fn cabin_fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     let unit = f.screen.y * 0.03;
     let p = (pos.xy - vec2(f.screen.x * 0.5 - 2.9 * unit, f.screen.y * 0.86)) / unit;
     if p.x < -0.2 || p.x > 6.0 || p.y < -0.2 || p.y > 2.2 { discard; }
-    let hh = i32(floor(f.ui.y));
+    let hh = i32(floor(f.ui.y)) % 24;
     let mm = i32(floor(fract(f.ui.y) * 60.0));
     var a = digit(p, hh / 10) + digit(p - vec2(1.4, 0.0), hh % 10);
     a += digit(p - vec2(3.4, 0.0), mm / 10) + digit(p - vec2(4.8, 0.0), mm % 10);
     a += seg_box(p, vec2(2.9, 0.65), vec2(0.08, 0.08)) + seg_box(p, vec2(2.9, 1.35), vec2(0.08, 0.08));
     return vec4(vec3(1.0), min(a, 1.0) * 0.85);
+}
+
+// The post pass (night only; main.rs Post): the scene's bright parts shrunk to a quarter, blurred
+// across and down, then added back over the scene with the night's grade. `imagery` is the
+// pass's source; in the compose it is the scene and `lights` is the glow.
+fn post_uv(ndc: vec2<f32>) -> vec2<f32> { return ndc * vec2(0.5, -0.5) + 0.5; }
+
+@fragment
+fn bright_fs(in: SkyOut) -> @location(0) vec4<f32> {
+    let uv = post_uv(in.ndc);
+    let d = 1.0 / vec2<f32>(textureDimensions(imagery));
+    var c = vec3(0.0);
+    // Four bilinear taps cover the 4x4 block; each is thresholded on its own, so a small lamp
+    // is not averaged under the threshold by the dark around it.
+    for (var i = 0; i < 4; i++) {
+        let o = vec2(f32(i & 1) * 2.0 - 1.0, f32(i >> 1u) * 2.0 - 1.0) * d;
+        let t = textureSampleLevel(imagery, samp, uv + o, 0.0).rgb;
+        c += t * smoothstep(0.45, 0.9, max(t.r, max(t.g, t.b)));
+    }
+    return vec4(c * 0.25, 1.0);
+}
+
+// A 9-texel Gaussian from 5 bilinear taps.
+fn blur(uv: vec2<f32>, step: vec2<f32>) -> vec4<f32> {
+    var c = textureSampleLevel(imagery, samp, uv, 0.0).rgb * 0.227;
+    c += (textureSampleLevel(imagery, samp, uv + step * 1.3846, 0.0).rgb + textureSampleLevel(imagery, samp, uv - step * 1.3846, 0.0).rgb) * 0.3162;
+    c += (textureSampleLevel(imagery, samp, uv + step * 3.2308, 0.0).rgb + textureSampleLevel(imagery, samp, uv - step * 3.2308, 0.0).rgb) * 0.0703;
+    return vec4(c, 1.0);
+}
+
+@fragment
+fn blur_h_fs(in: SkyOut) -> @location(0) vec4<f32> {
+    return blur(post_uv(in.ndc), vec2(1.0 / f32(textureDimensions(imagery).x), 0.0));
+}
+
+@fragment
+fn blur_v_fs(in: SkyOut) -> @location(0) vec4<f32> {
+    return blur(post_uv(in.ndc), vec2(0.0, 1.0 / f32(textureDimensions(imagery).y)));
+}
+
+@fragment
+fn compose_fs(in: SkyOut) -> @location(0) vec4<f32> {
+    let uv = post_uv(in.ndc);
+    // Both fade in with the night, so nothing pops when the pass switches on at dusk.
+    let k = smoothstep(0.02, 0.4, f.sun.w);
+    var c = textureSampleLevel(imagery, samp, uv, 0.0).rgb + textureSampleLevel(lights, samp, uv, 0.0).rgb * 0.9 * k;
+    // The night's grade: the dark goes a little blue, the lights a little warm.
+    let l = dot(c, vec3(0.2126, 0.7152, 0.0722));
+    c *= mix(vec3(1.0), mix(vec3(0.85, 0.96, 1.15), vec3(1.06, 1.0, 0.92), smoothstep(0.0, 0.4, l)), 0.6 * k);
+    return vec4(c, 1.0);
 }

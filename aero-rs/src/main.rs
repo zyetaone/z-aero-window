@@ -76,6 +76,8 @@ struct Args {
     role: Option<String>,
     /// aero-3's ?audio=: the cabin's sound on this pane; the wall's playlist and volume.
     audio: bool,
+    /// --bloom 0: no night glow or grade (the post pass never runs).
+    bloom: bool,
     tracks: Vec<String>,
     volume: f64,
     /// plan.ts: with no place pinned a wall pane follows the day's rotation; with no clock pinned
@@ -126,6 +128,7 @@ fn args() -> Args {
         wing: num("--wing") != Some(0.0),
         role: get("--role"),
         audio: num("--audio") != Some(0.0),
+        bloom: num("--bloom") != Some(0.0),
         tracks: vec![],
         volume: 0.6,
         seat: get("--seat").filter(|s| ["behind", "over", "ahead"].contains(&s.as_str())),
@@ -239,6 +242,7 @@ struct Scene {
     live: bool,
     /// The wall's blind mode: the blind stays down over a black pane. And the place's id, for the blind.
     blind_mode: bool,
+    bloom: bool,
     place: String,
     lat_deg: f64,
     lon_deg: f64,
@@ -334,6 +338,7 @@ impl Scene {
             clock,
             live: a.live,
             blind_mode: a.blind_mode,
+            bloom: a.bloom && !a.aero3_look,
             place: a.place.clone(),
             lat_deg: lat,
             lon_deg: lon,
@@ -533,6 +538,64 @@ struct Renderer {
     cards: wgpu::Buffer,
     color: Option<wgpu::TextureView>,
     depth: wgpu::TextureView,
+    /// Night glow (bloom) and grade: None with --bloom 0 or --look aero3.
+    post: Option<Post>,
+}
+
+/// The post pass: at night the scene is drawn to `scene`, its bright parts are shrunk to a
+/// quarter and blurred (a, b), and `out` gets scene + glow, graded. By day none of it runs and
+/// the frame goes straight to the output, as before.
+struct Post {
+    layout: wgpu::BindGroupLayout,
+    sampler: wgpu::Sampler,
+    bright: wgpu::RenderPipeline,
+    blur_h: wgpu::RenderPipeline,
+    blur_v: wgpu::RenderPipeline,
+    compose: wgpu::RenderPipeline,
+    cabin: wgpu::RenderPipeline,
+    t: PostTargets,
+}
+
+struct PostTargets {
+    scene: wgpu::TextureView,
+    a: wgpu::TextureView,
+    b: wgpu::TextureView,
+    /// Bind groups reading: the scene, a, b, and scene + a (the compose).
+    binds: [wgpu::BindGroup; 4],
+}
+
+fn post_targets(device: &wgpu::Device, format: wgpu::TextureFormat, layout: &wgpu::BindGroupLayout, sampler: &wgpu::Sampler, w: u32, h: u32) -> PostTargets {
+    let make = |w: u32, h: u32| {
+        device
+            .create_texture(&wgpu::TextureDescriptor {
+                label: None,
+                size: wgpu::Extent3d { width: w.max(1), height: h.max(1), depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            })
+            .create_view(&Default::default())
+    };
+    let (scene, a, b) = (make(w, h), make(w / 4, h / 4), make(w / 4, h / 4));
+    // ponytail: the ground's layout (three textures, two samplers) reused; the third slot is unused.
+    let bind = |x: &wgpu::TextureView, y: &wgpu::TextureView| {
+        device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: None,
+            layout,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(x) },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(y) },
+                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(y) },
+                wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::Sampler(sampler) },
+                wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::Sampler(sampler) },
+            ],
+        })
+    };
+    let binds = [bind(&scene, &scene), bind(&a, &a), bind(&b, &b), bind(&scene, &a)];
+    PostTargets { scene, a, b, binds }
 }
 
 /// Pi 5 limits on every machine: the Mac must not accept what V3D refuses.
@@ -767,6 +830,32 @@ impl Renderer {
             mapped_at_creation: false,
         });
         let (color, depth) = targets(&device, format, msaa, w, h);
+        let post = scene.bloom.then(|| {
+            // One triangle, no depth, one sample: these draw to plain textures and the output.
+            let pipe = |layout: &wgpu::PipelineLayout, fs: &str, blend: Option<wgpu::BlendState>| {
+                device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                    label: None,
+                    layout: Some(layout),
+                    vertex: wgpu::VertexState { module: &shader, entry_point: Some("sky_vs"), buffers: &[], compilation_options: Default::default() },
+                    fragment: Some(wgpu::FragmentState { module: &shader, entry_point: Some(fs), targets: &[Some(wgpu::ColorTargetState { format, blend, write_mask: wgpu::ColorWrites::ALL })], compilation_options: Default::default() }),
+                    primitive: Default::default(),
+                    depth_stencil: None,
+                    multisample: Default::default(),
+                    multiview_mask: None,
+                    cache: None,
+                })
+            };
+            Post {
+                bright: pipe(&ground_layout, "bright_fs", None),
+                blur_h: pipe(&ground_layout, "blur_h_fs", None),
+                blur_v: pipe(&ground_layout, "blur_v_fs", None),
+                compose: pipe(&ground_layout, "compose_fs", None),
+                cabin: pipe(&sky_layout, "cabin_fs", Some(wgpu::BlendState::ALPHA_BLENDING)),
+                t: post_targets(&device, format, &patch_layout, &sampler, w, h),
+                layout: patch_layout.clone(),
+                sampler: sampler.clone(),
+            }
+        });
         // Buildings: one mesh, one draw (aero-3's single Mesh), both faces (backFaceCulling false),
         // in the opaque pass after the ground. Babylon's textures keep their default anisotropy 4:
         // lit rooms and relief mipped and repeating, the occlusion ramp unmipped and clamped.
@@ -895,11 +984,14 @@ impl Renderer {
         });
         // The cabin: the blind and the tap clock, one triangle over everything, drawn only while either shows.
         let cabin = pipeline(&lamp_pl, "sky_vs", "cabin_fs", &[], false, wgpu::CompareFunction::Always, Some(wgpu::BlendState::ALPHA_BLENDING), tri);
-        Renderer { device, queue, format, msaa, uniform, frame_bind, sky, ground, patches, cloud, cloud_bind, building, city, lamp, lamps, star, stars, haze_pipe, haze, cabin, wing_pipe, wing, cards, color, depth }
+        Renderer { device, queue, format, msaa, uniform, frame_bind, sky, ground, patches, cloud, cloud_bind, building, city, lamp, lamps, star, stars, haze_pipe, haze, cabin, wing_pipe, wing, cards, color, depth, post }
     }
 
     fn resize(&mut self, w: u32, h: u32) {
         (self.color, self.depth) = targets(&self.device, self.format, self.msaa, w, h);
+        if let Some(p) = self.post.as_mut() {
+            p.t = post_targets(&self.device, self.format, &p.layout, &p.sampler, w, h);
+        }
     }
 
     fn draw(&self, out: &wgpu::TextureView, frame: &FrameUniform, cards: &[clouds::Card]) {
@@ -908,10 +1000,15 @@ impl Renderer {
             self.queue.write_buffer(&self.cards, 0, bytemuck::cast_slice(cards));
         }
         let mut enc = self.device.create_command_encoder(&Default::default());
+        // The glow fades in with the night (shader: smoothstep from 0.02), so by day and on a blank
+        // wall the frame goes straight to the output and costs what it did.
+        let post = self.post.as_ref().filter(|_| frame.sun[3] > 0.02 && frame.groups[3] < 0.5);
+        let cabin_on = frame.ui[0] > 0.001 || frame.ui[2] > 0.5 || frame.air[1] > 0.0 || frame.look[3] > 0.0;
         {
+            let target = post.map_or(out, |p| &p.t.scene);
             let (view, resolve) = match &self.color {
-                Some(ms) => (ms, Some(out)),
-                None => (out, None),
+                Some(ms) => (ms, Some(target)),
+                None => (target, None),
             };
             let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: None,
@@ -993,10 +1090,32 @@ impl Renderer {
                 pass.set_vertex_buffer(0, self.cards.slice(..));
                 pass.draw(0..4, 0..cards.len() as u32);
             }
-            if frame.ui[0] > 0.001 || frame.ui[2] > 0.5 || frame.air[1] > 0.0 || frame.look[3] > 0.0 {
+            // Under the post pass the cabin (a white blind) is drawn after the glow, not into it.
+            if cabin_on && post.is_none() {
                 pass.set_pipeline(&self.cabin);
                 pass.draw(0..3, 0..1);
             }
+        }
+        if let Some(p) = post {
+            let mut full = |to: &wgpu::TextureView, pipe: &wgpu::RenderPipeline, from: usize, cabin: bool| {
+                let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: None,
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment { view: to, depth_slice: None, resolve_target: None, ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store } })],
+                    ..Default::default()
+                });
+                pass.set_bind_group(0, &self.frame_bind, &[]);
+                pass.set_bind_group(1, &p.t.binds[from], &[]);
+                pass.set_pipeline(pipe);
+                pass.draw(0..3, 0..1);
+                if cabin {
+                    pass.set_pipeline(&p.cabin);
+                    pass.draw(0..3, 0..1);
+                }
+            };
+            full(&p.t.a, &p.bright, 0, false);
+            full(&p.t.b, &p.blur_h, 1, false);
+            full(&p.t.a, &p.blur_v, 2, false);
+            full(out, &p.compose, 3, cabin_on);
         }
         self.queue.submit([enc.finish()]);
     }
