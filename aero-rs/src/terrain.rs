@@ -268,6 +268,9 @@ pub struct Ground {
     far_h: Heights,
     near_g: Grid,
     far_g: Grid,
+    /// Sharper imagery around the pin (past aero-3), and where it lies for the ground's shader:
+    /// [west edge x m, north edge -z m, 1 / side m, 1].
+    pub close: Option<(RgbaImage, [f32; 4])>,
     mx0: f64,
     my0: f64,
     m_per_merc: f64,
@@ -289,7 +292,8 @@ fn water_mask(img: &RgbaImage) -> RgbaImage {
 
 impl Ground {
     /// `roads` (the place's OSM pack, or none) are painted into the near imagery by day.
-    pub fn load(dirs: &Dirs, lat: f64, lon: f64, roads: &[crate::lamps::Road]) -> Self {
+    /// `sharp`: also load the zoom-13 imagery around the pin (twice the near patch's detail).
+    pub fn load(dirs: &Dirs, lat: f64, lon: f64, roads: &[crate::lamps::Road], sharp: bool) -> Self {
         let (near, far) = grids_for(lat, lon);
         let s10 = 1024.0;
         let (mx0, my0) = ((near.x0 as f64 + near.span as f64 / 2.0) / s10, (near.y0 as f64 + near.span as f64 / 2.0) / s10);
@@ -304,6 +308,7 @@ impl Ground {
             far_h,
             near_g: near,
             far_g: far,
+            close: None,
             mx0,
             my0,
             m_per_merc,
@@ -316,6 +321,19 @@ impl Ground {
             paint_sea(&mut far_img, far, &g.far_h, sea, 0.85);
         }
         paint_roads(&mut near_img, near, roads, m_per_merc);
+        if sharp {
+            // Four zoom-11 tiles a side, centred on the pin to within half a tile: about 78 km at
+            // the equator, at 19 m a pixel (the near patch is 38 m). One 4096 px texture, the Pi's
+            // limit. ponytail: one zoom up, not two; zoom 14 covers 39 km, less than the view takes in.
+            let c = Grid { z: 11, x0: (merc_x(lon) * 2048.0).round() as i64 - 2, y0: (merc_y(lat) * 2048.0).round() as i64 - 2, span: 4 };
+            let mut img = mosaic(&dirs.imagery, "jpg", c, 13, &[11, 12, 13], bg, true);
+            if let Some(sea) = sea_colour(&near_img, near, &g.near_h) {
+                paint_sea(&mut img, c, &g.near_h, sea, 0.0);
+            }
+            paint_roads(&mut img, c, roads, m_per_merc);
+            let side = c.span as f64 / 2048.0 * m_per_merc;
+            g.close = Some((img, [((c.x0 as f64 / 2048.0 - mx0) * m_per_merc) as f32, ((c.y0 as f64 / 2048.0 - my0) * m_per_merc) as f32, (1.0 / side) as f32, 1.0]));
+        }
         let near_lights = mosaic(&dirs.lights, "png", near, 12, &[8], [0, 0, 0, 255], false);
         let far_lights = mosaic(&dirs.lights, "png", far, 8, &[8], [0, 0, 0, 255], false);
         g.near = g.patch(near, 256, false, near_img, near_lights);

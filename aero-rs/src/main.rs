@@ -78,6 +78,8 @@ struct Args {
     audio: bool,
     /// --paint-roads 0: the ground's imagery as the satellite saw it, no roads drawn in.
     paint_roads: bool,
+    /// --sharp 0: no zoom-13 imagery around the pin.
+    sharp: bool,
     /// --bloom 0: no night glow or grade (the post pass never runs).
     bloom: bool,
     tracks: Vec<String>,
@@ -131,6 +133,7 @@ fn args() -> Args {
         role: get("--role"),
         audio: num("--audio") != Some(0.0),
         bloom: num("--bloom") != Some(0.0),
+        sharp: num("--sharp") != Some(0.0),
         paint_roads: num("--paint-roads") != Some(0.0),
         tracks: vec![],
         volume: 0.6,
@@ -212,6 +215,8 @@ struct FrameUniform {
     label: [[f32; 4]; 4],
     /// Where the wall is leaving while it changes (the blind shows origin, chevron, destination); zeros otherwise.
     origin: [[f32; 4]; 4],
+    /// The sharper imagery's place on the ground (terrain.rs close); w 0 without it.
+    close: [f32; 4],
 }
 
 /// The scene this run renders: the place, its ground, its flight, its sun.
@@ -258,7 +263,7 @@ impl Scene {
         let t = Instant::now();
         let dirs = terrain::Dirs::from_env();
         let roads = lamps::read_roads(&dirs.roads.join(format!("{}.geojson", a.place))).unwrap_or_default();
-        let ground = terrain::Ground::load(&dirs, lat, lon, if a.paint_roads { &roads } else { &[] });
+        let ground = terrain::Ground::load(&dirs, lat, lon, if a.paint_roads { &roads } else { &[] }, a.sharp && !a.aero3_look);
         eprintln!("aero-rs: {} ground loaded in {:.1}s", a.place, t.elapsed().as_secs_f64());
         // main.ts: the sky's moment is now, or today at the pinned solar hour.
         let clock = if a.live { ephemeris::solar_hour(a.sec * 1000.0, lon) } else { a.clock };
@@ -443,6 +448,7 @@ impl Scene {
             moon: self.moon().0,
             label: flight::label(&self.place),
             origin: [[0.0; 4]; 4],
+            close: self.ground.close.as_ref().map_or([0.0; 4], |c| c.1),
             // w: the sky's own high cloud: whole part its cover in hundredths (the day's cirrus tier), fraction its kind.
             ui: [0.0, self.clock as f32, 0.0, (self.weather.cover[2] * 40.0).min(99.0).floor() as f32 + (flight::hash(self.weather.seed + 21.0) * 0.98) as f32],
         }
@@ -541,6 +547,7 @@ struct Renderer {
     cards: wgpu::Buffer,
     color: Option<wgpu::TextureView>,
     depth: wgpu::TextureView,
+    close_bind: wgpu::BindGroup,
     /// Night glow (bloom) and grade: None with --bloom 0 or --look aero3.
     post: Option<Post>,
 }
@@ -785,7 +792,21 @@ impl Renderer {
         let tri = wgpu::PrimitiveTopology::TriangleList;
         let sky = pipeline(&sky_layout, "sky_vs", "sky_fs", &[], false, wgpu::CompareFunction::Always, None, tri);
         // Reversed Z: cleared to 0, nearer is greater.
-        let ground = pipeline(&ground_layout, "ground_vs", "ground_fs", &[vertex], true, wgpu::CompareFunction::Greater, None, tri);
+        // The ground alone takes a third group: the sharper imagery (a 1 px stand-in without it).
+        let close_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: None, entries: &[tex_entry(0)] });
+        let close_bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: None,
+            layout: &close_layout,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::TextureView(&match &scene.ground.close {
+                    Some((img, _)) => texture(&device, &queue, img, true, true),
+                    None => texture(&device, &queue, &image::RgbaImage::new(1, 1), true, false),
+                }),
+            }],
+        });
+        let ground_layout3 = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: None, bind_group_layouts: &[Some(&frame_layout), Some(&patch_layout), Some(&close_layout)], ..Default::default() });
+        let ground = pipeline(&ground_layout3, "ground_vs", "ground_fs", &[vertex], true, wgpu::CompareFunction::Greater, None, tri);
 
         // Clouds: aero-3's SpriteManager in rendering group 1 — after the ground, tested against its
         // depth, never writing it, alpha-blended (ALPHA_COMBINE), one draw for the deck.
@@ -987,7 +1008,7 @@ impl Renderer {
         });
         // The cabin: the blind and the tap clock, one triangle over everything, drawn only while either shows.
         let cabin = pipeline(&lamp_pl, "sky_vs", "cabin_fs", &[], false, wgpu::CompareFunction::Always, Some(wgpu::BlendState::ALPHA_BLENDING), tri);
-        Renderer { device, queue, format, msaa, uniform, frame_bind, sky, ground, patches, cloud, cloud_bind, building, city, lamp, lamps, star, stars, haze_pipe, haze, cabin, wing_pipe, wing, cards, color, depth, post }
+        Renderer { device, queue, format, msaa, uniform, frame_bind, sky, ground, patches, cloud, cloud_bind, building, city, lamp, lamps, star, stars, haze_pipe, haze, cabin, wing_pipe, wing, cards, color, depth, post, close_bind }
     }
 
     fn resize(&mut self, w: u32, h: u32) {
@@ -1054,6 +1075,7 @@ impl Renderer {
                 pass.draw_indexed(0..*n, 0, 0..1);
             }
             pass.set_pipeline(&self.ground);
+            pass.set_bind_group(2, &self.close_bind, &[]);
             for p in &self.patches {
                 pass.set_bind_group(1, &p.bind, &[]);
                 pass.set_vertex_buffer(0, p.vb.slice(..));

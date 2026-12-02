@@ -19,6 +19,7 @@ struct Frame {
     moon: vec4<f32>,     // to the moon, w its disc's gain
     label: array<vec4<f32>, 4>, // the place's name for the blind: 16 letter codes, 0 a space
     origin: array<vec4<f32>, 4>, // where the wall is leaving, while it changes; all 0 otherwise
+    close: vec4<f32>,    // the sharper imagery's square: x west edge m, y north edge (-z) m, z 1 / side m, w 1 when present
 };
 @group(0) @binding(0) var<uniform> f: Frame;
 
@@ -26,6 +27,7 @@ struct Frame {
 @group(1) @binding(1) var lights: texture_2d<f32>;
 @group(1) @binding(2) var water: texture_2d<f32>;
 @group(1) @binding(3) var samp: sampler;
+@group(2) @binding(0) var close_img: texture_2d<f32>; // the ground only: zoom-13 imagery around the pin
 @group(1) @binding(4) var aniso: sampler; // imagery only, as aero-3: Babylon's default 4×; lights and water 1×
 
 fn sky(dir: vec3<f32>) -> vec3<f32> {
@@ -153,7 +155,18 @@ fn ground_vs(@location(0) pos: vec3<f32>, @location(1) normal: vec3<f32>, @locat
 fn ground_fs(in: GroundOut) -> @location(0) vec4<f32> {
     let sun = f.sun.xyz;
     let night = f.sun.w;
-    let albedo = textureSample(imagery, aniso, in.uv).rgb;
+    var albedo = textureSample(imagery, aniso, in.uv).rgb;
+    // Past aero-3: sharper imagery where the square around the pin has it, faded in over its
+    // rim. The derivatives are taken out here so the fetch itself can sit in the branch: outside
+    // the square, and with --sharp 0 or --look aero3, the ground pays for no extra texture.
+    let cu = (vec2(in.world.x, -in.world.z) - f.close.xy) * f.close.z;
+    let cdx = dpdx(cu);
+    let cdy = dpdy(cu);
+    let rim = min(min(cu.x, 1.0 - cu.x), min(cu.y, 1.0 - cu.y));
+    let ck = smoothstep(0.0, 0.05, rim) * f.close.w;
+    if ck > 0.0 {
+        albedo = mix(albedo, textureSampleGrad(close_img, aniso, cu, cdx, cdy).rgb, ck);
+    }
     let lamp = textureSample(lights, samp, in.uv).r;
     let wet = textureSample(water, samp, in.uv).b;
     let n = normalize(in.normal);

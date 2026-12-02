@@ -263,6 +263,11 @@ What is still missing today:
 
 - The wall-clock rotation (`destinationAt`) and the real-sun clock for a wall pane with nothing pushed.
 - Trees and the ground's detail map. Add them before reading a win as a verdict.
+- **Sharper ground (past aero-3):** built (`--sharp 0` turns it off; never under `--look aero3`).
+  One 4096 px image of zoom-13 imagery, about 78 km square around the pin at 19 m a pixel (the
+  near patch is 38 m), with the sea and the roads painted in. The ground's shader uses it inside
+  that square, faded at the rim, and fetches it only there. Mac: the scene loads in 2.3 s, not
+  0.8 s. Unmeasured on a Pi: the load time, the 85 MB of texture, and the frame cost.
 - **Roads in the day ground:** built (maps.ts paintRoads; `--paint-roads 0` for the bare
   imagery). OSM roads are stroked into the near imagery at load, so they cost nothing per
   frame. Not ported: the road mask's sodium glow in the night ground (nightGround's ROAD_GLOW).
