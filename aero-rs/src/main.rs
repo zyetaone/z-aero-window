@@ -212,7 +212,9 @@ impl Scene {
         let weather = weather::weather_for(&a.place, slot_ms, a.weather.as_deref());
         let deck = ground_m + weather.deck_m;
         // Past aero-3: 1.6x the puffs, so the deck reads as a deck under the wing (--look aero3: aero-3's count).
-        let clouds = clouds::Clouds::new(&weather, ground.pin, deck, a.clouds * if a.aero3_look { 1.0 } else { 1.6 }, |x, z| ground.ground_at(x, z));
+        let track = flight::track_at(a.sec, ground_m, orbit_m);
+        let cruise = ground_m + a.alt.unwrap_or(track.cruise_m);
+        let clouds = clouds::Clouds::new(&weather, ground.pin, deck, a.clouds * if a.aero3_look { 1.0 } else { 1.6 }, (!a.aero3_look).then_some(cruise), |x, z| ground.ground_at(x, z));
         eprintln!("aero-rs: weather {} ({:?}), {} cloud puffs", weather.name, weather.layout, clouds.len());
         // main.ts loadBuildings: the place's pack if it has one, uncapped (?caps is off by default).
         let buildings = a
@@ -259,7 +261,7 @@ impl Scene {
         }
         Scene {
             ground,
-            track: flight::track_at(a.sec, ground_m, orbit_m),
+            track,
             ground_m,
             alt: a.alt,
             pitch: flight::SEAT_PITCH + flight::mood(&a.place).pitch_deg * flight::RAD,

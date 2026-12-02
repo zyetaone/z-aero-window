@@ -44,8 +44,10 @@ It draws aero-3's ground with the same tiles, grids, sizes and flight:
   three noise lookups on every sky pixel: not measured on a Pi, so `rust`/`rustfull` numbers taken
   with it are not like-for-like with aero-3 (bench with `--look aero3` for that).
 - **Cloud cards past aero-3 (off under `--look aero3`):** 1.6× the puffs, a lit crown over a
-  shaded bluer base on each card, and the air's fade on far cards. A first pass: the near deck is
-  still thin under the wing and needs its own layout work.
+  shaded bluer base on each card, and the air's fade on far cards. The near cumulus ride a kilometre
+  under the aircraft's own cruise height (aero-3 keeps them 1.3–2.5 km over the ground, 4 km down
+  from cruise), twice as many and more solid, so they pass at and below the window. Where they
+  fall still follows the day's layout, so some views have none close by.
 - **Sound:** as main.ts: the centre pane (or a lone one) plays a cabin drone, or the wall's audio
   playlist at the wall's volume when /admin has pushed one (`{origin}/media/<id>`, the tracks
   uploaded there). No audio library: the drone is a generated WAV and the system's `mpv` or

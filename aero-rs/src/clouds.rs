@@ -115,17 +115,22 @@ fn wrap(d: f64, w: f64) -> f64 {
 impl Clouds {
     /// createClouds: `center` the pin (scene m), `deck_m` the cloud base (m above sea level),
     /// `cover` aero-3's `?clouds=`, `ground_at` the curved ground (terrain.groundAt).
-    pub fn new(w: &Weather, center: (f64, f64), deck_m: f64, cover: f64, ground_at: impl Fn(f64, f64) -> f64) -> Clouds {
+    /// `under` (past aero-3; None is aero-3's deck): the aircraft's cruise height, m above sea level.
+    /// The near cumulus then ride a kilometre under it, twice as many and more solid, so they pass
+    /// at and below the window at any altitude instead of lying 4 km down as specks.
+    pub fn new(w: &Weather, center: (f64, f64), deck_m: f64, cover: f64, under: Option<f64>, ground_at: impl Fn(f64, f64) -> f64) -> Clouds {
         let mut rng = Rng::new(w.seed);
         let (wx, wz) = (w.wind_dir.cos(), w.wind_dir.sin());
         let clumps: Vec<f64> = (0..3 + (rng.next() * 3.0).floor() as usize).map(|_| rng.next() * PI * 2.0).collect();
         let mut puffs = vec![];
         for (tier, t) in TIERS.iter().enumerate() {
             let tier_cover = w.cover[COVER_OF[tier]];
-            for _ in 0..js_round(t.count * cover * tier_cover) as usize {
+            let near = under.filter(|_| tier == 0);
+            for _ in 0..js_round(t.count * cover * tier_cover * if near.is_some() { 2.0 } else { 1.0 }) as usize {
                 let (ox, oz) = spot(&mut rng, w, &clumps, tier, t.r0, t.rs);
                 let (cx, cz) = (center.0 + ox, center.1 + oz);
-                let cy = deck_m + t.lift + (rng.next() - 0.5) * 400.0;
+                let jitter = rng.next() - 0.5;
+                let cy = near.map_or(deck_m + t.lift + jitter * 400.0, |y| (y - 1_000.0 + jitter * 1_400.0).max(deck_m));
                 let base = (t.s0 + rng.next().powi(2) * t.ss * 1.3) * if tier < TIERS.len() - 1 { w.size } else { 1.0 };
                 let n = if rng.next() < t.lonely { 1 } else { t.n0 + (rng.next() * t.ns as f64).floor() as u32 };
                 let heap = if tier == 0 { w.build } else { 0.0 };
@@ -147,7 +152,7 @@ impl Clouds {
                         x,
                         z,
                         y,
-                        alpha: 0.26 + rng.next() * 0.28,
+                        alpha: 0.26 + rng.next() * 0.28 + if near.is_some() { 0.25 } else { 0.0 },
                         shade: (0.84 + 0.14 * lift) * tone,
                         normal: normalize([x - cx, y - cy, z - cz]),
                         wrap: t.r0 + t.rs + t.s0 + t.ss,
@@ -255,10 +260,10 @@ mod tests {
             ("dubai", None, 646, 1527.1751885871313, 8055.427912851792),
         ] {
             let w = weather_for(place, ms, named);
-            let c = Clouds::new(&w, (100.0, -200.0), 500.0 + w.deck_m, 1.0, |x, z| 500.0 - drop(x, z));
+            let c = Clouds::new(&w, (100.0, -200.0), 500.0 + w.deck_m, 1.0, None, |x, z| 500.0 - drop(x, z));
             assert_eq!(c.len(), n, "{place}");
             assert!((c.puffs[0].w - first_w).abs() < 1e-6 && (c.puffs[n - 1].w - last_w).abs() < 1e-6, "{place}");
         }
-        assert_eq!(Clouds::new(&weather_for("hyderabad", ms, None), (0.0, 0.0), 2000.0, 0.0, |_, _| 0.0).len(), 0);
+        assert_eq!(Clouds::new(&weather_for("hyderabad", ms, None), (0.0, 0.0), 2000.0, 0.0, None, |_, _| 0.0).len(), 0);
     }
 }
