@@ -19,6 +19,8 @@ It draws aero-3's ground with the same tiles, grids, sizes and flight:
   rooms lit 2.5× and in 0.3 of cells instead of 0.12, the VIIRS ground glow at 0.06 and the ground's moonlight at 0.08 (at ~600 m a
   pixel it reads 0.9+ over the whole near patch, fields too), and the walls' moonlight at 0.35. Every change costs
   the GPU nothing extra. `--look aero3` restores aero-3's values exactly, for like-for-like screenshots.
+- **Sea:** `maps.ts` seaColour and paintSea: one sea colour across both patches, cloud and no-data
+  over the sea floor painted out, the far ring's water pulled 0.85 of the way to it.
 - **Ride:** `motion.ts` rideAt, pinned: pitch, roll and heave in rough air on the wall second and
   the visit seed, so three panes bump together. `--ride 0` holds the camera still.
 - **Wing:** `wing.ts`, aero-2's 737 wing (`MODELS_DIR`, default `../aero-2/static/models`, as
@@ -84,7 +86,7 @@ It draws aero-3's ground with the same tiles, grids, sizes and flight:
   terrain.ts sets it (lights and water at 1×). The `RUN` line prints `aniso=1` if the GPU cannot.
 
 **It does not draw:** trees, moon, the bloom (`glow`), roads painted into the
-ground, the ground's detail map and sea repaint, the cabin, or the Babylon atmosphere. **Its number is a ceiling, not a verdict.** `run.sh rust` and `run.sh aero3` turn
+ground, the ground's detail map, the cabin, or the Babylon atmosphere. **Its number is a ceiling, not a verdict.** `run.sh rust` and `run.sh aero3` turn
 the same layers off (clouds and wing included); `run.sh rustfull` turns aero-rs's clouds on and pairs with
 `run.sh aero3ported`, which turns off only what aero-rs has not ported. aero-3 still draws its atmosphere, its ground detail and its post chain,
 which aero-rs does not. Both halves draw buildings, lamps, stars and the city haze.
@@ -222,7 +224,7 @@ The plan, in order (each lands with its `run.sh aero3ported` switch dropped and 
 What is still missing today:
 
 - The wall-clock rotation (`destinationAt`) and the real-sun clock for a wall pane with nothing pushed.
-- Trees, moon, roads in the ground's day texture, the ground's detail map and sea repaint,
+- Trees, moon, roads in the ground's day texture, the ground's detail map,
   and the post passes (bloom). Add them before reading a win as a verdict.
 - Lightning in a storm deck, and the moon's light on the clouds (it is 0 until the moon lands;
   `run.sh aero3` has `moon=0` too). The clouds' sun and ambient are stand-ins for the

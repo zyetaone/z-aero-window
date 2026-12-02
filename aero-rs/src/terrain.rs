@@ -126,12 +126,16 @@ impl Heights {
         Heights { img: mosaic(&dirs.terrain, "png", g, g.z, &[g.z], [128, 0, 0, 255], false), g }
     }
     fn at(&self, mx: f64, my: f64) -> f64 {
+        self.raw(mx, my).max(0.0)
+    }
+    /// The height with the sea floor kept (terrain.ts `.raw`): under -2 m is sea, not a coastal flat.
+    fn raw(&self, mx: f64, my: f64) -> f64 {
         let w = self.img.width() as i64;
         let s = 2f64.powi(self.g.z as i32);
         let px = (((mx * s - self.g.x0 as f64) * TILE as f64).round() as i64).clamp(0, w - 1);
         let py = (((my * s - self.g.y0 as f64) * TILE as f64).round() as i64).clamp(0, w - 1);
         let p = self.img.get_pixel(px as u32, py as u32).0;
-        (p[0] as f64 * 256.0 + p[1] as f64 + p[2] as f64 / 256.0 - 32_768.0).max(0.0)
+        p[0] as f64 * 256.0 + p[1] as f64 + p[2] as f64 / 256.0 - 32_768.0
     }
 }
 
@@ -141,6 +145,60 @@ pub struct Vertex {
     pub pos: [f32; 3],
     pub normal: [f32; 3],
     pub uv: [f32; 2],
+}
+
+const SEA_FLOOR_M: f64 = -2.0;
+
+/// maps.ts notWater: no-data black, or cloud grey (bright and unsaturated).
+fn not_water(p: [u8; 4]) -> bool {
+    let [r, g, b] = [p[0] as i32, p[1] as i32, p[2] as i32];
+    r + g + b < 20 || (r + g + b > 175 && r - b > -6 && r - b < 40 && r.max(g).max(b) - r.min(g).min(b) < 45)
+}
+
+/// Global Mercator of pixel (px, py) on an image covering `g` (maps.ts pixelMerc).
+fn pixel_merc(side: u32, g: Grid, px: u32, py: u32) -> (f64, f64) {
+    let s = 2f64.powi(g.z as i32);
+    let step = g.span as f64 / s / side as f64;
+    (g.x0 as f64 / s + (px as f64 + 0.5) * step, g.y0 as f64 / s + (py as f64 + 0.5) * step)
+}
+
+/// maps.ts seaColour: the mean colour of real water over the sea floor, or None inland.
+fn sea_colour(img: &RgbaImage, g: Grid, h: &Heights) -> Option<[f64; 3]> {
+    let (mut sum, mut n) = ([0.0; 3], 0u32);
+    for py in (0..img.height()).step_by(8) {
+        for px in (0..img.width()).step_by(8) {
+            let p = img.get_pixel(px, py).0;
+            let (mx, my) = pixel_merc(img.width(), g, px, py);
+            if not_water(p) || h.raw(mx, my) > SEA_FLOOR_M {
+                continue;
+            }
+            for c in 0..3 {
+                sum[c] += p[c] as f64;
+            }
+            n += 1;
+        }
+    }
+    (n > 500).then(|| sum.map(|s| s / n as f64))
+}
+
+/// maps.ts paintSea: one sea. Over the sea floor, cloud and no-data become `sea`, and real water
+/// moves `blend` of the way to it; the coast fades over a few metres of depth.
+fn paint_sea(img: &mut RgbaImage, g: Grid, h: &Heights, sea: [f64; 3], blend: f64) {
+    let side = img.width();
+    for py in 0..img.height() {
+        for px in 0..side {
+            let (mx, my) = pixel_merc(side, g, px, py);
+            let deep = crate::flight::smoothstep(SEA_FLOOR_M + 1.0, SEA_FLOOR_M - 8.0, h.raw(mx, my));
+            if deep == 0.0 {
+                continue;
+            }
+            let p = img.get_pixel_mut(px, py);
+            let k = deep * if not_water(p.0) { 1.0 } else { blend };
+            for c in 0..3 {
+                p.0[c] = (p.0[c] as f64 + (sea[c] - p.0[c] as f64) * k) as u8;
+            }
+        }
+    }
 }
 
 pub struct Patch {
@@ -199,8 +257,13 @@ impl Ground {
             my0,
             m_per_merc,
         };
-        let near_img = mosaic(&dirs.imagery, "jpg", near, 12, &[11, 12], bg, true);
-        let far_img = mosaic(&dirs.imagery, "jpg", far, 8, &[7, 8], bg, true);
+        let mut near_img = mosaic(&dirs.imagery, "jpg", near, 12, &[11, 12], bg, true);
+        let mut far_img = mosaic(&dirs.imagery, "jpg", far, 8, &[7, 8], bg, true);
+        // terrain.ts: one sea across both patches (the far ring's two imagery sources disagree on water).
+        if let Some(sea) = sea_colour(&near_img, near, &g.near_h) {
+            paint_sea(&mut near_img, near, &g.near_h, sea, 0.0);
+            paint_sea(&mut far_img, far, &g.far_h, sea, 0.85);
+        }
         let near_lights = mosaic(&dirs.lights, "png", near, 12, &[8], [0, 0, 0, 255], false);
         let far_lights = mosaic(&dirs.lights, "png", far, 8, &[8], [0, 0, 0, 255], false);
         g.near = g.patch(near, 256, false, near_img, near_lights);

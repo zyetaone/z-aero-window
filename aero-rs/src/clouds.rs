@@ -98,6 +98,8 @@ pub struct Clouds {
     order: Vec<usize>,
     frame: u32,
     pos: Vec<[f64; 3]>,
+    /// The near tier rides under the aircraft (past aero-3): its far towers are thinned.
+    under: bool,
 }
 
 fn dot(a: [f64; 3], b: [f64; 3]) -> f64 {
@@ -167,7 +169,7 @@ impl Clouds {
         }
         puffs.truncate(MAX); // aero-3's manager holds 2500; past it Babylon drops sprites too
         let order = (0..puffs.len()).collect();
-        Clouds { pos: vec![[0.0; 3]; puffs.len()], puffs, center, wind: w.wind, dir: (wx, wz), order, frame: 0 }
+        Clouds { pos: vec![[0.0; 3]; puffs.len()], puffs, center, wind: w.wind, dir: (wx, wz), order, frame: 0, under: under.is_some() }
     }
 
     pub fn len(&self) -> usize {
@@ -198,7 +200,10 @@ impl Clouds {
             let (dx, dz) = (pos[0] - c0, pos[2] - c1);
             let edge = ((p.wrap - dx.abs().max(dz.abs())) / (0.12 * p.wrap)).min(1.0);
             let far = (pos[0] - l.eye[0]).hypot(pos[2] - l.eye[2]);
-            let alpha = p.alpha * edge.max(0.0) * (1.0 - smoothstep(190_000.0, 300_000.0, far));
+            // Raised to the horizon line, the near tier's stacked puffs read at range as little boxes:
+            // thin them past 22 km so a far tower is one soft mass.
+            let thin = if self.under && p.wrap < 60_000.0 { 1.0 - 0.65 * smoothstep(22_000.0, 42_000.0, far) } else { 1.0 };
+            let alpha = p.alpha * thin * edge.max(0.0) * (1.0 - smoothstep(190_000.0, 300_000.0, far));
             if alpha <= 0.01 {
                 continue; // faded at the wrap edge or past 190 km: Babylon skips the draw too
             }
