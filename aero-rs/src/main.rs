@@ -1130,7 +1130,12 @@ fn route(finger: &mut Option<u64>, id: u64, phase: winit::event::TouchPhase) -> 
             *finger = Some(id);
             Act::Press
         }
-        (Started, Some(_)) => Act::Cancel,
+        // A second finger ends the gesture and frees the slot: a lift the panel never sent
+        // (a lost Ended) must not leave touch dead for good.
+        (Started, Some(_)) => {
+            *finger = None;
+            Act::Cancel
+        }
         (Moved, Some(f)) if f == id => Act::Move,
         (Ended, Some(f)) if f == id => {
             *finger = None;
@@ -1245,7 +1250,8 @@ impl App {
         // same second on every pane. ponytail: two scenes in memory for the lead; shorten it if the Pi minds.
         else if self.wall.is_some() && self.next.is_none() && self.last_wall.as_ref().is_none_or(|w| w.mode.is_none()) {
             let ahead = flight::slot_at(unix_now() + ROLLOVER_LEAD_SEC);
-            if ahead > self.slot {
+            // `!=`: a clock stepped back (NTP) re-plans for the slot it is now in, not the one it left.
+            if ahead != self.slot {
                 let due = ahead * flight::DWELL_SEC;
                 let a = self.args.plan(self.last_wall.as_ref(), due);
                 eprintln!("aero-rs: slot {ahead} ({}) due in {:.1}s", a.place, due - unix_now());
@@ -1256,8 +1262,10 @@ impl App {
         }
         // main.ts: a wall's change happens under the blind, which comes down just ahead of the second.
         let covering = self.wall.is_some() && self.next.as_ref().is_some_and(|(due, _)| unix_now() >= *due - 2.0);
-        if covering {
-            self.touch.target = 1.0;
+        // A wall pane takes no touch, so its blind follows the change alone: a push that moves the
+        // second, or a clock stepped back, lets it up again.
+        if self.wall.is_some() {
+            self.touch.target = if covering { 1.0 } else { 0.0 };
         }
         // A departure waits for its blind to be fully down, so the city changes behind it.
         let ready = self.next.as_ref().is_some_and(|(due, h)| unix_now() >= *due && h.is_finished()) && (!(self.touch.departing || covering) || self.touch.blind > 0.999);
@@ -1266,7 +1274,11 @@ impl App {
             return;
         }
         let (due, h) = self.next.take().unwrap();
-        let Ok(scene) = h.join() else { return eprintln!("aero-rs: the wall's scene failed to load; staying put") };
+        let Ok(scene) = h.join() else {
+            // The blind goes back up over the scene we have, and touch is live again.
+            (self.touch.target, self.touch.departing, self.next_place) = (0.0, false, None);
+            return eprintln!("aero-rs: the next scene failed to load; staying put");
+        };
         eprintln!("aero-rs: changed over {:+.2}s from the wall's second", unix_now() - due);
         self.renderer = Some(Renderer::new(r.device.clone(), r.queue.clone(), cfg.format, self.args.msaa, &scene, cfg.width, cfg.height));
         self.scene = Some(scene);
@@ -1382,7 +1394,11 @@ impl ApplicationHandler for App {
                 // A wall pane flies on the real clock, as aero-3's Date.now(), so its panes agree.
                 let sec = if self.wall.is_some() { unix_now() } else { self.args.sec + self.start.elapsed().as_secs_f64() };
                 if scene.live {
-                    scene.set_clock(ephemeris::solar_hour(sec * 1000.0, scene.lon_deg));
+                    // The day follows the real moment too, so the sun and moon do not jump a day
+                    // when the solar hour wraps at midnight (half a day's margin for the floor).
+                    let h = ephemeris::solar_hour(sec * 1000.0, scene.lon_deg);
+                    scene.day_ms = sec * 1000.0 - (h - scene.lon_deg / 15.0) * 3_600_000.0 + 43_200_000.0;
+                    scene.set_clock(h);
                 }
                 let mut f = scene.frame(sec, cfg.width, cfg.height);
                 f.ui = [ui[0], ui[1], ui[2], f.ui[3]];
@@ -1446,9 +1462,11 @@ fn heartbeat(origin: String, frames: std::sync::Arc<std::sync::atomic::AtomicU32
         let _ = wall::post(&o, "/api/error", &format!("aero-rs: {info}").chars().take(180).collect::<String>());
         hook(info);
     }));
+    let mut t = Instant::now();
     std::thread::spawn(move || loop {
         std::thread::sleep(std::time::Duration::from_secs(30));
-        let fps = frames.swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / 30.0;
+        // Over the time since the last count, which a slow post stretches past 30 s.
+        let fps = frames.swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / std::mem::replace(&mut t, Instant::now()).elapsed().as_secs_f64();
         let _ = wall::post(&origin, "/api/fps", &format!("{fps:.1}"));
     });
 }
@@ -1495,7 +1513,12 @@ mod tests {
         assert_eq!(route(&mut f, 2, Started), Act::Cancel);
         assert_eq!(route(&mut f, 2, Moved), Act::Ignore);
         assert_eq!(route(&mut f, 2, Ended), Act::Ignore);
-        assert_eq!(route(&mut f, 1, Ended), Act::Release);
+        assert_eq!(route(&mut f, 1, Ended), Act::Ignore);
+        // A finger whose lift was lost costs one touch, not all of them.
+        assert_eq!(route(&mut f, 7, Started), Act::Press);
+        assert_eq!(route(&mut f, 8, Started), Act::Cancel);
+        assert_eq!(route(&mut f, 8, Started), Act::Press);
+        assert_eq!(route(&mut f, 8, Ended), Act::Release);
         // Lifts with nothing down (a lost Started) are ignored, and the next finger starts clean.
         assert_eq!(route(&mut f, 3, Ended), Act::Ignore);
         assert_eq!(route(&mut f, 3, Started), Act::Press);
