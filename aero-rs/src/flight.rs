@@ -151,6 +151,18 @@ pub struct Track {
     step: f64,
 }
 
+/// A place's name for the blind's 16 letters, centred: codes 1..26 for A..Z, 0 a space
+/// (places.ts placeName: 'chicago_midway' reads 'chicago midway').
+pub fn label(id: &str) -> [[f32; 4]; 4] {
+    let mut out = [[0.0; 4]; 4];
+    let n = id.len().min(16);
+    for (i, c) in id.bytes().take(16).enumerate() {
+        let k = (16 - n) / 2 + i;
+        out[k / 4][k % 4] = if c.is_ascii_alphabetic() { (c.to_ascii_uppercase() - b'A' + 1) as f32 } else { 0.0 };
+    }
+    out
+}
+
 /// places.ts slotAt: which 10-minute visit a wall-clock second is in.
 pub fn slot_at(wall_sec: f64) -> f64 {
     (wall_sec.max(0.0) / DWELL_SEC).floor()
@@ -293,6 +305,16 @@ mod tests {
     }
 
     // tools/pin-time.ts: aero-3's slotAt and destinationAt over 60 wall seconds.
+    #[test]
+    fn label_spells_every_place() {
+        for id in super::PLACE_IDS {
+            let l = super::label(id);
+            let text: String = l.iter().flatten().map(|&c| if c == 0.0 { ' ' } else { (b'a' + c as u8 - 1) as char }).collect();
+            assert_eq!(text.trim(), id.replace('_', " "));
+        }
+        assert_eq!(super::label("dubai")[1], [0.0, 4.0, 21.0, 2.0]); // centred: 5 spaces, then D U B
+    }
+
     #[test]
     fn rotation_matches_aero3() {
         let ids = ["hyderabad", "mumbai", "dubai", "dallas", "phoenix", "denver", "las_vegas", "chicago_midway"];

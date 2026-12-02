@@ -83,6 +83,8 @@ struct Args {
     follow_place: bool,
     live_clock: bool,
     live: bool,
+    /// The wall's mode is "blind" (not standby).
+    blind_mode: bool,
     /// The kiosk server on this machine that takes the pane's fps and errors (loopback only there).
     status: Option<String>,
 }
@@ -118,6 +120,7 @@ fn args() -> Args {
         groups: [1.0; 3],
         haze_mix: 0.12,
         blank: false,
+        blind_mode: false,
         aero3_look: get("--look").as_deref() == Some("aero3"),
         ride: num("--ride") != Some(0.0),
         wing: num("--wing") != Some(0.0),
@@ -147,6 +150,7 @@ impl Args {
             groups: [w.street.unwrap_or(1.0), w.building.unwrap_or(1.0), w.far.unwrap_or(1.0)],
             haze_mix: w.haze.unwrap_or(0.12),
             blank: w.mode.is_some(),
+            blind_mode: w.mode.as_deref() == Some("blind"),
             tracks: w.audio.clone(),
             volume: w.volume.unwrap_or(0.6),
             ..self.clone()
@@ -198,6 +202,8 @@ struct FrameUniform {
     air: [f32; 4],
     /// To the moon, and its disc's gain (moon.ts); the sun lights its phase.
     moon: [f32; 4],
+    /// The place's name on the blind (flight::label).
+    label: [[f32; 4]; 4],
 }
 
 /// The scene this run renders: the place, its ground, its flight, its sun.
@@ -229,6 +235,9 @@ struct Scene {
     clock: f64,
     /// The clock follows the real sun (no hour pinned); the place and the run's day, for the ephemeris.
     live: bool,
+    /// The wall's blind mode: the blind stays down over a black pane. And the place's id, for the blind.
+    blind_mode: bool,
+    place: String,
     lat_deg: f64,
     lon_deg: f64,
     day_ms: f64,
@@ -322,6 +331,8 @@ impl Scene {
             wing,
             clock,
             live: a.live,
+            blind_mode: a.blind_mode,
+            place: a.place.clone(),
             lat_deg: lat,
             lon_deg: lon,
             day_ms: a.sec * 1000.0,
@@ -420,6 +431,7 @@ impl Scene {
             wing_light: wing::lights(side, self.dark(), sec),
             air: [self.weather.sun as f32, self.weather.rain as f32, ((0.95 - self.weather.sun) / 0.4).clamp(0.0, 1.0) as f32, self.bolt(sec).map_or(0.0, |b| b.0 as f32)],
             moon: self.moon().0,
+            label: flight::label(&self.place),
             // w: the sky's own high cloud: whole part its cover in hundredths (the day's cirrus tier), fraction its kind.
             ui: [0.0, self.clock as f32, 0.0, (self.weather.cover[2] * 40.0).min(99.0).floor() as f32 + (flight::hash(self.weather.seed + 21.0) * 0.98) as f32],
         }
@@ -919,6 +931,12 @@ impl Renderer {
             });
             // A wall in blind or standby: the cleared black frame and nothing on it.
             if frame.groups[3] > 0.5 {
+                // Blind mode: the drawn blind, down; standby: black.
+                if frame.ui[0] > 0.5 {
+                    pass.set_bind_group(0, &self.frame_bind, &[]);
+                    pass.set_pipeline(&self.cabin);
+                    pass.draw(0..3, 0..1);
+                }
                 drop(pass);
                 self.queue.submit([enc.finish()]);
                 return;
@@ -972,7 +990,7 @@ impl Renderer {
                 pass.set_vertex_buffer(0, self.cards.slice(..));
                 pass.draw(0..4, 0..cards.len() as u32);
             }
-            if frame.ui[0] > 0.001 || frame.ui[2] > 0.5 || frame.air[1] > 0.0 {
+            if frame.ui[0] > 0.001 || frame.ui[2] > 0.5 || frame.air[1] > 0.0 || frame.look[3] > 0.0 {
                 pass.set_pipeline(&self.cabin);
                 pass.draw(0..3, 0..1);
             }
@@ -1061,6 +1079,8 @@ struct App {
     /// The visit slot flying (or being built), and the wall as last pushed: the slot rollover's plan.
     slot: f64,
     last_wall: Option<wall::Wall>,
+    /// Where the scene being built is, for the blind's label.
+    next_place: Option<String>,
     /// Frames presented, for the heartbeat thread.
     frames: std::sync::Arc<std::sync::atomic::AtomicU32>,
     touch: Touch,
@@ -1116,6 +1136,7 @@ impl App {
                 a.clock = self.scene.as_ref().map_or(a.clock, |s| s.clock);
                 eprintln!("aero-rs: blind down, departing for {place}");
                 self.args = a.clone();
+                self.next_place = Some(a.place.clone());
                 self.next = Some((0.0, std::thread::spawn(move || Scene::load(&a))));
                 (self.touch.target, self.touch.departing) = (1.0, true);
             } else {
@@ -1138,6 +1159,9 @@ impl App {
         // A finger held still for 0.6 s runs the sun at two hours a second, with the clock up.
         let held = t.press.is_some_and(|(t0, _)| !t.dragging && t0.elapsed().as_secs_f64() > 0.6);
         let Some(scene) = self.scene.as_mut() else { return [0.0; 3] };
+        if scene.blind_mode {
+            t.blind = 1.0;
+        }
         if held {
             scene.set_clock(scene.clock + 2.0 * dt as f64);
         }
@@ -1157,6 +1181,7 @@ impl App {
             self.sound = None;
             self.sound = sound_for(&a);
             eprintln!("aero-rs: wall v{} ({}) due in {:.1}s", w.version, a.place, due - unix_now());
+            self.next_place = Some(a.place.clone());
             self.next = Some((due, std::thread::spawn(move || Scene::load(&a))));
         }
         // main.ts: every 10-minute slot is a fresh flight (a new city when following the rotation, new
@@ -1169,11 +1194,17 @@ impl App {
                 let a = self.args.plan(self.last_wall.as_ref(), due);
                 eprintln!("aero-rs: slot {ahead} ({}) due in {:.1}s", a.place, due - unix_now());
                 self.slot = ahead;
+                self.next_place = Some(a.place.clone());
                 self.next = Some((due, std::thread::spawn(move || Scene::load(&a))));
             }
         }
+        // main.ts: a wall's change happens under the blind, which comes down just ahead of the second.
+        let covering = self.wall.is_some() && self.next.as_ref().is_some_and(|(due, _)| unix_now() >= *due - 2.0);
+        if covering {
+            self.touch.target = 1.0;
+        }
         // A departure waits for its blind to be fully down, so the city changes behind it.
-        let ready = self.next.as_ref().is_some_and(|(due, h)| unix_now() >= *due && h.is_finished()) && (!self.touch.departing || self.touch.blind > 0.999);
+        let ready = self.next.as_ref().is_some_and(|(due, h)| unix_now() >= *due && h.is_finished()) && (!(self.touch.departing || covering) || self.touch.blind > 0.999);
         let (Some(r), Some(cfg)) = (self.renderer.as_ref(), self.config.as_ref()) else { return };
         if !ready {
             return;
@@ -1183,7 +1214,7 @@ impl App {
         eprintln!("aero-rs: changed over {:+.2}s from the wall's second", unix_now() - due);
         self.renderer = Some(Renderer::new(r.device.clone(), r.queue.clone(), cfg.format, self.args.msaa, &scene, cfg.width, cfg.height));
         self.scene = Some(scene);
-        (self.touch.target, self.touch.departing) = (0.0, false);
+        (self.touch.target, self.touch.departing, self.next_place) = (0.0, false, None);
     }
 }
 
@@ -1299,6 +1330,9 @@ impl ApplicationHandler for App {
                 }
                 let mut f = scene.frame(sec, cfg.width, cfg.height);
                 f.ui = [ui[0], ui[1], ui[2], f.ui[3]];
+                if let Some(p) = &self.next_place {
+                    f.label = flight::label(p);
+                }
                 r.draw(&frame.texture.create_view(&Default::default()), &f, scene.cards(sec, f.eye));
                 let cpu_ms = cpu.elapsed().as_secs_f64() * 1000.0;
                 window.pre_present_notify();
@@ -1380,6 +1414,6 @@ fn main() {
     }
     let el = EventLoop::new().expect("event loop");
     let sound = sound_for(&a);
-    let mut app = App { args: a, scene: None, window: None, surface: None, config: None, renderer: None, meter: None, start: Instant::now(), wall, next: None, lost: 0, slot: flight::slot_at(unix_now()), last_wall, frames, touch: Touch::default(), sound };
+    let mut app = App { args: a, scene: None, window: None, surface: None, config: None, renderer: None, meter: None, start: Instant::now(), wall, next: None, lost: 0, slot: flight::slot_at(unix_now()), last_wall, next_place: None, frames, touch: Touch::default(), sound };
     el.run_app(&mut app).expect("run");
 }

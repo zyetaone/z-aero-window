@@ -24,6 +24,12 @@ It draws aero-3's ground with the same tiles, grids, sizes and flight:
 - **Weather light and rain:** weather.ts `sun` scales the sunlight per regime (1.05 clear to 0.55
   storm) and greys the shade; `rain` (a shower 0.4, overcast and storm 1) draws beads streaking aft
   on the glass in the cabin overlay (aero-3 draws DOM beads). No rain sound, no lightning.
+- **Blind and glass:** a wall's change (a push, or the slot's rollover) happens under the blind, as
+  main.ts: it comes down 2 s ahead of the second, the scenes swap behind it, it lifts. The blind is
+  white, and once most of the way down it carries where the wall is going and the solar hour there
+  (a 5x5 pixel face in the shader, no font file). The wall's blind mode draws the blind down;
+  standby stays black. Past aero-3: the glass darkens into its corners (a full-screen blended pass
+  every frame in the default look; unmeasured on the Pi, off under `--look aero3`).
 - **Sky:** the moon as moon.ts draws it (a lit sphere, its phase from the sun, 3.5x size) from
   ephemeris.ts moonAt, and its light on the clouds (lighting.ts moonlightAt at 0.4). Lightning on a
   storm day is flight/storm.ts strikeAt, pinned: it lights the cloud cards around the strike
@@ -212,7 +218,7 @@ scene, not one wide window stitched edge to edge.
   clock pushed (and no `--clock`) the sun stands where it really does over the place today. Every
   10-minute slot is a fresh flight: the next visit is built 45 s ahead and swapped in on the slot's
   second. Checked on a Mac against aero-3's server: Chicago to Mumbai +0.01 s from the second.
-  The swap is a hard cut (no blind yet), and two scenes are in memory for the 45 s.
+  The swap is under the blind; two scenes are in memory for the 45 s.
 - **Heartbeat:** `--status http://127.0.0.1:<port>` (default: the wall's server when it is this
   machine) gets the pane's fps every 30 s on `/api/fps` and a panic's message on `/api/error`, as
   aero-3's page does, so health-check.sh carries a Rust pane to /admin unchanged. Checked on a Mac.

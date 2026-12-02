@@ -17,6 +17,7 @@ struct Frame {
     ui: vec4<f32>,       // the cabin: x blind 0 open..1 down, y solar hour shown, z 1 while the clock shows, w high cloud
     air: vec4<f32>,      // x today's sunlight strength (weather.ts sun), y rain on the glass 0..1, z overcast 0..1, w lightning flash
     moon: vec4<f32>,     // to the moon, w its disc's gain
+    label: array<vec4<f32>, 4>, // the place's name for the blind: 16 letter codes, 0 a space
 };
 @group(0) @binding(0) var<uniform> f: Frame;
 
@@ -411,6 +412,47 @@ fn digit(p: vec2<f32>, n: i32) -> f32 {
     return min(c, 1.0);
 }
 
+// A 5x5 pixel face for the place's name on the blind: bit (row * 5 + col), row 0 on top. Codes 1..26 are A..Z.
+fn glyph(code: i32) -> u32 {
+    switch code {
+        case 1 { return 18415150u; } // A
+        case 2 { return 16301615u; } // B
+        case 3 { return 31491134u; } // C
+        case 4 { return 16303663u; } // D
+        case 5 { return 32554047u; } // E
+        case 6 { return 1096767u; } // F
+        case 7 { return 32039998u; } // G
+        case 8 { return 18415153u; } // H
+        case 9 { return 32641183u; } // I
+        case 10 { return 6594844u; } // J
+        case 11 { return 18128177u; } // K
+        case 12 { return 32539681u; } // L
+        case 13 { return 18405233u; } // M
+        case 14 { return 18667121u; } // N
+        case 15 { return 15255086u; } // O
+        case 16 { return 1097263u; } // P
+        case 17 { return 23385646u; } // Q
+        case 18 { return 18136623u; } // R
+        case 19 { return 16267326u; } // S
+        case 20 { return 4329631u; } // T
+        case 21 { return 15255089u; } // U
+        case 22 { return 4539953u; } // V
+        case 23 { return 18732593u; } // W
+        case 24 { return 18157905u; } // X
+        case 25 { return 4329809u; } // Y
+        case 26 { return 32575775u; } // Z
+        default { return 0u; }
+    }
+}
+
+// The label's ink at `p`, in the face's pixels (a letter every 6 across, 5 tall), 16 letters.
+fn label_ink(p: vec2<f32>) -> f32 {
+    let i = i32(floor(p.x / 6.0));
+    let c = vec2<i32>(i32(floor(p.x)) - i * 6, i32(floor(p.y)));
+    if p.x < 0.0 || i > 15 || c.x > 4 || c.y < 0 || c.y > 4 { return 0.0; }
+    return f32((glyph(i32(f.label[i / 4][i % 4])) >> u32(c.y * 5 + c.x)) & 1u);
+}
+
 @fragment
 fn cabin_fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     let edge = f.ui.x * f.screen.y;
@@ -419,7 +461,20 @@ fn cabin_fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
         let rib = 0.96 + 0.04 * sin(pos.y * 0.35);
         let lip = smoothstep(edge - 26.0, edge - 20.0, pos.y);
         let grip = lip * (1.0 - smoothstep(60.0, 70.0, abs(pos.x - f.screen.x * 0.5)));
-        let c = vec3(0.62, 0.6, 0.56) * rib * (1.0 - 0.25 * lip) * (1.0 - 0.3 * grip);
+        var c = vec3(0.9, 0.9, 0.9) * rib * (1.0 - 0.2 * lip) * (1.0 - 0.3 * grip);
+        // Where the wall is going, and the hour there, pressed into the blind once it is most of the way down.
+        let px = f.screen.y * 0.011;
+        let q = (pos.xy - vec2(f.screen.x * 0.5 - 48.0 * px, edge - f.screen.y * 0.56)) / px;
+        let unit = f.screen.y * 0.022;
+        let d = (pos.xy - vec2(f.screen.x * 0.5 - 2.9 * unit, edge - f.screen.y * 0.44)) / unit;
+        let hh = i32(floor(f.ui.y));
+        let mm = i32(floor(fract(f.ui.y) * 60.0));
+        var ink = label_ink(q);
+        if d.x > -0.2 && d.x < 6.0 && d.y > -0.2 && d.y < 2.2 {
+            ink += digit(d, hh / 10) + digit(d - vec2(1.4, 0.0), hh % 10) + digit(d - vec2(3.4, 0.0), mm / 10) + digit(d - vec2(4.8, 0.0), mm % 10);
+            ink += seg_box(d, vec2(2.9, 0.65), vec2(0.08, 0.08)) + seg_box(d, vec2(2.9, 1.35), vec2(0.08, 0.08));
+        }
+        c *= 1.0 - 0.45 * min(ink, 1.0) * smoothstep(0.6, 0.9, f.ui.x);
         return vec4(pow(c, vec3(2.2)), 1.0);
     }
     // Rain on the glass (weather.ts rain: 0.4 a shower, 1 overcast or storm): beads driven aft along
@@ -440,9 +495,13 @@ fn cabin_fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
         let across = abs(fract(y) - 0.5);
         rain = live * (1.0 - smoothstep(0.1, 0.35, across)) * smoothstep(0.0, 1.0, along) * step(along, 1.0) * (0.15 + 0.45 * fract(k * 131.0));
     }
+    // Past aero-3: the pane of an aircraft window darkens into its corners.
+    let e = (pos.xy / f.screen.xy - 0.5) * 2.0;
+    let vig = smoothstep(0.75, 1.45, length(e)) * 0.4 * f.look.w;
     if f.ui.z < 0.5 {
-        if rain < 0.01 { discard; }
-        return vec4(vec3(0.75, 0.8, 0.86) * (1.0 - 0.8 * f.sun.w), rain);
+        let a = 1.0 - (1.0 - rain) * (1.0 - vig);
+        if a < 0.004 { discard; }
+        return vec4(vec3(0.75, 0.8, 0.86) * (1.0 - 0.8 * f.sun.w) * rain / a, a);
     }
     // HH:MM, solar, low on the glass.
     let unit = f.screen.y * 0.03;
