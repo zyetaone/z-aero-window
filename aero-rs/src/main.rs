@@ -211,7 +211,8 @@ impl Scene {
         let slot_ms = (a.sec / flight::DWELL_SEC).floor() * flight::DWELL_SEC * 1000.0;
         let weather = weather::weather_for(&a.place, slot_ms, a.weather.as_deref());
         let deck = ground_m + weather.deck_m;
-        let clouds = clouds::Clouds::new(&weather, ground.pin, deck, a.clouds, |x, z| ground.ground_at(x, z));
+        // Past aero-3: 1.6x the puffs, so the deck reads as a deck under the wing (--look aero3: aero-3's count).
+        let clouds = clouds::Clouds::new(&weather, ground.pin, deck, a.clouds * if a.aero3_look { 1.0 } else { 1.6 }, |x, z| ground.ground_at(x, z));
         eprintln!("aero-rs: weather {} ({:?}), {} cloud puffs", weather.name, weather.layout, clouds.len());
         // main.ts loadBuildings: the place's pack if it has one, uncapped (?caps is off by default).
         let buildings = a

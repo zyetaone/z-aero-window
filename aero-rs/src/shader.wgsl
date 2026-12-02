@@ -160,7 +160,7 @@ fn ground_fs(in: GroundOut) -> @location(0) vec4<f32> {
 @group(1) @binding(5) var sheet: texture_2d<f32>;
 @group(1) @binding(6) var sheet_samp: sampler;
 
-struct CloudOut { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32>, @location(1) color: vec4<f32> };
+struct CloudOut { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32>, @location(1) color: vec4<f32>, @location(2) air: vec4<f32>, @location(3) up: f32 };
 
 @vertex
 fn cloud_vs(@builtin(vertex_index) i: u32, @location(0) pos: vec3<f32>, @location(1) angle: f32,
@@ -171,14 +171,24 @@ fn cloud_vs(@builtin(vertex_index) i: u32, @location(0) pos: vec3<f32>, @locatio
     let k = cos(angle);
     let off = vec2(c.x * k - c.y * s, c.x * s + c.y * k);
     let world = pos + f.right.xyz * off.x + f.up.xyz * off.y;
-    return CloudOut(f.view_proj * vec4(world, 1.0), vec2(u.x + corner.x * u.y, mix(0.99, 0.01, corner.y)), color);
+    // Past aero-3 (look.w): the air between the eye and the card, so a far card sinks into the sky
+    // it stands against and no longer reads as a grey smudge; and which way is up on the rolled card.
+    let to = pos - f.eye.xyz;
+    let d = length(to);
+    let air = vec4(sky(to / d), (1.0 - exp(-d / 140000.0)) * 0.6 * f.look.w);
+    return CloudOut(f.view_proj * vec4(world, 1.0), vec2(u.x + corner.x * u.y, mix(0.99, 0.01, corner.y)), color, air, off.y / max(size.y, 1.0) + 0.5);
 }
 
 @fragment
 fn cloud_fs(in: CloudOut) -> @location(0) vec4<f32> {
     let t = textureSample(sheet, sheet_samp, in.uv);
     // Babylon's sprite colours are display values; the surface is sRGB, so take them to linear.
-    return vec4(pow(in.color.rgb * t.rgb, vec3(2.2)), in.color.a * t.a);
+    var c = pow(in.color.rgb * t.rgb, vec3(2.2));
+    // A lit crown over a shaded, bluer base, where the puff is thick (its alpha).
+    let body = mix(vec3(0.72, 0.76, 0.86), vec3(1.12), smoothstep(0.15, 0.85, in.up));
+    c *= mix(vec3(1.0), body, t.a * f.look.w);
+    c = mix(c, in.air.rgb, in.air.a);
+    return vec4(c, in.color.a * t.a);
 }
 
 // Buildings: aero-3's white model city (buildings.ts). Babylon draws them with a PBR material;
