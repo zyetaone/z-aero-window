@@ -300,7 +300,9 @@ impl Scene {
         // ponytail: the ground shader's sun tint and a flat sky ambient stand in for the atmosphere's
         // transmitted sun and ambient, which aero-rs does not compute; the moon's light is 0 until the moon lands.
         let warm = (1.0 - sun.y.max(0.0)).powi(4);
-        let sun_color = [1.0, 0.96 + (0.55 - 0.96) * warm, 0.9 + (0.3 - 0.9) * warm].map(|c| c * (1.0 - dark));
+        // weather.ts sun: under an overcast or a storm the deck is lit at about half, so it goes grey and heavy.
+        let dim = self.weather.sun;
+        let sun_color = [1.0, 0.96 + (0.55 - 0.96) * warm, 0.9 + (0.3 - 0.9) * warm].map(|c| c * (1.0 - dark) * dim * dim);
         let light = clouds::Light {
             sec,
             eye: [eye[0] as f64, eye[1] as f64, eye[2] as f64],
@@ -308,7 +310,7 @@ impl Scene {
             dark,
             sun_color,
             // Raised from 0.3..0.4: the deck read grey beside aero-3's white noon cumulus (smoke shot).
-            ambient: [0.55, 0.6, 0.68].map(|c| c * (1.0 - dark)),
+            ambient: [0.55, 0.6, 0.68].map(|c| c * (1.0 - dark) * (0.3 + 0.7 * dim)),
             to_moon: [0.0, 1.0, 0.0],
             moon_gain: 0.0,
             city_glow: dark * self.weather.lights,

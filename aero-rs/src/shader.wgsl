@@ -400,11 +400,13 @@ fn cabin_fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
         let h = hash2(vec2(lane, 3.0));
         let t = q.x * (6.0 + 5.0 * h) + f.screen.z * (1.2 + 2.0 * h) + h * 31.0;
         let k = hash2(vec2(lane, floor(t)));
-        let live = step(k, f.air.y * 0.03);
+        // Gusts: the rain comes in patches that sweep across the glass, heavy here and bare there.
+        let gust = smoothstep(0.3, 0.75, vnoise(q * 1.7 + vec2(f.screen.z * 0.35, f.screen.z * 0.08)));
+        let live = step(k, f.air.y * 0.09 * gust);
         // Each bead its own length: a short bright head, the tail thinning behind it.
         let along = (fract(t) - (1.0 - 0.25 - 0.6 * fract(k * 57.0))) / 0.25;
         let across = abs(fract(y) - 0.5);
-        rain = live * (1.0 - smoothstep(0.1, 0.35, across)) * smoothstep(0.0, 1.0, along) * step(along, 1.0) * 0.35;
+        rain = live * (1.0 - smoothstep(0.1, 0.35, across)) * smoothstep(0.0, 1.0, along) * step(along, 1.0) * (0.15 + 0.45 * fract(k * 131.0));
     }
     if f.ui.z < 0.5 {
         if rain < 0.01 { discard; }
