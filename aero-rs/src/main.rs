@@ -1108,7 +1108,7 @@ struct Touch {
     clock_on: bool,
     last: Option<Instant>,
     /// The one finger that counts, and when the last departure was (its cooldown).
-    finger: Option<u64>,
+    finger: Option<(u64, f64)>,
     departed: Option<Instant>,
 }
 
@@ -1123,25 +1123,25 @@ enum Act {
     Ignore,
 }
 
-fn route(finger: &mut Option<u64>, id: u64, phase: winit::event::TouchPhase) -> Act {
+/// `now` is seconds on any steady clock. The slot holds the finger and its last event's second: an
+/// owner silent for HOLD_MAX_SEC is a lift the panel never sent, and the next finger takes over.
+fn route(finger: &mut Option<(u64, f64)>, id: u64, phase: winit::event::TouchPhase, now: f64) -> Act {
     use winit::event::TouchPhase::*;
     match (phase, *finger) {
-        (Started, None) => {
-            *finger = Some(id);
+        (Started, Some((_, seen))) if now - seen <= HOLD_MAX_SEC => Act::Cancel,
+        (Started, _) => {
+            *finger = Some((id, now));
             Act::Press
         }
-        // A second finger ends the gesture and frees the slot: a lift the panel never sent
-        // (a lost Ended) must not leave touch dead for good.
-        (Started, Some(_)) => {
-            *finger = None;
-            Act::Cancel
+        (Moved, Some((f, _))) if f == id => {
+            *finger = Some((id, now));
+            Act::Move
         }
-        (Moved, Some(f)) if f == id => Act::Move,
-        (Ended, Some(f)) if f == id => {
+        (Ended, Some((f, _))) if f == id => {
             *finger = None;
             Act::Release
         }
-        (Cancelled, Some(f)) if f == id => {
+        (Cancelled, Some((f, _))) if f == id => {
             *finger = None;
             Act::Cancel
         }
@@ -1230,6 +1230,15 @@ impl App {
     }
 }
 
+/// The change's two decisions this frame, from the pending scene's (due second, built): whether a
+/// wall pane's blind should be coming down (from 2 s before the second), and whether to swap now.
+/// A change under a blind (a wall's, or a departure's) waits for the blind to be fully down.
+fn change_step(now: f64, next: Option<(f64, bool)>, on_wall: bool, departing: bool, blind: f32) -> (bool, bool) {
+    let covering = on_wall && next.is_some_and(|(due, _)| now >= due - 2.0);
+    let ready = next.is_some_and(|(due, built)| now >= due && built) && (!(departing || covering) || blind > 0.999);
+    (covering, ready)
+}
+
 impl App {
     /// A wall push: build its scene off the render thread now; swap it in on applyAt (main.ts
     /// reloads then, under its blind). ponytail: no blind, the frame just changes on the second.
@@ -1261,14 +1270,12 @@ impl App {
             }
         }
         // main.ts: a wall's change happens under the blind, which comes down just ahead of the second.
-        let covering = self.wall.is_some() && self.next.as_ref().is_some_and(|(due, _)| unix_now() >= *due - 2.0);
+        let (covering, ready) = change_step(unix_now(), self.next.as_ref().map(|(due, h)| (*due, h.is_finished())), self.wall.is_some(), self.touch.departing, self.touch.blind);
         // A wall pane takes no touch, so its blind follows the change alone: a push that moves the
         // second, or a clock stepped back, lets it up again.
         if self.wall.is_some() {
             self.touch.target = if covering { 1.0 } else { 0.0 };
         }
-        // A departure waits for its blind to be fully down, so the city changes behind it.
-        let ready = self.next.as_ref().is_some_and(|(due, h)| unix_now() >= *due && h.is_finished()) && (!(self.touch.departing || covering) || self.touch.blind > 0.999);
         let (Some(r), Some(cfg)) = (self.renderer.as_ref(), self.config.as_ref()) else { return };
         if !ready {
             return;
@@ -1425,7 +1432,7 @@ impl ApplicationHandler for App {
                 ElementState::Released => self.release(),
             },
             WindowEvent::Touch(t) => {
-                match route(&mut self.touch.finger, t.id, t.phase) {
+                match route(&mut self.touch.finger, t.id, t.phase, self.start.elapsed().as_secs_f64()) {
                     Act::Press => {
                         self.moved(t.location.x, t.location.y);
                         self.press();
@@ -1505,24 +1512,47 @@ mod tests {
     use winit::event::TouchPhase::*;
 
     #[test]
+    fn a_change_waits_for_its_blind() {
+        let step = super::change_step;
+        // A wall: blind up until 2 s before the second, no swap before the second or the build.
+        assert_eq!(step(100.0, Some((110.0, true)), true, false, 0.0), (false, false));
+        assert_eq!(step(108.5, Some((110.0, true)), true, false, 0.3), (true, false));
+        assert_eq!(step(110.0, Some((110.0, true)), true, false, 0.9), (true, false));
+        assert_eq!(step(110.5, Some((110.0, false)), true, false, 1.0), (true, false));
+        assert_eq!(step(110.5, Some((110.0, true)), true, false, 1.0), (true, true));
+        // A push that moves the second later lets the blind up again; so does nothing pending
+        // (a swap done, or a load that failed).
+        assert_eq!(step(109.0, Some((130.0, false)), true, false, 1.0).0, false);
+        assert_eq!(step(111.0, None, true, false, 1.0), (false, false));
+        // A lone pane: a departure waits for its blind; a plain swap does not need one.
+        assert_eq!(step(5.0, Some((0.0, true)), false, true, 0.5), (false, false));
+        assert_eq!(step(5.0, Some((0.0, true)), false, true, 1.0), (false, true));
+        assert_eq!(step(5.0, Some((0.0, true)), false, false, 0.0), (false, true));
+    }
+
+    #[test]
     fn one_finger_drives_the_glass() {
         let mut f = None;
-        assert_eq!(route(&mut f, 1, Started), Act::Press);
-        assert_eq!(route(&mut f, 1, Moved), Act::Move);
-        // A second finger cancels the gesture; its own moves and lift do nothing.
-        assert_eq!(route(&mut f, 2, Started), Act::Cancel);
-        assert_eq!(route(&mut f, 2, Moved), Act::Ignore);
-        assert_eq!(route(&mut f, 2, Ended), Act::Ignore);
-        assert_eq!(route(&mut f, 1, Ended), Act::Ignore);
-        // A finger whose lift was lost costs one touch, not all of them.
-        assert_eq!(route(&mut f, 7, Started), Act::Press);
-        assert_eq!(route(&mut f, 8, Started), Act::Cancel);
-        assert_eq!(route(&mut f, 8, Started), Act::Press);
-        assert_eq!(route(&mut f, 8, Ended), Act::Release);
+        assert_eq!(route(&mut f, 1, Started, 0.0), Act::Press);
+        assert_eq!(route(&mut f, 1, Moved, 0.1), Act::Move);
+        // A second finger cancels the gesture; its own moves and lift do nothing. A third and a
+        // fourth (a palm, a lean) cancel too: the first finger still owns the glass.
+        assert_eq!(route(&mut f, 2, Started, 0.2), Act::Cancel);
+        assert_eq!(route(&mut f, 3, Started, 0.2), Act::Cancel);
+        assert_eq!(route(&mut f, 4, Started, 0.3), Act::Cancel);
+        assert_eq!(route(&mut f, 2, Moved, 0.3), Act::Ignore);
+        assert_eq!(route(&mut f, 2, Ended, 0.4), Act::Ignore);
+        assert_eq!(route(&mut f, 1, Ended, 0.5), Act::Release);
+        // A lift the panel never sent: touch is refused until the owner has been silent for the
+        // hold cap, then the next finger takes over.
+        assert_eq!(route(&mut f, 7, Started, 10.0), Act::Press);
+        assert_eq!(route(&mut f, 8, Started, 30.0), Act::Cancel);
+        assert_eq!(route(&mut f, 8, Started, 10.0 + super::HOLD_MAX_SEC + 1.0), Act::Press);
+        assert_eq!(route(&mut f, 8, Ended, 60.0), Act::Release);
         // Lifts with nothing down (a lost Started) are ignored, and the next finger starts clean.
-        assert_eq!(route(&mut f, 3, Ended), Act::Ignore);
-        assert_eq!(route(&mut f, 3, Started), Act::Press);
-        assert_eq!(route(&mut f, 3, Cancelled), Act::Cancel);
+        assert_eq!(route(&mut f, 3, Ended, 61.0), Act::Ignore);
+        assert_eq!(route(&mut f, 3, Started, 61.0), Act::Press);
+        assert_eq!(route(&mut f, 3, Cancelled, 61.0), Act::Cancel);
         assert_eq!(f, None);
     }
 }
