@@ -71,8 +71,8 @@ if [[ "$MODE" == rust* ]]; then
 	# `rust` draws what `aero3` draws (clouds off, as aero3's are; buildings on, as aero-3 cannot turn
 	# them off); `rustfull` every ported layer.
 	# --sec now: aero-3 plans from the wall clock, so the day's cloud seed and the visit's flight match it.
-	LAYERS=(--clouds 0 --wing 0)
-	[[ "$MODE" == rustfull ]] && LAYERS=()
+	LAYERS=(--clouds 0 --wing 0 --audio 0)
+	[[ "$MODE" == rustfull ]] && LAYERS=(--audio 0)
 	DISPLAY=:0 "$KIT/aero-rs" --place "$PLACE" --clock "$CLOCK" --alt "$ALT" --weather "$WEATHER" --seat "$SEAT" "${LAYERS[@]}" --sec "$(date +%s)" --seconds "$SECS" ${UNCAPPED:+--novsync} \
 		--csv "$KIT/$STAMP.csv" | tee -p "$KIT/$STAMP.txt"
 else

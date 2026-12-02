@@ -3,8 +3,8 @@
 //! second, so three panes switch together without talking frame by frame.
 //!
 //! Used: place, weather, clock, alt, the street/building/far/haze gains and mode (blind and
-//! standby both draw black: aero-rs has no blind yet). Checked but ignored: scale, glow (no
-//! bloom), volume and media (no sound). A push with any field out of range is ignored whole, as
+//! standby both draw black: aero-rs has no blind yet), the audio playlist and its volume. Checked
+//! but ignored: scale, glow (no bloom) and the video clip. A push with any field out of range is ignored whole, as
 //! parsePush drops it. LAN only: plain http, no TLS, no redirects.
 
 use serde_json::Value;
@@ -34,6 +34,9 @@ pub struct Wall {
     pub haze: Option<f64>,
     /// "blind" or "standby": nothing drawn.
     pub mode: Option<String>,
+    /// The operator's playlist (media ids under {origin}/media/) and the cabin's volume, 0..1.
+    pub audio: Vec<String>,
+    pub volume: Option<f64>,
 }
 
 /// A number in [min, max], None for null or missing, Err for anything else (parseGain).
@@ -83,15 +86,17 @@ pub fn parse(body: &str) -> Option<Wall> {
     let gains = obj(f("gains")).ok()?;
     let g = |k: &str| gains.and_then(|m| m.get(k));
     let media = obj(f("media")).ok()?;
-    match media.and_then(|m| m.get("audio")) {
-        None | Some(Value::Null) => {}
-        Some(Value::Array(a)) if a.len() <= 8 => a.iter().try_for_each(|t| if t.is_null() { Err(()) } else { media_id(Some(t)) }).ok()?,
+    let audio = match media.and_then(|m| m.get("audio")) {
+        None | Some(Value::Null) => vec![],
+        Some(Value::Array(a)) if a.len() <= 8 => {
+            a.iter().try_for_each(|t| if t.is_null() { Err(()) } else { media_id(Some(t)) }).ok()?;
+            a.iter().filter_map(|t| t.as_str().map(String::from)).collect()
+        }
         _ => return None,
-    }
+    };
     media_id(media.and_then(|m| m.get("video"))).ok()?;
     num(f("scale"), 1.0, 3.0).ok()?;
     num(g("glow"), 0.0, 1.0).ok()?;
-    num(g("volume"), 0.0, 1.0).ok()?;
     Some(Wall {
         version: f("version")?.as_f64().filter(|x| x.is_finite())?,
         apply_at: f("applyAt")?.as_f64().filter(|x| x.is_finite())?,
@@ -104,6 +109,8 @@ pub fn parse(body: &str) -> Option<Wall> {
         far: num(g("far"), 0.0, 2.0).ok()?,
         haze: num(g("haze"), 0.0, 1.0).ok()?,
         mode: name(f("mode"), |s| s == "blind" || s == "standby").ok()?,
+        audio,
+        volume: num(g("volume"), 0.0, 1.0).ok()?,
     })
 }
 

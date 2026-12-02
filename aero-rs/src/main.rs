@@ -7,6 +7,7 @@
 //!           [--weather scattered] [--clouds 1]       aero-3's ?weather= and ?clouds= (0: no clouds)
 //!           [--buildings 0]                          ablation only: aero-3 has no switch for them
 //!           [--wing 0] [--seat behind|over|ahead]   aero-3's ?wing=0 and ?seat=
+//!           [--audio 0]                              aero-3's ?audio=0: no cabin sound (needs mpv or ffplay)
 //!           [--ride 0]                               aero-3's ?ride=0: no turbulence
 //!           [--look aero3]                           aero-3's night exactly (default: more lit rooms, darker fields)
 //!           [--role left|center|right] [--yaw deg]  aero-3's ?role= (outer panes ±24°) and ?yaw=
@@ -14,6 +15,7 @@
 //!   aero-rs --shot out.png [--place ..] [--clock ..]  one 2560×1080 frame, no window
 //!   aero-rs --watch 600 [--csv out.csv]               meter only: run it beside aero-3
 
+mod audio;
 mod flight;
 mod haze;
 mod lamps;
@@ -71,6 +73,10 @@ struct Args {
     wing: bool,
     seat: Option<String>,
     role: Option<String>,
+    /// aero-3's ?audio=: the cabin's sound on this pane; the wall's playlist and volume.
+    audio: bool,
+    tracks: Vec<String>,
+    volume: f64,
 }
 
 fn args() -> Args {
@@ -108,6 +114,9 @@ fn args() -> Args {
         ride: num("--ride") != Some(0.0),
         wing: num("--wing") != Some(0.0),
         role: get("--role"),
+        audio: num("--audio") != Some(0.0),
+        tracks: vec![],
+        volume: 0.6,
         seat: get("--seat").filter(|s| ["behind", "over", "ahead"].contains(&s.as_str())),
     }
 }
@@ -125,6 +134,8 @@ impl Args {
             groups: [w.street.unwrap_or(1.0), w.building.unwrap_or(1.0), w.far.unwrap_or(1.0)],
             haze_mix: w.haze.unwrap_or(0.12),
             blank: w.mode.is_some(),
+            tracks: w.audio.clone(),
+            volume: w.volume.unwrap_or(0.6),
             ..self.clone()
         }
     }
@@ -973,6 +984,7 @@ struct App {
     /// Frames in a row with no surface texture: X restarted or the device was lost.
     lost: u32,
     touch: Touch,
+    sound: Option<audio::Sound>,
 }
 
 /// A lone pane's gestures (cabin.ts loneGestures, and a hold): drag the blind down to depart for
@@ -1061,6 +1073,9 @@ impl App {
             let due = w.apply_at.min(unix_now() + wall::MAX_WAIT_SEC);
             let mut a = self.args.with(&w);
             a.sec = due;
+            // The push's sound starts with its build: a playlist or volume change is not held for the picture.
+            self.sound = None;
+            self.sound = sound_for(&a);
             eprintln!("aero-rs: wall v{} ({}) due in {:.1}s", w.version, a.place, due - unix_now());
             self.next = Some((due, std::thread::spawn(move || Scene::load(&a))));
         }
@@ -1139,6 +1154,11 @@ impl ApplicationHandler for App {
         window.request_redraw();
     }
 
+    /// The loop is ending (on macOS the process exits without dropping the app): stop the player.
+    fn exiting(&mut self, _el: &ActiveEventLoop) {
+        self.sound = None;
+    }
+
     fn window_event(&mut self, el: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
         match event {
             WindowEvent::CloseRequested
@@ -1214,6 +1234,11 @@ impl ApplicationHandler for App {
     }
 }
 
+/// main.ts: one pane makes the sound (the centre, or a lone pane), and never a blank wall.
+fn sound_for(a: &Args) -> Option<audio::Sound> {
+    (a.audio && !a.blank && a.role.as_deref().is_none_or(|r| r == "center")).then(|| audio::start(a.wall.as_deref(), &a.tracks, a.volume)).flatten()
+}
+
 fn main() {
     let a = args();
     if let Some(path) = a.shot.clone() {
@@ -1234,6 +1259,7 @@ fn main() {
         None => (a, None),
     };
     let el = EventLoop::new().expect("event loop");
-    let mut app = App { args: a, scene: None, window: None, surface: None, config: None, renderer: None, meter: None, start: Instant::now(), wall, next: None, lost: 0, touch: Touch::default() };
+    let sound = sound_for(&a);
+    let mut app = App { args: a, scene: None, window: None, surface: None, config: None, renderer: None, meter: None, start: Instant::now(), wall, next: None, lost: 0, touch: Touch::default(), sound };
     el.run_app(&mut app).expect("run");
 }

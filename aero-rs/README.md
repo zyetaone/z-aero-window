@@ -43,6 +43,11 @@ It draws aero-3's ground with the same tiles, grids, sizes and flight:
   the sky at a glance (Schlick) and a wide glint; the air is 1.7× clearer. The high cloud costs
   three noise lookups on every sky pixel: not measured on a Pi, so `rust`/`rustfull` numbers taken
   with it are not like-for-like with aero-3 (bench with `--look aero3` for that).
+- **Sound:** as main.ts: the centre pane (or a lone one) plays a cabin drone, or the wall's audio
+  playlist at the wall's volume when /admin has pushed one (`{origin}/media/<id>`, the tracks
+  uploaded there). No audio library: the drone is a generated WAV and the system's `mpv` or
+  `ffplay` plays it and the playlist, so one of them must be installed (the Pi image is not checked).
+  No thunder, no rain on the drone, no video clip. `--audio 0` is silence; `run.sh` passes it.
 - **Clouds:** `clouds.ts` and `weather.ts`, ported line for line: the same seeded puffs in four
   tiers (823 for Hyderabad on a scattered day), wind, wrap, shading and 30-frame back-to-front
   sort, as one instanced alpha-blended draw from the same sprite sheet, sampled as Babylon's
@@ -188,7 +193,7 @@ scene, not one wide window stitched edge to edge.
 
 - **Used:** place, weather, clock, alt, the street/building/far lamp gains and the haze gain
   (they replace the defaults, as main.ts's `mix`), and `mode` (blind and standby draw black).
-- **Checked but ignored:** scale, glow (no bloom), volume and media (no sound). A push with any
+- **Checked but ignored:** scale, glow (no bloom) and the video clip. A push with any
   field out of range is ignored whole, as parsePush drops it.
 - **Not the same as aero-3:** with no place pushed, aero-rs stays on `--place` (aero-3 follows
   the wall-clock rotation), and with no clock pushed it stays on `--clock` (aero-3 follows the

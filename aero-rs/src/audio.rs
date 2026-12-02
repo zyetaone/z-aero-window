@@ -1,0 +1,141 @@
+//! The cabin's sound, as aero-3 (main.ts, cabin/media.ts): a low engine drone, or the operator's
+//! playlist when the wall carries one (the tracks /admin uploaded, served at {origin}/media/<id>).
+//! One pane makes the sound: the centre, or a lone pane. `--audio 0` for silence.
+//!
+//! ponytail: no audio library. The drone is a WAV written at start and looped by the system's
+//! player (mpv, else ffplay), which also streams and decodes the playlist. No mixer, no ducking;
+//! link an audio crate if the drone ever has to follow the ride or roll thunder.
+
+use std::io::Write;
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+
+const RATE: u32 = 22_050;
+const LOOP_SEC: u32 = 20;
+
+/// A loop of cabin drone: brown noise under two slow-beating engine tones, its ends crossfaded.
+fn drone_wav() -> Vec<u8> {
+    let n = (RATE * LOOP_SEC) as usize;
+    let fade = RATE as usize; // 1 s
+    let mut rng = crate::flight::Rng::new(0xca81 as f64);
+    let mut brown = 0.0f64;
+    let raw: Vec<f64> = (0..n + fade)
+        .map(|i| {
+            brown = (brown + (rng.next() - 0.5) * 0.08).clamp(-1.0, 1.0) * 0.998;
+            let t = i as f64 / RATE as f64;
+            let tau = std::f64::consts::TAU;
+            0.75 * brown + 0.10 * (tau * 92.0 * t).sin() + 0.08 * (tau * 93.1 * t).sin() + 0.04 * (tau * 184.0 * t).sin()
+        })
+        .collect();
+    let mut wav = Vec::with_capacity(44 + n * 2);
+    let bytes = (n * 2) as u32;
+    wav.extend_from_slice(b"RIFF");
+    wav.extend_from_slice(&(36 + bytes).to_le_bytes());
+    wav.extend_from_slice(b"WAVEfmt ");
+    for v in [16u32, 1 | 1 << 16, RATE, RATE * 2, 2 | 16 << 16] {
+        wav.extend_from_slice(&v.to_le_bytes());
+    }
+    wav.extend_from_slice(b"data");
+    wav.extend_from_slice(&bytes.to_le_bytes());
+    for i in 0..n {
+        // The tail past the loop's end fades in under the start, so the seam has no click.
+        let s = if i < fade { let k = i as f64 / fade as f64; raw[i] * k + raw[n + i] * (1.0 - k) } else { raw[i] };
+        wav.extend_from_slice(&(((s * 0.5).clamp(-1.0, 1.0) * 32_767.0) as i16).to_le_bytes());
+    }
+    wav
+}
+
+/// The player's command for one source at a volume of 0..1, or None if neither player is installed.
+fn player(src: &str, volume: f64, forever: bool) -> Option<Command> {
+    let has = |bin: &str| Command::new(bin).arg("-version").stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok();
+    let vol = (volume.clamp(0.0, 1.0) * 100.0).round().to_string();
+    let mut c;
+    if has("mpv") {
+        c = Command::new("mpv");
+        c.args(["--no-video", "--really-quiet", &format!("--volume={vol}")]);
+        if forever {
+            c.arg("--loop=inf");
+        }
+    } else if has("ffplay") {
+        c = Command::new("ffplay");
+        c.args(["-nodisp", "-loglevel", "quiet", "-autoexit", "-volume", &vol]);
+        if forever {
+            c.args(["-loop", "0"]);
+        }
+    } else {
+        return None;
+    }
+    c.arg(src).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    Some(c)
+}
+
+/// The sound while it lives: dropping it stops the player.
+pub struct Sound {
+    stop: Arc<AtomicBool>,
+    child: Arc<Mutex<Option<Child>>>,
+}
+
+impl Drop for Sound {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(mut c) = self.child.lock().unwrap().take() {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+    }
+}
+
+/// The drone, or the wall's playlist round and round (a track that fails is skipped, as media.ts).
+pub fn start(origin: Option<&str>, tracks: &[String], volume: f64) -> Option<Sound> {
+    let sources: Vec<String> = match origin {
+        Some(o) if !tracks.is_empty() => tracks.iter().map(|id| format!("{}/media/{id}", o.trim_end_matches('/'))).collect(),
+        _ => {
+            let path = std::env::temp_dir().join("aero-rs-drone.wav");
+            std::fs::File::create(&path).and_then(|mut f| f.write_all(&drone_wav())).ok()?;
+            vec![path.to_string_lossy().into_owned()]
+        }
+    };
+    let forever = sources.len() == 1;
+    player(&sources[0], volume, forever).or_else(|| {
+        eprintln!("aero-rs: no sound: neither mpv nor ffplay is installed");
+        None
+    })?;
+    let sound = Sound { stop: Arc::new(AtomicBool::new(false)), child: Arc::new(Mutex::new(None)) };
+    let (stop, child) = (sound.stop.clone(), sound.child.clone());
+    std::thread::spawn(move || {
+        for src in sources.iter().cycle() {
+            if stop.load(Ordering::Relaxed) {
+                return;
+            }
+            let Some(Ok(c)) = player(src, volume, forever).map(|mut c| c.spawn()) else { return };
+            *child.lock().unwrap() = Some(c);
+            // Poll, so Drop can take the child and kill it without waiting on this thread.
+            loop {
+                std::thread::sleep(std::time::Duration::from_millis(250));
+                match child.lock().unwrap().as_mut().map(|c| c.try_wait()) {
+                    Some(Ok(None)) => {}
+                    _ => break,
+                }
+            }
+            // A player that dies at once must not spin: a breath between tracks.
+            std::thread::sleep(std::time::Duration::from_millis(500));
+        }
+    });
+    Some(sound)
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn drone_is_a_wav_that_loops() {
+        let w = super::drone_wav();
+        assert_eq!(&w[0..4], b"RIFF");
+        assert_eq!(w.len(), 44 + (super::RATE * super::LOOP_SEC) as usize * 2);
+        let s = |i: usize| i16::from_le_bytes([w[44 + 2 * i], w[45 + 2 * i]]) as i32;
+        let n = (super::RATE * super::LOOP_SEC) as usize;
+        // The last sample runs into the first without a step bigger than within the loop.
+        let inside = (1..2000).map(|i| (s(i) - s(i - 1)).abs()).max().unwrap();
+        assert!((s(0) - s(n - 1)).abs() <= inside * 2 + 200, "seam {} vs {}", (s(0) - s(n - 1)).abs(), inside);
+    }
+}
