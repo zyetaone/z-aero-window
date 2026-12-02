@@ -21,6 +21,9 @@ It draws aero-3's ground with the same tiles, grids, sizes and flight:
   the GPU nothing extra. `--look aero3` restores aero-3's values exactly, for like-for-like screenshots.
 - **Sea:** `maps.ts` seaColour and paintSea: one sea colour across both patches, cloud and no-data
   over the sea floor painted out, the far ring's water pulled 0.85 of the way to it.
+- **Weather light and rain:** weather.ts `sun` scales the sunlight per regime (1.05 clear to 0.55
+  storm) and greys the shade; `rain` (a shower 0.4, overcast and storm 1) draws beads streaking aft
+  on the glass in the cabin overlay (aero-3 draws DOM beads). No rain sound, no lightning.
 - **Ride:** `motion.ts` rideAt, pinned: pitch, roll and heave in rough air on the wall second and
   the visit seed, so three panes bump together. `--ride 0` holds the camera still.
 - **Wing:** `wing.ts`, aero-2's 737 wing (`MODELS_DIR`, default `../aero-2/static/models`, as

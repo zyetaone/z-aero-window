@@ -14,7 +14,8 @@ struct Frame {
     groups: vec4<f32>,   // lamp group gains: x street, y building, z far towns; w blank wall
     wing: mat4x4<f32>,   // the wing's mount, model to world (wing.ts)
     wing_light: vec4<f32>, // nav rgb (display values), w 1 while the strobe flashes
-    ui: vec4<f32>,       // the cabin: x blind 0 open..1 down, y solar hour shown, z 1 while the clock shows
+    ui: vec4<f32>,       // the cabin: x blind 0 open..1 down, y solar hour shown, z 1 while the clock shows, w high cloud
+    air: vec4<f32>,      // x today's sunlight strength (weather.ts sun), y rain on the glass 0..1
 };
 @group(0) @binding(0) var<uniform> f: Frame;
 
@@ -127,7 +128,8 @@ fn ground_fs(in: GroundOut) -> @location(0) vec4<f32> {
 
     let ndl = max(dot(n, sun), 0.0);
     let sun_col = sun_color(sun);
-    var c = albedo * (ndl * sun_col * 1.5 + vec3(0.32, 0.38, 0.48) * 0.5) * (1.0 - night);
+    // weather.ts sun: an overcast day's sunlight is 0.6 of a clear one's, and its shade greyer.
+    var c = albedo * (ndl * sun_col * 1.5 * f.air.x + vec3(0.32, 0.38, 0.48) * 0.5 * mix(0.8, 1.0, f.air.x)) * (1.0 - night);
     c += sun_col * pow(max(dot(reflect(-sun, n), v), 0.0), 120.0) * wet * 2.0 * (1.0 - night);
     // Past aero-3: water takes the sky at a glance (Schlick, F0 0.02) and a wide wind-roughened glint.
     let fres = (0.02 + 0.98 * pow(1.0 - max(dot(n, v), 0.0), 5.0)) * wet * f.look.w;
@@ -228,7 +230,7 @@ fn building_fs(in: BuildingOut) -> @location(0) vec4<f32> {
     let to_eye = f.eye.xyz - in.world;
     let dist = length(to_eye);
     let albedo = 0.8 * in.color.rgb;
-    var c = albedo * (max(dot(n, sun), 0.0) * sun_color(sun) * 1.5 + vec3(0.32, 0.38, 0.48) * 0.5) * occl * (1.0 - night);
+    var c = albedo * (max(dot(n, sun), 0.0) * sun_color(sun) * 1.5 * f.air.x + vec3(0.32, 0.38, 0.48) * 0.5 * mix(0.8, 1.0, f.air.x)) * occl * (1.0 - night);
     c += textureSample(rooms, wrap_samp, in.uv).rgb * f.look.z * mix(1.0, 2.5, f.look.w);
     // Moonlight; the brighter city (look.w 1) keeps unlit ground and walls darker, as aero-1's dark void.
     c += albedo * vec3(0.05, 0.06, 0.09) * 0.25 * night * mix(1.0, 0.35, f.look.w);
@@ -338,7 +340,7 @@ fn wing_fs(in: WingOut) -> @location(0) vec4<f32> {
     let n = normalize(in.normal);
     // Babylon's rough (0.9) PBR takes the sun softer than the buildings' lambert: 0.6, matched by eye
     // to aero-3's noon smoke shot (a light grey wing, not a white one).
-    var c = in.color.rgb * (max(dot(n, sun), 0.0) * sun_color(sun) * 0.6 + vec3(0.32, 0.38, 0.48) * 0.5) * (1.0 - night);
+    var c = in.color.rgb * (max(dot(n, sun), 0.0) * sun_color(sun) * 0.6 * f.air.x + vec3(0.32, 0.38, 0.48) * 0.5 * mix(0.8, 1.0, f.air.x)) * (1.0 - night);
     // wing.ts: at night a faint cool fill, as moonlight and the cabin's spill catch the near metal.
     c += in.color.rgb * vec3(0.05, 0.06, 0.09) * 0.3 * night;
     // Past aero-3 (off under --look aero3): the sun glancing off the painted metal, and the tip
@@ -388,7 +390,26 @@ fn cabin_fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
         let c = vec3(0.62, 0.6, 0.56) * rib * (1.0 - 0.25 * lip) * (1.0 - 0.3 * grip);
         return vec4(pow(c, vec3(2.2)), 1.0);
     }
-    if f.ui.z < 0.5 { discard; }
+    // Rain on the glass (weather.ts rain: 0.4 a shower, 1 overcast or storm): beads driven aft along
+    // thin lanes by the airflow, each a bright head with a fading tail. aero-3 draws DOM beads.
+    var rain = 0.0;
+    if f.air.y > 0.0 {
+        let q = pos.xy / f.screen.y;
+        let y = q.y * 130.0 + q.x * 9.0;
+        let lane = floor(y);
+        let h = hash2(vec2(lane, 3.0));
+        let t = q.x * (6.0 + 5.0 * h) + f.screen.z * (1.2 + 2.0 * h) + h * 31.0;
+        let k = hash2(vec2(lane, floor(t)));
+        let live = step(k, f.air.y * 0.03);
+        // Each bead its own length: a short bright head, the tail thinning behind it.
+        let along = (fract(t) - (1.0 - 0.25 - 0.6 * fract(k * 57.0))) / 0.25;
+        let across = abs(fract(y) - 0.5);
+        rain = live * (1.0 - smoothstep(0.1, 0.35, across)) * smoothstep(0.0, 1.0, along) * step(along, 1.0) * 0.35;
+    }
+    if f.ui.z < 0.5 {
+        if rain < 0.01 { discard; }
+        return vec4(vec3(0.75, 0.8, 0.86) * (1.0 - 0.8 * f.sun.w), rain);
+    }
     // HH:MM, solar, low on the glass.
     let unit = f.screen.y * 0.03;
     let p = (pos.xy - vec2(f.screen.x * 0.5 - 2.9 * unit, f.screen.y * 0.86)) / unit;

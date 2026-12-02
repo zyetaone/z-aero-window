@@ -194,8 +194,8 @@ fn paint_sea(img: &mut RgbaImage, g: Grid, h: &Heights, sea: [f64; 3], blend: f6
             }
             let p = img.get_pixel_mut(px, py);
             let k = deep * if not_water(p.0) { 1.0 } else { blend };
-            for c in 0..3 {
-                p.0[c] = (p.0[c] as f64 + (sea[c] - p.0[c] as f64) * k) as u8;
+            for (v, target) in p.0.iter_mut().zip(sea) {
+                *v = (*v as f64 + (target - *v as f64) * k) as u8;
             }
         }
     }

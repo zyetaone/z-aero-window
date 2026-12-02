@@ -55,6 +55,9 @@ pub struct Weather {
     pub haze: f64,
     /// weather.ts turbulence: how rough the ride is (0.6 clear to 2 storm).
     pub turbulence: f64,
+    /// weather.ts sun: the sunlight's strength (1.05 clear to 0.55 storm), and rain: 0, 0.4 or 1.
+    pub sun: f64,
+    pub rain: f64,
 }
 
 /// weatherFor(place, ms, named). An unknown `named` deals the day's own, as aero-3 does.
@@ -86,6 +89,8 @@ pub fn weather_for(place: &str, ms: f64, named: Option<&str>) -> Weather {
         lights: (0.85 + 0.3 * r(6)) * m.glow,
         build: match g.name { "storm" | "towering" => 1.0, "scattered" => 0.4, "fair" => 0.2, _ => 0.0 },
         haze: g.haze * (0.9 + m.dust),
+        sun: match g.name { "clear" => 1.05, "fair" => 1.0, "scattered" => 0.95, "towering" | "cirrus" => 0.9, "hazy" => 0.75, "overcast" => 0.6, _ => 0.55 },
+        rain: match g.name { "towering" => 0.4, "overcast" | "storm" => 1.0, _ => 0.0 },
         turbulence: match g.name { "storm" => 2.0, "towering" => 1.6, "overcast" => 1.2, "scattered" => 1.0, "hazy" => 0.9, "fair" | "cirrus" => 0.8, _ => 0.6 },
         grey: match g.name { "storm" => 0.9, "overcast" => 0.8, "towering" => 0.4, "hazy" => 0.3, _ => 0.1 * r(7) },
     }

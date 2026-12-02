@@ -167,6 +167,8 @@ struct FrameUniform {
     wing_light: [f32; 4],
     /// The cabin over the glass: x the blind (0 open, 1 down), y the solar hour shown, z 1 while the clock shows.
     ui: [f32; 4],
+    /// Today's air: x the sunlight's strength (weather.ts sun), y rain on the glass 0..1.
+    air: [f32; 4],
 }
 
 /// The scene this run renders: the place, its ground, its flight, its sun.
@@ -350,6 +352,7 @@ impl Scene {
             groups: [self.groups[0] as f32, self.groups[1] as f32, self.groups[2] as f32, if self.blank { 1.0 } else { 0.0 }],
             wing: wing.to_cols_array_2d(),
             wing_light: wing::lights(side, self.dark(), sec),
+            air: [self.weather.sun as f32, self.weather.rain as f32, 0.0, 0.0],
             // w: the sky's own high cloud: whole part its cover in hundredths (the day's cirrus tier), fraction its kind.
             ui: [0.0, self.clock as f32, 0.0, (self.weather.cover[2] * 40.0).min(99.0).floor() as f32 + (flight::hash(self.weather.seed + 21.0) * 0.98) as f32],
         }
@@ -902,7 +905,7 @@ impl Renderer {
                 pass.set_vertex_buffer(0, self.cards.slice(..));
                 pass.draw(0..4, 0..cards.len() as u32);
             }
-            if frame.ui[0] > 0.001 || frame.ui[2] > 0.5 {
+            if frame.ui[0] > 0.001 || frame.ui[2] > 0.5 || frame.air[1] > 0.0 {
                 pass.set_pipeline(&self.cabin);
                 pass.draw(0..3, 0..1);
             }
