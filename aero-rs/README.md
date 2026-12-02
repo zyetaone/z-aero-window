@@ -263,6 +263,12 @@ What is still missing today:
 
 - The wall-clock rotation (`destinationAt`) and the real-sun clock for a wall pane with nothing pushed.
 - Trees and the ground's detail map. Add them before reading a win as a verdict.
+- **Building colours (past aero-3):** built (`--facades 0` for aero-3's white model; never under
+  `--look aero3`). Inside the sharper imagery's square a roof takes the satellite's own colour
+  for its plot, and the walls take it half mixed with one of five wall colours picked from the
+  shade the mesh already carries. Outside the square, or with `--sharp 0`, a building takes a
+  wall colour and one of four roof colours. The mesh and the lamps are unchanged.
+  No window grid by day: a 3 m window is under a pixel from the orbit.
 - **Sharper ground (past aero-3):** built (`--sharp 0` turns it off; never under `--look aero3`).
   One 4096 px image of zoom-13 imagery, about 78 km square around the pin at 19 m a pixel (the
   near patch is 38 m), with the sea and the roads painted in. The ground's shader uses it inside

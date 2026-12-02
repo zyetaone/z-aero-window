@@ -4,7 +4,7 @@
 struct Frame {
     view_proj: mat4x4<f32>,
     inv_view_proj: mat4x4<f32>,
-    eye: vec4<f32>,
+    eye: vec4<f32>,      // w 1: each building takes a wall and roof colour (0: aero-3's white model, --facades 0)
     sun: vec4<f32>,      // xyz direction, w = night 0..1
     look: vec4<f32>,     // x exposure, y fog distance m, z night ground and windows' emissive (x dark), w 1 for the brighter city (0: --look aero3)
     right: vec4<f32>,    // the camera's right and up, world space
@@ -257,12 +257,38 @@ struct BuildingOut {
     @location(2) uv: vec2<f32>,
     @location(3) uv2: vec2<f32>,
     @location(4) color: vec4<f32>,
+    @location(5) @interpolate(flat) tint: vec3<f32>,
 };
+
+// Past aero-3: a colour for each building's walls and another for its roof, picked from the grey
+// shade the mesh already carries (a roof's is its walls' x 0.88, so one building, one pick).
+// ponytail: no window grid by day. A 3 m window is under a pixel from the orbit (about 6 m a
+// pixel at 9 km), so colour is what reads; draw glass if the flight ever comes in low.
+fn facade_tint(color: vec3<f32>, roof: bool) -> vec3<f32> {
+    let s = select(color.r, color.r / 0.88, roof);
+    let h = fract(s * 57.0);
+    let k = fract(s * 131.0);
+    if roof {
+        // Pale membrane, grey gravel, terracotta, dark felt.
+        if h < 0.3 { return vec3(0.95, 0.95, 0.93); }
+        if h < 0.65 { return vec3(0.62, 0.62, 0.6) * (0.85 + 0.3 * k); }
+        if h < 0.8 { return vec3(0.75, 0.45, 0.34); }
+        return vec3(0.34, 0.35, 0.37);
+    }
+    // Concrete, sand render, pale paint, brick, glass.
+    if h < 0.3 { return vec3(0.8, 0.79, 0.76) * (0.85 + 0.3 * k); }
+    if h < 0.55 { return vec3(0.95, 0.85, 0.68); }
+    if h < 0.75 { return vec3(1.0, 0.98, 0.94); }
+    if h < 0.88 { return vec3(0.72, 0.47, 0.37); }
+    return vec3(0.42, 0.52, 0.64);
+}
 
 @vertex
 fn building_vs(@location(0) pos: vec3<f32>, @location(1) normal: vec3<f32>, @location(2) uv: vec2<f32>,
                @location(3) uv2: vec2<f32>, @location(4) color: vec4<f32>) -> BuildingOut {
-    return BuildingOut(f.view_proj * vec4(pos, 1.0), pos, normal, uv, uv2, color);
+    var tint = vec3(1.0);
+    if f.eye.w > 0.5 { tint = facade_tint(color.rgb, normal.y > 0.5); }
+    return BuildingOut(f.view_proj * vec4(pos, 1.0), pos, normal, uv, uv2, color, tint);
 }
 
 @fragment
@@ -277,7 +303,15 @@ fn building_fs(in: BuildingOut) -> @location(0) vec4<f32> {
     let occl = textureSample(ao_ramp, clamp_samp, in.uv2).r;
     let to_eye = f.eye.xyz - in.world;
     let dist = length(to_eye);
-    let albedo = 0.8 * in.color.rgb;
+    var albedo = 0.8 * in.color.rgb * in.tint;
+    // Inside the sharper imagery's square a building wears the satellite's colour for its own
+    // plot: the roof takes it as is, the walls take it half mixed with their own colour.
+    // Level 1 (38 m a texel): one colour a roof, and no shimmer from the image's fine grain.
+    let cu = (vec2(in.world.x, -in.world.z) - f.close.xy) * f.close.z;
+    if f.eye.w > 0.5 && f.close.w > 0.5 && all(cu > vec2(0.0)) && all(cu < vec2(1.0)) {
+        let seen = textureSampleLevel(close_img, wrap_samp, cu, 1.0).rgb;
+        albedo = mix(seen * 1.15, mix(seen, albedo, 0.5), f32(abs(n0.y) < 0.5));
+    }
     var c = albedo * (max(dot(n, sun), 0.0) * sun_color(sun) * 1.5 * f.air.x + vec3(0.32, 0.38, 0.48) * 0.5 * mix(0.8, 1.0, f.air.x)) * occl * (1.0 - night);
     c += textureSample(rooms, wrap_samp, in.uv).rgb * f.look.z * mix(1.0, 2.5, f.look.w);
     // Moonlight; the brighter city (look.w 1) keeps unlit ground and walls darker, as aero-1's dark void.

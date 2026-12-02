@@ -82,6 +82,8 @@ struct Args {
     sharp: bool,
     /// --bloom 0: no night glow or grade (the post pass never runs).
     bloom: bool,
+    /// --facades 0: aero-3's white model city, not a wall and roof colour for each building.
+    facades: bool,
     tracks: Vec<String>,
     volume: f64,
     /// plan.ts: with no place pinned a wall pane follows the day's rotation; with no clock pinned
@@ -133,6 +135,7 @@ fn args() -> Args {
         role: get("--role"),
         audio: num("--audio") != Some(0.0),
         bloom: num("--bloom") != Some(0.0),
+        facades: num("--facades") != Some(0.0),
         sharp: num("--sharp") != Some(0.0),
         paint_roads: num("--paint-roads") != Some(0.0),
         tracks: vec![],
@@ -251,6 +254,7 @@ struct Scene {
     /// The wall's blind mode: the blind stays down over a black pane. And the place's id, for the blind.
     blind_mode: bool,
     bloom: bool,
+    facades: bool,
     place: String,
     lat_deg: f64,
     lon_deg: f64,
@@ -347,6 +351,7 @@ impl Scene {
             live: a.live,
             blind_mode: a.blind_mode,
             bloom: a.bloom && !a.aero3_look,
+            facades: a.facades && !a.aero3_look,
             place: a.place.clone(),
             lat_deg: lat,
             lon_deg: lon,
@@ -432,7 +437,7 @@ impl Scene {
         FrameUniform {
             view_proj: vp.to_cols_array_2d(),
             inv_view_proj: vp.inverse().to_cols_array_2d(),
-            eye: [eye.x, eye.y, eye.z, 1.0],
+            eye: [eye.x, eye.y, eye.z, if self.facades { 1.0 } else { 0.0 }],
             sun: [self.sun.x, self.sun.y, self.sun.z, self.night],
             // z: the night ground's and windows' emissive, lighting.ts emissive/carpet: it follows
             // dark (the sun's elevation, -8..2 deg) as aero-3's does, not the sky's night.
@@ -893,7 +898,7 @@ impl Renderer {
                 wgpu::BindGroupLayoutEntry { binding: 11, visibility: wgpu::ShaderStages::FRAGMENT, ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering), count: None },
             ],
         });
-        let city_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: None, bind_group_layouts: &[Some(&frame_layout), Some(&city_layout)], ..Default::default() });
+        let city_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: None, bind_group_layouts: &[Some(&frame_layout), Some(&city_layout), Some(&close_layout)], ..Default::default() });
         let building_vertex = wgpu::VertexBufferLayout {
             array_stride: std::mem::size_of::<buildings::Vertex>() as u64,
             step_mode: wgpu::VertexStepMode::Vertex,
@@ -1085,6 +1090,7 @@ impl Renderer {
             if let Some(c) = &self.city {
                 pass.set_pipeline(&self.building);
                 pass.set_bind_group(1, &c.bind, &[]);
+                pass.set_bind_group(2, &self.close_bind, &[]); // the roofs' colours, from the sharper imagery
                 pass.set_vertex_buffer(0, c.vb.slice(..));
                 pass.set_index_buffer(c.ib.slice(..), wgpu::IndexFormat::Uint32);
                 pass.draw_indexed(0..c.count, 0, 0..1);
