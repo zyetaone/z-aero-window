@@ -352,6 +352,40 @@ fn lamp_fs(in: LampOut) -> @location(0) vec4<f32> {
     return vec4(c, 1.0);
 }
 
+// ---- Trees: trees.ts, billboard quads where the imagery says vegetation ----
+struct TreeOut {
+    @builtin(position) pos: vec4<f32>,
+    @location(0) color: vec3<f32>,
+    @location(1) world: vec3<f32>,
+};
+
+@vertex
+fn tree_vs(@builtin(vertex_index) i: u32, @location(0) pos: vec3<f32>, @location(1) size: vec2<f32>,
+           @location(2) color: vec4<f32>) -> TreeOut {
+    // Billboard quad: four corners as a strip, faced to the camera along its right and up.
+    let corner = vec2(f32(i & 1u), f32(i >> 1u));
+    let off = (corner - vec2(0.5, 0.0)) * size;
+    let world = pos + f.right.xyz * off.x + f.up.xyz * off.y;
+    return TreeOut(f.view_proj * vec4(world, 1.0), color.rgb, world);
+}
+
+@fragment
+fn tree_fs(in: TreeOut) -> @location(0) vec4<f32> {
+    let sun = f.sun.xyz;
+    let night = f.sun.w;
+    // Simple lambert-ish lighting: half-lit by the sky in shade, the crown takes the sun.
+    let sky_light = vec3(0.32, 0.38, 0.48) * 0.5;
+    var c = in.color * (sun_color(sun) * max(sun.y, 0.0) * 0.6 * f.air.x + sky_light * mix(0.8, 1.0, f.air.x)) * (1.0 - night);
+    // At night, trees are dark shapes against the city's glow.
+    c += in.color * vec3(0.02, 0.025, 0.03) * 0.3 * night;
+    // Fog toward the horizon.
+    let v = normalize(in.world - f.eye.xyz);
+    let dist = length(in.world - f.eye.xyz);
+    let fog = 1.0 - exp(-dist / (f.look.y * mix(1.0, 1.7, f.look.w)));
+    c = mix(c, sky(-v), fog * 0.9);
+    return vec4(tone(c), 1.0);
+}
+
 // ---- Stars: stars.ts updateParticle, equatorial to east/up/north by the hour angle, 800 km out ----
 struct StarOut {
     @builtin(position) pos: vec4<f32>,

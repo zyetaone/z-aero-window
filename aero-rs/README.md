@@ -104,6 +104,11 @@ It draws aero-3's ground with the same tiles, grids, sizes and flight:
   Milky Way grains, 17,404 additive 2 px squares 800 km out, turned by sidereal time for the
   `--clock` on the `--sec` date, held for the run. Position and colour are pinned against aero-3.
   Out from a sun of -4° down, skipped above it, as aero-3 disables them under a gain of 0.01.
+- **Trees (past aero-3; off under `--look aero3`):** `trees.ts`, ported: low-poly billboard quads
+  where the near imagery reads as vegetation (green > red × 1.04 and green > blue × 1.2 and
+  r+g+b < 330). Clusters of 1–6 trees at each green pixel within 9 km of the pin, up to 30,000,
+  tinted by the pixel's colour. From cruise altitude they are green dots. ponytail: one shape
+  (a billboard), not three; real 3D trees if the flight ever comes in low.
 - **City haze:** `haze.ts` with `maps.ts` lightDome: one additive 48×48 sheet 450 m over the
   near patch, its VIIRS blurred into a dome and broken by fbm, at aero-3's gain (0.12 × the
   day's haze × dark). The blur is bilinear resizes, not a canvas's, so the dome is not pinned.
@@ -111,7 +116,7 @@ It draws aero-3's ground with the same tiles, grids, sizes and flight:
 - **Filtering:** 4× MSAA, mipmaps, vsync, and anisotropic 4× on the imagery only, as aero-3's
   terrain.ts sets it (lights and water at 1×). The `RUN` line prints `aniso=1` if the GPU cannot.
 
-**It does not draw:** trees, the ground's detail map, the cabin, or the Babylon atmosphere. **Its number is a ceiling, not a verdict.** `run.sh rust` and `run.sh aero3` turn
+**It does not draw:** the ground's detail map, the cabin, or the Babylon atmosphere. **Its number is a ceiling, not a verdict.** `run.sh rust` and `run.sh aero3` turn
 the same layers off (clouds and wing included); `run.sh rustfull` turns aero-rs's clouds on and pairs with
 `run.sh aero3ported`, which turns off only what aero-rs has not ported. aero-3 still draws its atmosphere, its ground detail and its post chain,
 which aero-rs does not. Both halves draw buildings, lamps, stars and the city haze.
@@ -122,6 +127,7 @@ which aero-rs does not. Both halves draw buildings, lamps, stars and the city ha
 | `src/weather.rs` | aero-3's weather.ts changed (the test pins it) |
 | `src/clouds.rs` | aero-3's clouds.ts changed (the test pins the deck) |
 | `src/buildings.rs` | aero-3's buildings.ts changed (the test pins the mesh) |
+| `src/trees.rs` | aero-3's trees.ts changed |
 | `src/lamps.rs` | aero-3's lights.ts changed (the test pins the street lamps) |
 | `src/stars.rs` | aero-3's stars.ts or its catalogue changed (the test pins the sky) |
 | `src/haze.rs` | aero-3's haze.ts or lightDome changed |

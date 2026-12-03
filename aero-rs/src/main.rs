@@ -23,6 +23,7 @@ mod lamps;
 mod meter;
 mod stars;
 mod terrain;
+mod trees;
 mod buildings;
 mod clouds;
 mod wall;
@@ -234,6 +235,7 @@ struct Scene {
     weather: weather::Weather,
     clouds: clouds::Clouds,
     buildings: Option<buildings::Buildings>,
+    trees: Vec<trees::Tree>,
     lamps: Vec<lamps::Lamp>,
     cards: Vec<clouds::Card>,
     lat: f64,
@@ -290,6 +292,11 @@ impl Scene {
         if let Some(b) = &buildings {
             eprintln!("aero-rs: {} buildings, {} vertices, {} lit windows, {} roof lights", b.count, b.vertices.len(), b.windows.len(), b.roof_lights.len());
         }
+        // trees.ts: low-poly trees where the imagery says vegetation.
+        let trees = if !a.aero3_look { trees::build(&ground) } else { vec![] };
+        if !trees.is_empty() {
+            eprintln!("aero-rs: {} trees", trees.len());
+        }
         // main.ts createLights: street lamps on the road pack, the buildings' roof lights and
         // windows, the far ring's towns. Uncapped (?caps is off by default).
         let (roofs, windows) = buildings.as_ref().map_or((&[][..], &[][..]), |b| (&b.roof_lights[..], &b.windows[..]));
@@ -334,6 +341,7 @@ impl Scene {
             weather,
             clouds,
             buildings,
+            trees,
             lamps,
             cards: Vec::with_capacity(clouds::MAX),
             lat: lat * flight::RAD,
@@ -544,6 +552,8 @@ struct Renderer {
     lamps: Option<(wgpu::Buffer, u32)>,
     star: wgpu::RenderPipeline,
     stars: (wgpu::Buffer, u32),
+    tree: wgpu::RenderPipeline,
+    trees: Option<(wgpu::Buffer, u32)>,
     haze_pipe: wgpu::RenderPipeline,
     haze: PatchGpu,
     cabin: wgpu::RenderPipeline,
@@ -958,6 +968,16 @@ impl Renderer {
         };
         let star = pipeline(&lamp_pl, "star_vs", "star_fs", &[star_layout], false, wgpu::CompareFunction::Greater, Some(wgpu::BlendState { color: add, alpha: add }), wgpu::PrimitiveTopology::TriangleStrip);
         let stars = (device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: None, contents: bytemuck::cast_slice(&scene.stars), usage: wgpu::BufferUsages::VERTEX }), scene.stars.len() as u32);
+        // Trees: billboard quads where the imagery says vegetation, opaque, depth-tested and written.
+        let tree_layout = wgpu::VertexBufferLayout {
+            array_stride: std::mem::size_of::<trees::Tree>() as u64,
+            step_mode: wgpu::VertexStepMode::Instance,
+            attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x2, 2 => Float32x4],
+        };
+        let tree = pipeline(&lamp_pl, "tree_vs", "tree_fs", &[tree_layout], true, wgpu::CompareFunction::Greater, None, wgpu::PrimitiveTopology::TriangleStrip);
+        let trees = (!scene.trees.is_empty()).then(|| {
+            (device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: None, contents: bytemuck::cast_slice(&scene.trees), usage: wgpu::BufferUsages::VERTEX }), scene.trees.len() as u32)
+        });
         // Haze: StandardMaterial emissive texture (mipped, trilinear, clamped, anisotropy 4), ALPHA_ONEONE, no depth write.
         let haze_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: None,
@@ -1013,7 +1033,7 @@ impl Renderer {
         });
         // The cabin: the blind and the tap clock, one triangle over everything, drawn only while either shows.
         let cabin = pipeline(&lamp_pl, "sky_vs", "cabin_fs", &[], false, wgpu::CompareFunction::Always, Some(wgpu::BlendState::ALPHA_BLENDING), tri);
-        Renderer { device, queue, format, msaa, uniform, frame_bind, sky, ground, patches, cloud, cloud_bind, building, city, lamp, lamps, star, stars, haze_pipe, haze, cabin, wing_pipe, wing, cards, color, depth, post, close_bind }
+        Renderer { device, queue, format, msaa, uniform, frame_bind, sky, ground, patches, cloud, cloud_bind, building, city, lamp, lamps, star, stars, tree, trees, haze_pipe, haze, cabin, wing_pipe, wing, cards, color, depth, post, close_bind }
     }
 
     fn resize(&mut self, w: u32, h: u32) {
@@ -1094,6 +1114,12 @@ impl Renderer {
                 pass.set_vertex_buffer(0, c.vb.slice(..));
                 pass.set_index_buffer(c.ib.slice(..), wgpu::IndexFormat::Uint32);
                 pass.draw_indexed(0..c.count, 0, 0..1);
+            }
+            // Trees: billboard quads where the imagery says vegetation.
+            if let Some((buf, n)) = self.trees.as_ref() {
+                pass.set_pipeline(&self.tree);
+                pass.set_vertex_buffer(0, buf.slice(..));
+                pass.draw(0..4, 0..*n);
             }
             // stars.ts: the mesh is disabled while its gain is at or under 0.01.
             if frame.sky[2] > 0.01 {

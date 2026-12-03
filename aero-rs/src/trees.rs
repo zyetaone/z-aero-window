@@ -1,0 +1,114 @@
+//! aero-3's trees (world/ground/trees.ts): green dots where the imagery says vegetation.
+//! From cruise a tree is a few pixels; a clump reads as a speckle of green. Instanced
+//! billboard quads, one draw call. ponytail: one shape, not three; full 3D trees if
+//! the flight ever comes in low.
+
+use crate::flight::hash;
+use crate::terrain::Ground;
+use image::RgbaImage;
+
+/// Sentinel-2 z12 pixel, m.
+const STEP_M: f64 = 37.0;
+/// The orbit's reach: from cruise a tree is a few pixels.
+const RADIUS_M: f64 = 9_000.0;
+/// Thin instances; ~1M triangles at the cap.
+const MAX_TREES: usize = 30_000;
+
+/// One tree instance: position and colour.
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct Tree {
+    /// World position (x, y, z).
+    pub pos: [f32; 3],
+    /// Size in metres (w, h).
+    pub size: [f32; 2],
+    /// Linear RGB colour and alpha (unused).
+    pub color: [f32; 4],
+}
+
+/// Green dominant and not bright: canopy and lawns, not fields of dry grass or roofs.
+/// Greener than blue by a margin: shallow teal sea (Dubai's coast) passes a looser test.
+fn vegetation(r: u8, g: u8, b: u8) -> bool {
+    let (r, g, b) = (r as f64, g as f64, b as f64);
+    g > r * 1.04 && g > b * 1.2 && r + g + b < 330.0
+}
+
+/// Sample the near imagery at scene metres (x, z), returning RGB if inside the image.
+fn sample_at(img: &RgbaImage, pin: (f64, f64), near_size_m: f64, x: f64, z: f64) -> Option<[u8; 3]> {
+    let half = near_size_m / 2.0;
+    let u = (x - pin.0 + half) / near_size_m;
+    let v = (-z - pin.1 + half) / near_size_m;
+    if !(0.0..=1.0).contains(&u) || !(0.0..=1.0).contains(&v) {
+        return None;
+    }
+    let px = (u * img.width() as f64).floor() as u32;
+    let py = (v * img.height() as f64).floor() as u32;
+    let p = img.get_pixel(px.min(img.width() - 1), py.min(img.height() - 1)).0;
+    Some([p[0], p[1], p[2]])
+}
+
+/// Build trees around the pin, returning instances and count.
+pub fn build(ground: &Ground) -> Vec<Tree> {
+    let img = &ground.near.imagery;
+    let near_size_m = ground.near_size_m();
+    let pin = ground.pin;
+
+    // Green pixels first, then a hashed keep-rate that fits the budget evenly.
+    let mut green: Vec<(f64, f64, [u8; 3])> = Vec::new();
+    let mut dz = -RADIUS_M;
+    while dz < RADIUS_M {
+        let mut dx = -RADIUS_M;
+        while dx < RADIUS_M {
+            if dx * dx + dz * dz <= RADIUS_M * RADIUS_M {
+                let (x, z) = (pin.0 + dx, -pin.1 + dz);
+                if let Some(rgb) = sample_at(img, pin, near_size_m, x, z)
+                    && vegetation(rgb[0], rgb[1], rgb[2]) {
+                        green.push((x, z, rgb));
+                    }
+            }
+            dx += STEP_M;
+        }
+        dz += STEP_M;
+    }
+
+    // 3.5 trees per cluster on average.
+    let keep = (MAX_TREES as f64 / (green.len() as f64 * 3.5)).min(1.0);
+    let mut out = Vec::with_capacity(MAX_TREES);
+
+    for (x, z, [pr, pg, pb]) in green {
+        let seed = ((x / STEP_M).floor() as i64).wrapping_mul(73_856_093)
+            ^ ((z / STEP_M).floor() as i64).wrapping_mul(19_349_663);
+        let seed = seed as u32 as f64;
+        if hash(seed + 0x7ee as f64) > keep {
+            continue;
+        }
+        // A clump: 1-6 trees thrown around the pixel's centre.
+        let n = 1 + (hash(seed) * 6.0).floor() as u32;
+        for k in 0..n {
+            if out.len() >= MAX_TREES {
+                break;
+            }
+            let h = seed + k as f64 * 7.0;
+            let (a, r) = (hash(h + 1.0) * 2.0 * std::f64::consts::PI, hash(h + 2.0).powf(1.5) * STEP_M * 0.9);
+            let (tx, tz) = (x + STEP_M / 2.0 + a.cos() * r, z + STEP_M / 2.0 + a.sin() * r);
+            let y = ground.ground_at(tx, -tz);
+            // Mostly small, a few big: 5-23 m tall.
+            let tall = 5.0 + hash(h + 3.0).powi(2) * 18.0;
+            // Greens of the place: a base canopy green leaning 40% to the pixel.
+            let k2 = 0.7 + hash(h + 5.0) * 0.45;
+            let lin = |c: u8| (c as f64 / 255.0).powf(2.2) * 1.4;
+            let cr = (0.6 * 0.15 + 0.4 * lin(pr)) * k2;
+            let cg = (0.6 * 0.26 + 0.4 * lin(pg)) * k2;
+            let cb = (0.6 * 0.1 + 0.4 * lin(pb)) * k2;
+            out.push(Tree {
+                pos: [tx as f32, (y + tall * 0.5) as f32, tz as f32],
+                size: [tall as f32 * 0.8, tall as f32],
+                color: [cr as f32, cg as f32, cb as f32, 1.0],
+            });
+        }
+        if out.len() >= MAX_TREES {
+            break;
+        }
+    }
+    out
+}
