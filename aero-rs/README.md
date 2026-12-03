@@ -254,8 +254,8 @@ The plan, in order (each lands with its `run.sh aero3ported` switch dropped and 
   angle and the camera and wing tip are pinned against aero-3 for one second.
 - **B. Time and sync:** built (see On the wall). Left: three panes together on Pis, whose clocks
   must agree, and the cost of building a scene there.
-- **C. Water, trees, instancing:** `waterMask`, `seaColour`, `paintSea`; trees as instanced
-  draws; lamps as instanced quads (the 4× vertex cost). Done with shots at Dubai and Mumbai.
+- **C. Water, trees, instancing:** `waterMask`, `seaColour`, `paintSea` (done); trees as instanced
+  billboard quads (done); lamps as instanced quads (the 4× vertex cost). Done with shots at Dubai and Mumbai.
 - **D. Bloom and night grade:** built (`--bloom 0` turns both off; never under `--look aero3`).
   At night the scene is drawn to a texture, its bright parts are shrunk to a quarter and blurred
   (three small passes), and one full-screen pass adds the glow and a blue-shadow, warm-light
@@ -268,7 +268,7 @@ The plan, in order (each lands with its `run.sh aero3ported` switch dropped and 
 What is still missing today:
 
 - The wall-clock rotation (`destinationAt`) and the real-sun clock for a wall pane with nothing pushed.
-- Trees and the ground's detail map. Add them before reading a win as a verdict.
+- The ground's detail map. Add it before reading a win as a verdict. Trees are built.
 - **Building colours (past aero-3):** built (`--facades 0` for aero-3's white model; never under
   `--look aero3`). Inside the sharper imagery's square a roof takes the satellite's own colour
   for its plot, and the walls take it half mixed with one of five wall colours picked from the
