@@ -88,13 +88,28 @@ fn high_cloud(dir: vec3<f32>) -> f32 {
     return body * smoothstep(0.015, 0.12, dir.y) * 0.75;
 }
 
+// tone()'s two knobs for the day picture, judged on frames: 0 is none of either.
+const CONTRAST: f32 = 0.35;
+const COLOUR: f32 = 0.12;
+
 // The sun's colour on a lit surface: white high, orange low.
 fn sun_color(sun: vec3<f32>) -> vec3<f32> {
     return mix(vec3(1.0, 0.96, 0.9), vec3(1.0, 0.55, 0.3), pow(1.0 - max(sun.y, 0.0), 4.0));
 }
 
 fn tone(c: vec3<f32>) -> vec3<f32> {
-    return 1.0 - exp(-c * f.look.x);
+    let t = 1.0 - exp(-c * f.look.x);
+    if f.look.w == 0.0 { return t; }
+    // Past aero-3 (off under --look aero3): contrast and colour, by day. An S through 0, a half and
+    // 1, taken in about display space (the target is sRGB, so its square root: mid-grey sits near
+    // a half there, not in linear), so shadows deepen, lights lift and neither end can clip. Then
+    // colour pushed out from its own grey. Both fade out with the night: a night frame sits
+    // under the S's middle, so it only dims, and the lamp fields went thin (judged on frames).
+    let day = 1.0 - f.sun.w;
+    let d = sqrt(t);
+    let g = mix(d, d * d * (3.0 - 2.0 * d), CONTRAST * day);
+    let lin = g * g;
+    return max(mix(vec3(dot(lin, vec3(0.2126, 0.7152, 0.0722))), lin, 1.0 + COLOUR * day), vec3(0.0));
 }
 
 // Sky: one triangle over the screen, a ray per pixel from the inverse camera.
