@@ -8,7 +8,7 @@ struct Frame {
     sun: vec4<f32>,      // xyz direction, w = night 0..1
     look: vec4<f32>,     // x exposure, y fog distance m, z night ground and windows' emissive (x dark), w 1 for the brighter city (0: --look aero3)
     right: vec4<f32>,    // the camera's right and up, world space
-    up: vec4<f32>,
+    up: vec4<f32>,       // w the moon's share of the night's light on the ground, 0.25 (none) .. 1 (full, high)
     screen: vec4<f32>,   // x, y size px, z wall-clock s of the day, w lamp gain
     sky: vec4<f32>,      // x latitude rad, y local sidereal rad, z stars' gain, w haze gain
     groups: vec4<f32>,   // lamp group gains: x street, y building, z far towns; w blank wall
@@ -67,12 +67,6 @@ fn vnoise(p: vec2<f32>) -> f32 {
     let i = floor(p);
     let u = fract(p) * fract(p) * (3.0 - 2.0 * fract(p));
     return mix(mix(hash2(i), hash2(i + vec2(1.0, 0.0)), u.x), mix(hash2(i + vec2(0.0, 1.0)), hash2(i + vec2(1.0, 1.0)), u.x), u.y);
-}
-
-// Detail map: FBM noise to break up the ground's flat satellite imagery. aero-3's detailMap uses
-// a 350 m repeat with diffuseBlendLevel 0.12. ponytail: procedural, no texture load.
-fn detail_fbm(p: vec2<f32>) -> f32 {
-    return vnoise(p) * 0.55 + vnoise(p * 2.3 + 7.0) * 0.3 + vnoise(p * 5.1 + 3.0) * 0.15;
 }
 
 // Past aero-3 (off under --look aero3): a sheet of high cloud drawn in the sky itself, no cards.
@@ -173,16 +167,22 @@ fn ground_fs(in: GroundOut) -> @location(0) vec4<f32> {
     if ck > 0.0 {
         albedo = mix(albedo, textureSampleGrad(close_img, aniso, cu, cdx, cdy).rgb, ck);
     }
-    // Detail map: FBM noise breaks up the flat satellite imagery. aero-3's 350 m repeat, 0.12 blend.
-    // Fades out past 15 km where the grid would read as artificial; off under --look aero3.
-    let detail_uv = in.world.xz / 350.0;
-    let detail = detail_fbm(detail_uv) - 0.5;
-    let detail_fade = (1.0 - smoothstep(8000.0, 15000.0, length(in.world.xz - f.eye.xz))) * f.look.w;
-    albedo = albedo * (1.0 + detail * 0.12 * detail_fade);
-    let lamp = textureSample(lights, samp, in.uv).r;
-    // Road glow: sodium on lit streets. The green channel carries the road mask (0..1), and the
-    // red channel the VIIRS radiance. Where both are nonzero, roads glow orange.
-    let road = textureSample(lights, samp, in.uv).g;
+    // aero-3's detail map (maps.ts groundDetail, terrain.ts diffuseBlendLevel 0.12): grain a few
+    // imagery pixels across, so the 37 m texels do not read as smooth smears. Its tile is 350 m
+    // with its coarsest lattice 8 cells across, so cells of 44 m, then 22 m; its albedo byte swings
+    // 140 of 255 about the middle, which the blend doubles: 2 * 140 / 255 * 0.12 = 0.13.
+    // ponytail: two octaves of the shader's own noise, not aero-3's four from a texture; the finer
+    // two are under a pixel from cruise. Each fades out as its cell nears two pixels (fwidth), which
+    // is what the texture's mips do, so it cannot shimmer and the far ring pays for it but shows none.
+    let grain_uv = in.world.xz * (8.0 / 350.0);
+    let grain_px = max(fwidth(grain_uv).x, fwidth(grain_uv).y);
+    let grain = (vnoise(grain_uv) - 0.5) * (1.0 - smoothstep(0.25, 0.5, grain_px))
+        + (vnoise(grain_uv * 2.0 + 7.0) - 0.5) * 0.5 * (1.0 - smoothstep(0.125, 0.25, grain_px));
+    albedo = albedo * (1.0 + grain * 0.13);
+    // One fetch: r NASA's radiance, a the road mask (terrain.rs road_alpha; 0 where no road runs).
+    let night_px = textureSample(lights, samp, in.uv);
+    let lamp = night_px.r;
+    let road = night_px.a;
     let wet = textureSample(water, samp, in.uv).b;
     let n = normalize(in.normal);
     let to_eye = f.eye.xyz - in.world;
@@ -206,20 +206,20 @@ fn ground_fs(in: GroundOut) -> @location(0) vec4<f32> {
     let k = smoothstep(0.35, 0.75, lamp) * (0.25 + 0.6 * lamp * lamp) * 0.12;
     let lit = smoothstep(0.3, 0.8, lamp) * 0.3;
     // Road glow (maps.ts ROAD_GLOW 0.35): sodium on the asphalt of a lit district's streets,
-    // broken by ~430 m noise so a district's streets glow in patches the way sodium pools do.
-    let road_noise = smoothstep(0.3, 0.65, vnoise(in.world.xz / 430.0 * 12.0));
+    // broken by noise in cells of 12 lights pixels (about 430 m) so the streets glow in patches,
+    // the way sodium pools do. ponytail: the shader's noise, not maps.ts noise2: the patches differ.
+    let road_noise = smoothstep(0.3, 0.65, vnoise(in.world.xz / 430.0));
     let r = road * smoothstep(0.3, 0.6, lamp) * road_noise * 0.35;
     let disp = vec3(1.0, 150.0 / 255.0, 60.0 / 255.0) * k + vec3(1.0, 165.0 / 255.0, 70.0 / 255.0) * r + pow(albedo, vec3(1.0 / 2.2)) * vec3(1.0, 0.8, 0.6) * lit;
     // The brighter city (look.w 1) keeps 0.12 of it: VIIRS is ~600 m a pixel and reads 0.9+ over
     // the whole near patch, fields too, so no knee can find the districts; the lamps and lit rooms
     // carry the city instead (aero-1's lesson: soft VIIRS lit whole districts as one amber soak).
     c += pow(min(disp, vec3(1.0)), vec3(2.2)) * f.look.z * mix(1.0, 0.06, f.look.w);
-    // Moonlight (lighting.ts moonlightAt): 0.4 at peak, fading to zero as the moon sets. The ground
-    // lights up under a high moon; below the horizon, no fill. aero-3's constant 0.25 becomes a
-    // moon-altitude curve: smoothstep from -5° to +30° scaled by 0.4.
-    let moon_fill = smoothstep(-0.087, 0.5, f.moon.y) * 0.4;
-    // The brighter city keeps a fifth of the moonlight: night is the lamps, not a dusk-lit ground.
-    c += albedo * vec3(0.05, 0.06, 0.09) * moon_fill * night * mix(1.0, 0.08, f.look.w);
+    // Moonlight (lighting.ts moonlightAt, in up.w): a clear night's skyglow with no moon (0.25, the
+    // constant this was), up to four times that under a full, high moon.
+    // ponytail: a flat fill, not a light from the moon's side: no moonlit slopes.
+    // The brighter city (look.w 1) keeps a little of it: night is the lamps, not a dusk-lit ground.
+    c += albedo * vec3(0.05, 0.06, 0.09) * f.up.w * night * mix(1.0, 0.08, f.look.w);
 
     let fog = 1.0 - exp(-dist / (f.look.y * mix(1.0, 1.7, f.look.w)));
     c = mix(c, sky(-v), fog * 0.9);

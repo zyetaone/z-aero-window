@@ -184,49 +184,12 @@ fn sea_colour(img: &RgbaImage, g: Grid, h: &Heights) -> Option<[f64; 3]> {
 /// maps.ts ROAD_M: a road's painted width by OSM class, m.
 const ROAD_M: [(&str, f64); 6] = [("residential", 8.0), ("tertiary", 11.0), ("secondary", 15.0), ("primary", 20.0), ("trunk", 26.0), ("motorway", 32.0)];
 
-/// Create a road mask (0..255 coverage) at the lights texture's resolution. The mask goes into the
-/// green channel of the lights texture, where the shader reads it for sodium road glow.
-fn road_mask(g: Grid, roads: &[crate::lamps::Road], m_per_merc: f64, side: u32) -> Vec<u8> {
-    let (w, h) = (side as usize, side as usize);
-    let s = 2f64.powi(g.z as i32);
-    let px_per_merc = w as f64 / (g.span as f64 / s);
-    let (gx, gy) = (g.x0 as f64 / s, g.y0 as f64 / s);
-    let mut mask = vec![0u8; w * h];
-    for (cls, metres) in ROAD_M {
-        let wide = metres * px_per_merc / m_per_merc;
-        let half = wide.max(1.0) / 2.0;
-        for (coords, _) in roads.iter().filter(|(_, c)| c == cls) {
-            let pts: Vec<(f64, f64)> = coords.iter().map(|c| ((merc_x(c[0]) - gx) * px_per_merc, (merc_y(c[1]) - gy) * px_per_merc)).collect();
-            for seg in pts.windows(2) {
-                let ((x0, y0), (x1, y1)) = (seg[0], seg[1]);
-                let (dx, dy) = (x1 - x0, y1 - y0);
-                let len2 = (dx * dx + dy * dy).max(1e-12);
-                let r = half + 1.0;
-                let (ax, bx) = (((x0.min(x1) - r).floor().max(0.0)) as usize, ((x0.max(x1) + r).ceil().min(w as f64)) as usize);
-                let (ay, by) = (((y0.min(y1) - r).floor().max(0.0)) as usize, ((y0.max(y1) + r).ceil().min(h as f64)) as usize);
-                for py in ay..by {
-                    for px in ax..bx {
-                        let (cx, cy) = (px as f64 + 0.5 - x0, py as f64 + 0.5 - y0);
-                        let t = ((cx * dx + cy * dy) / len2).clamp(0.0, 1.0);
-                        let d = (cx - t * dx).hypot(cy - t * dy);
-                        let cov = ((half + 0.5 - d).clamp(0.0, 1.0) * 255.0) as u8;
-                        let m = &mut mask[py * w + px];
-                        *m = (*m).max(cov);
-                    }
-                }
-            }
-        }
-    }
-    mask
-}
-
-/// maps.ts paintRoads: OSM roads as asphalt lines in the near imagery, before it becomes a
-/// texture: the satellite's roads are smeared by resampling, these stay crisp. A road thinner
-/// than a pixel draws one pixel wide at partial alpha. Each class is one stroke (a coverage mask,
-/// then one blend), as the canvas path is, so crossings do not darken twice.
+/// maps.ts paintRoads' strokes: each OSM class, narrow to wide, as one coverage mask (0..255) and
+/// the alpha the class is inked at. A road thinner than a pixel draws one pixel wide at partial
+/// alpha. One mask a class, as the canvas strokes one path, so crossings do not add up.
 /// ponytail: distance-to-segment coverage, not the canvas's rasteriser; edges differ by a hair.
-fn paint_roads(img: &mut RgbaImage, g: Grid, roads: &[crate::lamps::Road], m_per_merc: f64) {
-    let (w, h) = (img.width() as usize, img.height() as usize);
+fn strokes(side: (usize, usize), g: Grid, roads: &[crate::lamps::Road], m_per_merc: f64, mut ink: impl FnMut(f64, &[u8])) {
+    let (w, h) = side;
     let s = 2f64.powi(g.z as i32);
     let px_per_merc = w as f64 / (g.span as f64 / s);
     let (gx, gy) = (g.x0 as f64 / s, g.y0 as f64 / s);
@@ -257,14 +220,40 @@ fn paint_roads(img: &mut RgbaImage, g: Grid, roads: &[crate::lamps::Road], m_per
                 }
             }
         }
+        ink(alpha, &mask);
+    }
+}
+
+/// maps.ts paintRoads: OSM roads as asphalt lines in the near imagery, before it becomes a
+/// texture: the satellite's roads are smeared by resampling, these stay crisp.
+fn paint_roads(img: &mut RgbaImage, g: Grid, roads: &[crate::lamps::Road], m_per_merc: f64) {
+    strokes((img.width() as usize, img.height() as usize), g, roads, m_per_merc, |alpha, mask| {
         // rgba(60,56,52): a touch warm, so the water mask never reads a road as water.
-        for (p, m) in img.pixels_mut().zip(&mask).filter(|(_, m)| **m > 0) {
+        for (p, m) in img.pixels_mut().zip(mask).filter(|(_, m)| **m > 0) {
             let k = alpha * *m as f64 / 255.0;
             for (v, ink) in p.0.iter_mut().zip([60.0, 56.0, 52.0]) {
                 *v = (*v as f64 + (ink - *v as f64) * k).round() as u8;
             }
         }
+    });
+}
+
+/// terrain.ts roadMask: the same strokes in white over nothing, kept as the lights' alpha, which
+/// the ground shader reads for nightGround's sodium on lit streets. Alpha is 0 wherever no road
+/// runs, so a patch with no roads (the far ring, --paint-roads 0) glows nowhere. The lights' RGB
+/// stay NASA's: the haze dome and the far towns read those on the CPU.
+fn road_alpha(lights: &mut RgbaImage, g: Grid, roads: &[crate::lamps::Road], m_per_merc: f64) {
+    lights.pixels_mut().for_each(|p| p.0[3] = 0);
+    if roads.is_empty() {
+        return;
     }
+    strokes((lights.width() as usize, lights.height() as usize), g, roads, m_per_merc, |alpha, mask| {
+        for (p, m) in lights.pixels_mut().zip(mask).filter(|(_, m)| **m > 0) {
+            // Source over: a wider class crossing a narrower one covers it, as on the canvas.
+            let (src, dst) = (alpha * *m as f64 / 255.0, p.0[3] as f64 / 255.0);
+            p.0[3] = ((src + dst * (1.0 - src)) * 255.0).round() as u8;
+        }
+    });
 }
 
 /// maps.ts paintSea: one sea. Over the sea floor, cloud and no-data become `sea`, and real water
@@ -371,15 +360,10 @@ impl Ground {
             g.close = Some((img, [((c.x0 as f64 / 2048.0 - mx0) * m_per_merc) as f32, ((c.y0 as f64 / 2048.0 - my0) * m_per_merc) as f32, (1.0 / side) as f32, 1.0]));
         }
         let mut near_lights = mosaic(&dirs.lights, "png", near, 12, &[8], [0, 0, 0, 255], false);
-        let far_lights = mosaic(&dirs.lights, "png", far, 8, &[8], [0, 0, 0, 255], false);
-        // Road glow mask (maps.ts ROAD_GLOW): bake the road mask into the green channel of the
-        // lights texture. The shader reads it for sodium glow on lit streets at night.
-        if !roads.is_empty() {
-            let mask = road_mask(near, roads, m_per_merc, near_lights.width());
-            for (p, &m) in near_lights.pixels_mut().zip(&mask) {
-                p.0[1] = m; // green channel = road mask
-            }
-        }
+        let mut far_lights = mosaic(&dirs.lights, "png", far, 8, &[8], [0, 0, 0, 255], false);
+        // terrain.ts: nightGround takes the road mask on the near patch only.
+        road_alpha(&mut near_lights, near, roads, m_per_merc);
+        road_alpha(&mut far_lights, far, &[], m_per_merc);
         g.near = g.patch(near, 256, false, near_img, near_lights);
         g.far = g.patch(far, 160, true, far_img, far_lights);
         g
@@ -491,6 +475,27 @@ mod tests {
         assert!(on < 190, "the road darkens its pixels: {on}");
         assert_eq!(off, 200, "and no others");
         assert!(crossing.abs_diff(on) <= 2, "a crossing is not painted twice: {crossing} vs {on}");
+    }
+
+    #[test]
+    fn the_road_mask_is_alpha_only_and_only_where_a_road_runs() {
+        let (lat, lon) = (17.4435, 78.3772);
+        let g = grids_for(lat, lon).0;
+        let m = 40_075_017.0 * lat.to_radians().cos();
+        let roads = vec![(vec![[lon - 0.2, lat], [lon + 0.2, lat]], "motorway".to_string()), (vec![[lon, lat - 0.2], [lon, lat + 0.2]], "residential".to_string())];
+        let mut lights = RgbaImage::from_pixel(512, 512, image::Rgba([90, 90, 90, 255]));
+        road_alpha(&mut lights, g, &roads, m);
+        let s = 2f64.powi(g.z as i32);
+        let at = |v: f64, o: i64| ((v - o as f64 / s) * 512.0 / (g.span as f64 / s)) as u32;
+        let (cx, cy) = (at(merc_x(lon), g.x0), at(merc_y(lat), g.y0));
+        let (motorway, residential, off) = (lights.get_pixel(cx + 60, cy).0[3], lights.get_pixel(cx, cy + 60).0[3], lights.get_pixel(cx + 60, cy + 60).0[3]);
+        assert_eq!(off, 0, "no road, no glow");
+        assert!(motorway > residential && residential > 0, "a motorway is inked harder than a lane: {motorway} vs {residential}");
+        assert!(lights.pixels().all(|p| p.0[..3] == [90, 90, 90]), "NASA's radiance is untouched: the haze dome and the far towns read it");
+        // No roads (the far ring, --paint-roads 0): alpha 0 everywhere, not the 255 the mosaic filled.
+        let mut bare = RgbaImage::from_pixel(64, 64, image::Rgba([90, 90, 90, 255]));
+        road_alpha(&mut bare, g, &[], m);
+        assert!(bare.pixels().all(|p| p.0 == [90, 90, 90, 0]));
     }
 
     #[test]

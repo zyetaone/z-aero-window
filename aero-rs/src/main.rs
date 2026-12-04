@@ -197,6 +197,7 @@ struct FrameUniform {
     sun: [f32; 4],
     look: [f32; 4],
     /// The camera's right and up, world space: the clouds face the camera along them.
+    /// up.w: the moon's share of the night's light on the ground (lighting.ts moonlightAt), 0.25..1.
     right: [f32; 4],
     up: [f32; 4],
     screen: [f32; 4],
@@ -368,8 +369,9 @@ impl Scene {
     }
 
     /// The moon now (ephemeris.ts moonAt at the sky's moment): to the disc and its gain (moon.ts), and
-    /// its light for the clouds (lighting.ts moonlightAt at aero-3's default strength 0.4).
-    fn moon(&self) -> ([f32; 4], [f64; 3], f64) {
+    /// its light (lighting.ts moonlightAt): for the clouds at aero-3's default strength 0.4, and
+    /// for the ground its share alone, 0.25 with no moon (a clear night's skyglow) to 1 full and high.
+    fn moon(&self) -> ([f32; 4], [f64; 3], f64, f64) {
         let m = ephemeris::moon_at(ephemeris::at_solar_hour(self.day_ms, self.lon_deg, self.clock), self.lat_deg, self.lon_deg);
         let dark = self.dark();
         let disc = (0.25 + 0.75 * dark) * flight::smoothstep(-1.0, 5.0, m.elevation_deg);
@@ -378,7 +380,8 @@ impl Scene {
         }
         let up = m.illumination * flight::smoothstep(-1.0, 12.0, m.elevation_deg);
         let to = DVec3::new(m.dir[0] * up, m.dir[1].max(0.0) * up + (1.0 - up), m.dir[2] * up).normalize_or_zero();
-        ([m.dir[0] as f32, m.dir[1] as f32, m.dir[2] as f32, disc as f32], to.to_array(), 0.4 * dark * (0.25 + 0.75 * up))
+        let share = 0.25 + 0.75 * up;
+        ([m.dir[0] as f32, m.dir[1] as f32, m.dir[2] as f32, disc as f32], to.to_array(), 0.4 * dark * share, share)
     }
 
     /// A storm day's strike at `sec`, if one is lighting the sky.
@@ -396,7 +399,7 @@ impl Scene {
         let (sun, dark) = (self.sun.as_dvec3(), self.night as f64);
         // ponytail: the ground shader's sun tint and a flat sky ambient stand in for the atmosphere's
         // transmitted sun and ambient, which aero-rs does not compute.
-        let (_, to_moon, moon_gain) = self.moon();
+        let (_, to_moon, moon_gain, _) = self.moon();
         let warm = (1.0 - sun.y.max(0.0)).powi(4);
         // weather.ts sun: under an overcast or a storm the deck is lit at about half, so it goes grey and heavy.
         let dim = self.weather.sun;
@@ -442,6 +445,7 @@ impl Scene {
         let right = up.cross(fwd).normalize();
         let cam_up = fwd.cross(right);
         let vp = proj_reverse_lh(FOV_Y, aspect, 10.0) * view_lh(eye, fwd, up);
+        let (moon, _, _, moon_share) = self.moon();
         FrameUniform {
             view_proj: vp.to_cols_array_2d(),
             inv_view_proj: vp.inverse().to_cols_array_2d(),
@@ -451,14 +455,14 @@ impl Scene {
             // dark (the sun's elevation, -8..2 deg) as aero-3's does, not the sky's night.
             look: [1.6, 60_000.0, 0.45 * self.dark() as f32, if self.aero3_look { 0.0 } else { 1.0 }],
             right: right.extend(0.0).to_array(),
-            up: cam_up.extend(0.0).to_array(),
+            up: cam_up.extend(moon_share as f32).to_array(),
             screen: [w as f32, h as f32, sec.rem_euclid(86_400.0) as f32, self.lamp_gain()],
             sky: [self.lat as f32, self.lst as f32, self.stars_gain(), self.haze_gain()],
             groups: [self.groups[0] as f32, self.groups[1] as f32, self.groups[2] as f32, if self.blank { 1.0 } else { 0.0 }],
             wing: wing.to_cols_array_2d(),
             wing_light: wing::lights(side, self.dark(), sec),
             air: [self.weather.sun as f32, self.weather.rain as f32, ((0.95 - self.weather.sun) / 0.4).clamp(0.0, 1.0) as f32, self.bolt(sec).map_or(0.0, |b| b.0 as f32)],
-            moon: self.moon().0,
+            moon,
             label: flight::label(&self.place),
             origin: [[0.0; 4]; 4],
             close: self.ground.close.as_ref().map_or([0.0; 4], |c| c.1),
@@ -1686,6 +1690,16 @@ fn main() {
 mod tests {
     use super::{route, Act};
     use winit::event::TouchPhase::*;
+
+    /// The shader is text until a GPU device parses it, so `cargo check` passes a broken one: this
+    /// is the only check that runs without a GPU. naga is what wgpu parses it with.
+    #[test]
+    fn the_shader_is_valid_wgsl() {
+        use wgpu::naga::{front::wgsl, valid};
+        let src = include_str!("shader.wgsl");
+        let module = wgsl::parse_str(src).unwrap_or_else(|e| panic!("{}", e.emit_to_string(src)));
+        valid::Validator::new(valid::ValidationFlags::all(), valid::Capabilities::empty()).validate(&module).unwrap_or_else(|e| panic!("{e:?}"));
+    }
 
     #[test]
     fn a_change_waits_for_its_blind() {

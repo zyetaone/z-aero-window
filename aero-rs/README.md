@@ -42,8 +42,11 @@ It draws aero-3's ground with the same tiles, grids, sizes and flight:
   (clouds.ts boltTerm) and, past aero-3, the sky. Past aero-3 (off under `--look aero3`): an
   overcast or storm sky is a grey lid with the sun lost in it, and twilight warms the horizon toward
   the sun and deepens the sky overhead. The night's colour grade (darks blued, lights warmed)
-  applies in the post pass. The ground's moonlight fill varies with the moon's altitude (lighting.ts
-  moonlightAt, 0.4 at peak). Not built: thunder.
+  applies in the post pass. The ground's night fill follows the moon as lighting.ts moonlightAt
+  does: a clear night's skyglow with no moon, up to four times that under a full, high one. It is
+  a flat fill, not a light from the moon's side, and its strength is **not compared with an aero-3
+  frame**: under `--look aero3` a bright, high moon visibly lifts the night ground over a moonless
+  one (`AERO_SHOT_MOON=1` prints the moon a shot was taken under). Not built: thunder.
 - **Manoeuvres (past aero-3; off under `--look aero3`, `--ride 0` or a pinned `--alt`):** over each
   visit the aircraft descends about 2 km through the near cloud layer and climbs back above it, nose
   following the climb (to about 6°), and now and then rolls into a held bank of up to 15°, which tips
@@ -120,7 +123,8 @@ It draws aero-3's ground with the same tiles, grids, sizes and flight:
 **It does not draw:** the cabin, or the Babylon atmosphere. **Its number is a ceiling, not a verdict.** `run.sh rust` and `run.sh aero3` turn
 the same layers off (clouds and wing included); `run.sh rustfull` turns aero-rs's clouds on and pairs with
 `run.sh aero3ported`, which turns off only what aero-rs has not ported. aero-3 still draws its atmosphere and its post chain,
-which aero-rs does not. Both halves draw buildings, lamps, stars, the city haze, the ground's detail map (aero-rs uses procedural FBM noise), and road glow.
+which aero-rs does not. Both halves draw buildings, lamps, stars, the city haze, the night ground's road glow and the ground's
+detail grain. aero-rs's grain is two noise lookups a ground pixel, aero-3's one texture fetch: unmeasured on a Pi, either way.
 
 | file | reason to change |
 |---|---|
@@ -141,7 +145,7 @@ which aero-rs does not. Both halves draw buildings, lamps, stars, the city haze,
 ## Dev loop (Mac)
 
 ```sh
-cargo test
+cargo test                                              # also parses and validates shader.wgsl: `cargo check` cannot
 cargo run --release -- --windowed                       # Metal; Esc quits
 cargo run --release -- --shot day.png --clock 12        # one 2560×1080 frame, no window
 cargo run --release -- --windowed --place dubai --clock 21
@@ -269,8 +273,11 @@ The plan, in order (each lands with its `run.sh aero3ported` switch dropped and 
 What is still missing today:
 
 - The wall-clock rotation (`destinationAt`) and the real-sun clock for a wall pane with nothing pushed.
-- ~~The ground's detail map.~~ Built: procedural FBM noise breaks up the flat satellite imagery,
-  fading out past 15 km. Off under `--look aero3`.
+- **The ground's detail map:** built, as aero-3's (maps.ts groundDetail at terrain.ts's blend):
+  grain in cells of 44 m and 22 m, each fading out as it nears two pixels, as the texture's mips
+  do. On in both looks. From cruise it is barely there, as aero-3's is (a few levels of 255 against
+  the frame without it, nearest the aircraft): it is for the low passes. Two octaves of the
+  shader's noise, not aero-3's four from a texture, and no normal or roughness part.
 - **Building colours (past aero-3):** built (`--facades 0` for aero-3's white model; never under
   `--look aero3`). Inside the sharper imagery's square a roof takes the satellite's own colour
   for its plot, and the walls take it half mixed with one of five wall colours picked from the
@@ -284,9 +291,10 @@ What is still missing today:
   0.8 s. Unmeasured on a Pi: the load time, the 85 MB of texture, and the frame cost.
 - **Roads in the day ground:** built (maps.ts paintRoads; `--paint-roads 0` for the bare
   imagery). OSM roads are stroked into the near imagery at load, so they cost nothing per
-  frame. ~~Not ported: the road mask's sodium glow.~~ Built: a road mask is baked into the
-  lights texture's green channel; the shader reads it for ROAD_GLOW 0.35 sodium where the
-  VIIRS radiance is nonzero, broken by noise so a district's streets glow in patches.
+  frame. The road mask's sodium glow (nightGround's ROAD_GLOW) is built: the same strokes in
+  white are the near lights texture's alpha, 0 wherever no road runs, so the far ring and
+  `--paint-roads 0` glow nowhere; the shader adds the sodium where NASA's radiance is lit, in
+  patches of about 430 m. The patches' noise is the shader's, not maps.ts noise2: not pinned.
 - Lightning in a storm deck, and the moon's light on the clouds (it is 0 until the moon lands;
   `run.sh aero3` has `moon=0` too). The clouds' sun and ambient are stand-ins for the
   atmosphere's, so their look is close, not tuned.
