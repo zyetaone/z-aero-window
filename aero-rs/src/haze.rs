@@ -24,8 +24,8 @@ pub fn dome(lights: &RgbaImage) -> RgbaImage {
         src = imageops::resize(&src, side, side, imageops::FilterType::Triangle);
     }
     RgbaImage::from_fn(256, 256, |x, y| {
-        let [r, g, b, _] = src.get_pixel(x, y).0;
-        let t = smoothstep(0.35, 0.75, r.max(g).max(b) as f64 / 255.0);
+        let r = src.get_pixel(x, y).0[0]; // red is NASA's radiance; green and alpha are terrain.rs road_alpha's
+        let t = smoothstep(0.35, 0.75, r as f64 / 255.0);
         let k = t * (0.45 + 0.9 * fbm(0x4a2e as f64, x as f64 / 24.0, y as f64 / 24.0));
         // Canvas bytes clamp: 255 * k past 1 saturates.
         image::Rgba([255.0 * k, 165.0 * k, 90.0 * k, 255.0].map(|v| v.round().clamp(0.0, 255.0) as u8))

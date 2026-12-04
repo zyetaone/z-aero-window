@@ -240,10 +240,11 @@ fn paint_roads(img: &mut RgbaImage, g: Grid, roads: &[crate::lamps::Road], m_per
 
 /// terrain.ts roadMask: the same strokes in white over nothing, kept as the lights' alpha, which
 /// the ground shader reads for nightGround's sodium on lit streets. Alpha is 0 wherever no road
-/// runs, so a patch with no roads (the far ring, --paint-roads 0) glows nowhere. The lights' RGB
-/// stay NASA's: the haze dome and the far towns read those on the CPU.
+/// runs, so a patch with no roads (the far ring, --paint-roads 0) glows nowhere. The lights' red
+/// stays NASA's: the haze dome and the far towns read it on the CPU.
 fn road_alpha(lights: &mut RgbaImage, g: Grid, roads: &[crate::lamps::Road], m_per_merc: f64) {
-    lights.pixels_mut().for_each(|p| p.0[3] = 0);
+    // Green is the street density below (0 without roads); red stays NASA's radiance.
+    lights.pixels_mut().for_each(|p| (p.0[1], p.0[3]) = (0, 0));
     if roads.is_empty() {
         return;
     }
@@ -254,6 +255,19 @@ fn road_alpha(lights: &mut RgbaImage, g: Grid, roads: &[crate::lamps::Road], m_p
             p.0[3] = ((src + dst * (1.0 - src)) * 255.0).round() as u8;
         }
     });
+    // Past aero-3: street density in green, the mask blurred over about 250 m and scaled up, so a
+    // district of lit streets is a soft patch the shader can warm the ground under (VIIRS cannot
+    // find districts: at ~600 m a pixel it is bright over the whole city).
+    // ponytail: blurred at an eighth of the size and stretched back (a blur this wide at full size
+    // took 15 s a city); the patch is soft either way.
+    let (w, h) = (lights.width(), lights.height());
+    let m_per_px = g.span as f64 / 2f64.powi(g.z as i32) * m_per_merc / w as f64 * 8.0;
+    let mask = image::GrayImage::from_fn(w, h, |x, y| image::Luma([lights.get_pixel(x, y).0[3]]));
+    let small = image::imageops::resize(&mask, (w / 8).max(1), (h / 8).max(1), image::imageops::FilterType::Triangle);
+    let soft = image::imageops::resize(&image::imageops::blur(&small, (250.0 / m_per_px) as f32), w, h, image::imageops::FilterType::Triangle);
+    for (p, d) in lights.pixels_mut().zip(soft.pixels()) {
+        p.0[1] = (d.0[0] as f32 * 4.0).min(255.0) as u8;
+    }
 }
 
 /// maps.ts paintSea: one sea. Over the sea floor, cloud and no-data become `sea`, and real water
@@ -478,7 +492,7 @@ mod tests {
     }
 
     #[test]
-    fn the_road_mask_is_alpha_only_and_only_where_a_road_runs() {
+    fn the_road_mask_is_in_alpha_and_green_and_only_where_a_road_runs() {
         let (lat, lon) = (17.4435, 78.3772);
         let g = grids_for(lat, lon).0;
         let m = 40_075_017.0 * lat.to_radians().cos();
@@ -491,11 +505,13 @@ mod tests {
         let (motorway, residential, off) = (lights.get_pixel(cx + 60, cy).0[3], lights.get_pixel(cx, cy + 60).0[3], lights.get_pixel(cx + 60, cy + 60).0[3]);
         assert_eq!(off, 0, "no road, no glow");
         assert!(motorway > residential && residential > 0, "a motorway is inked harder than a lane: {motorway} vs {residential}");
-        assert!(lights.pixels().all(|p| p.0[..3] == [90, 90, 90]), "NASA's radiance is untouched: the haze dome and the far towns read it");
+        assert!(lights.pixels().all(|p| (p.0[0], p.0[2]) == (90, 90)), "NASA's radiance (red) is untouched: the haze dome and the far towns read it");
+        let density = |x, y| lights.get_pixel(x, y).0[1];
+        assert!(density(cx + 60, cy + 2) > density(cx + 60, cy + 60), "green is the street density: more by the road than off it");
         // No roads (the far ring, --paint-roads 0): alpha 0 everywhere, not the 255 the mosaic filled.
         let mut bare = RgbaImage::from_pixel(64, 64, image::Rgba([90, 90, 90, 255]));
         road_alpha(&mut bare, g, &[], m);
-        assert!(bare.pixels().all(|p| p.0 == [90, 90, 90, 0]));
+        assert!(bare.pixels().all(|p| p.0 == [90, 0, 90, 0]));
     }
 
     #[test]

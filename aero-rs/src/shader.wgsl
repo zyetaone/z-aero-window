@@ -88,6 +88,10 @@ fn high_cloud(dir: vec3<f32>) -> f32 {
     return body * smoothstep(0.015, 0.12, dir.y) * 0.75;
 }
 
+// The night ground's district light (ground_fs), judged on frames: 0 is none of either.
+const DISTRICT_REVEAL: f32 = 0.55;
+const DISTRICT_WASH: f32 = 0.10;
+
 // tone()'s two knobs for the day picture, judged on frames: 0 is none of either.
 const CONTRAST: f32 = 0.35;
 const COLOUR: f32 = 0.12;
@@ -231,6 +235,12 @@ fn ground_fs(in: GroundOut) -> @location(0) vec4<f32> {
     // the whole near patch, fields too, so no knee can find the districts; the lamps and lit rooms
     // carry the city instead (aero-1's lesson: soft VIIRS lit whole districts as one amber soak).
     c += pow(min(disp, vec3(1.0)), vec3(2.2)) * f.look.z * mix(1.0, 0.06, f.look.w);
+    // Past aero-3 (off under --look aero3): lamplight on the ground of a lit district. Green is the
+    // street density (terrain.rs road_alpha): the real ground shows warm where streets are dense,
+    // over a faint sodium wash, so a city reads as lit neighbourhoods and not as wire on black.
+    let district = smoothstep(0.05, 0.9, night_px.g);
+    let spill = pow(albedo, vec3(1.0 / 2.2)) * vec3(1.0, 0.78, 0.5) * district * DISTRICT_REVEAL + vec3(1.0, 0.6, 0.25) * district * DISTRICT_WASH;
+    c += pow(min(spill, vec3(1.0)), vec3(2.2)) * f.look.z * f.look.w;
     // Moonlight (lighting.ts moonlightAt, in up.w): a clear night's skyglow with no moon (0.25, the
     // constant this was), up to four times that under a full, high moon.
     // ponytail: a flat fill, not a light from the moon's side: no moonlit slopes.

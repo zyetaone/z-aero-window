@@ -79,6 +79,11 @@ It draws aero-3's ground with the same tiles, grids, sizes and flight:
 - **Daylight contrast past aero-3 (off under `--look aero3`, and fading out with the night):** an
   S-curve and a little saturation in the tone map (`CONTRAST`, `COLOUR` in shader.wgsl). Judged on
   stills only; in hazy frames it also whitens the horizon. It is its own commit, to keep or revert.
+- **Night ground past aero-3 (off under `--look aero3`):** a lit district shows its real ground
+  warm under the lamps, over a faint sodium wash (`DISTRICT_REVEAL`, `DISTRICT_WASH` in
+  shader.wgsl). The districts come from a street-density map baked from the roads at load (the
+  lights image's green; VIIRS is too coarse to show them). Mac: the scene loads about 2 s slower.
+  Judged on stills; not measured on a Pi.
 - **Cloud cards past aero-3 (off under `--look aero3`):** 1.6× the puffs, a lit crown over a
   shaded bluer base on each card, and the air's fade on far cards. The near cumulus ride a kilometre
   under the aircraft's own cruise height (aero-3 keeps them 1.3–2.5 km over the ground, 4 km down
