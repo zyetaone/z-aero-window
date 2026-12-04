@@ -100,7 +100,16 @@ fn sun_color(sun: vec3<f32>) -> vec3<f32> {
 }
 
 fn tone(c: vec3<f32>) -> vec3<f32> {
-    return 1.0 - exp(-c * f.look.x);
+    // Reinhard with day/night gamma, as aero-1's imagery.ts: gamma 1.25 by day lifts midtones,
+    // 1.1 by night keeps the VIIRS field dark. The transition follows the sun.
+    let gamma = mix(1.25, 1.1, f.sun.w);
+    var t = 1.0 - exp(-c * f.look.x);
+    t = pow(t, vec3(1.0 / gamma));
+    // Slight saturation boost by day (aero-1's 1.3), lerped to 1.0 at night; avoids washing out
+    // the VIIRS carpet. Computed as mix(luma, color, sat) so it cannot clip like contrast does.
+    let sat = mix(1.15, 1.0, f.sun.w);
+    let l = dot(t, vec3(0.2126, 0.7152, 0.0722));
+    return mix(vec3(l), t, sat);
 }
 
 // Sky: one triangle over the screen, a ray per pixel from the inverse camera.
@@ -157,11 +166,20 @@ fn ground_vs(@location(0) pos: vec3<f32>, @location(1) normal: vec3<f32>, @locat
     return GroundOut(f.view_proj * vec4(pos, 1.0), pos, normal, uv);
 }
 
+// Sigmoidal contrast (Mapbox rio-color): pops satellite imagery without clipping, unlike linear contrast.
+// 1/(1+exp(-k*(x-0.5))) where k~6 gives a nice S-curve. Applied in linear space after decode.
+fn sigmoidal(c: vec3<f32>, k: f32) -> vec3<f32> {
+    return 1.0 / (1.0 + exp(-k * (c - 0.5)));
+}
+
 @fragment
 fn ground_fs(in: GroundOut) -> @location(0) vec4<f32> {
     let sun = f.sun.xyz;
     let night = f.sun.w;
     var albedo = textureSample(imagery, aniso, in.uv).rgb;
+    // Sigmoidal contrast (Mapbox): a subtle S-curve (k=4) lifts midtones and adds punch without
+    // clipping highlights. aero-1 used Cesium's linear contrast, which clips dark blue (water).
+    albedo = mix(albedo, sigmoidal(albedo, 4.0), 0.4 * (1.0 - night) * f.look.w);
     // Past aero-3: sharper imagery where the square around the pin has it, faded in over its
     // rim. The derivatives are taken out here so the fetch itself can sit in the branch: outside
     // the square, and with --sharp 0 or --look aero3, the ground pays for no extra texture.
@@ -184,10 +202,20 @@ fn ground_fs(in: GroundOut) -> @location(0) vec4<f32> {
     // red channel the VIIRS radiance. Where both are nonzero, roads glow orange.
     let road = textureSample(lights, samp, in.uv).g;
     let wet = textureSample(water, samp, in.uv).b;
-    let n = normalize(in.normal);
+    var n = normalize(in.normal);
     let to_eye = f.eye.xyz - in.world;
     let dist = length(to_eye);
     let v = to_eye / dist;
+
+    // Wind on water (aero-3 maps.ts): FBM-perturbed normal for glint variation, ~500 m cells,
+    // drifting slowly on the wall clock. The perturbation fades with distance (no jitter at cruise).
+    if wet > 0.5 {
+        let wuv = in.world.xz / 500.0 + vec2(f.screen.z * 0.00008, 0.0);
+        let wnoise = detail_fbm(wuv) - 0.5;
+        let wperturb = vec3(wnoise * 0.15, 0.0, (detail_fbm(wuv + 7.0) - 0.5) * 0.15);
+        let wfade = 1.0 - smoothstep(3000.0, 12000.0, dist);
+        n = normalize(n + wperturb * wfade * wet);
+    }
 
     let ndl = max(dot(n, sun), 0.0);
     let sun_col = sun_color(sun);
@@ -222,7 +250,9 @@ fn ground_fs(in: GroundOut) -> @location(0) vec4<f32> {
     c += albedo * vec3(0.05, 0.06, 0.09) * moon_fill * night * mix(1.0, 0.08, f.look.w);
 
     let fog = 1.0 - exp(-dist / (f.look.y * mix(1.0, 1.7, f.look.w)));
-    c = mix(c, sky(-v), fog * 0.9);
+    // Chromatic haze: Rayleigh scattering shifts distant objects blue. Real haze is not neutral grey.
+    // A subtle blue lift (+0.06 in B) makes the ground feel like it recedes into depth.
+    c = mix(c, sky(-v) + vec3(0.0, 0.01, 0.06) * (1.0 - night), fog * 0.9);
     return vec4(tone(c), 1.0);
 }
 
