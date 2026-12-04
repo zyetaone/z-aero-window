@@ -42,8 +42,9 @@ It draws aero-3's ground with the same tiles, grids, sizes and flight:
   (clouds.ts boltTerm) and, past aero-3, the sky. Past aero-3 (off under `--look aero3`): an
   overcast or storm sky is a grey lid with the sun lost in it, and twilight warms the horizon toward
   the sun and deepens the sky overhead. The night's colour grade (darks blued, lights warmed)
-  applies in the post pass. The ground's night fill follows the moon as lighting.ts moonlightAt
-  does: a clear night's skyglow with no moon, up to four times that under a full, high one. It is
+  applies in the post pass. The night fill on the ground and the buildings follows the moon as
+  lighting.ts moonlightAt does: a clear night's skyglow with no moon, up to four times that under a
+  full, high one (trees and the wing keep their own constant night fill). It is
   a flat fill, not a light from the moon's side, and its strength is **not compared with an aero-3
   frame**: under `--look aero3` a bright, high moon visibly lifts the night ground over a moonless
   one (`AERO_SHOT_MOON=1` prints the moon a shot was taken under). Not built: thunder.
@@ -75,6 +76,9 @@ It draws aero-3's ground with the same tiles, grids, sizes and flight:
   the sky at a glance (Schlick) and a wide glint; the air is 1.7× clearer. The high cloud costs
   three noise lookups on every sky pixel: not measured on a Pi, so `rust`/`rustfull` numbers taken
   with it are not like-for-like with aero-3 (bench with `--look aero3` for that).
+- **Daylight contrast past aero-3 (off under `--look aero3`, and fading out with the night):** an
+  S-curve and a little saturation in the tone map (`CONTRAST`, `COLOUR` in shader.wgsl). Judged on
+  stills only; in hazy frames it also whitens the horizon. It is its own commit, to keep or revert.
 - **Cloud cards past aero-3 (off under `--look aero3`):** 1.6× the puffs, a lit crown over a
   shaded bluer base on each card, and the air's fade on far cards. The near cumulus ride a kilometre
   under the aircraft's own cruise height (aero-3 keeps them 1.3–2.5 km over the ground, 4 km down

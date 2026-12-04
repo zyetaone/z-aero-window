@@ -188,7 +188,8 @@ fn ground_fs(in: GroundOut) -> @location(0) vec4<f32> {
     // 140 of 255 about the middle, which the blend doubles: 2 * 140 / 255 * 0.12 = 0.13.
     // ponytail: two octaves of the shader's own noise, not aero-3's four from a texture; the finer
     // two are under a pixel from cruise. Each fades out as its cell nears two pixels (fwidth), which
-    // is what the texture's mips do, so it cannot shimmer and the far ring pays for it but shows none.
+    // is what the texture's mips do: no shimmer in stills, not yet seen in motion. The far ring pays
+    // for it but shows none.
     let grain_uv = in.world.xz * (8.0 / 350.0);
     let grain_px = max(fwidth(grain_uv).x, fwidth(grain_uv).y);
     let grain = (vnoise(grain_uv) - 0.5) * (1.0 - smoothstep(0.25, 0.5, grain_px))
@@ -350,8 +351,9 @@ fn building_fs(in: BuildingOut) -> @location(0) vec4<f32> {
     }
     var c = albedo * (max(dot(n, sun), 0.0) * sun_color(sun) * 1.5 * f.air.x + vec3(0.32, 0.38, 0.48) * 0.5 * mix(0.8, 1.0, f.air.x)) * occl * (1.0 - night);
     c += textureSample(rooms, wrap_samp, in.uv).rgb * f.look.z * mix(1.0, 2.5, f.look.w);
-    // Moonlight; the brighter city (look.w 1) keeps unlit ground and walls darker, as aero-1's dark void.
-    c += albedo * vec3(0.05, 0.06, 0.09) * 0.25 * night * mix(1.0, 0.35, f.look.w);
+    // Moonlight, the ground's share (up.w): aero-3's moon is one light on every mesh. The brighter
+    // city (look.w 1) keeps unlit ground and walls darker, as aero-1's dark void.
+    c += albedo * vec3(0.05, 0.06, 0.09) * f.up.w * night * mix(1.0, 0.35, f.look.w);
     let fog = 1.0 - exp(-dist / f.look.y);
     c = mix(c, sky(-to_eye / dist), fog * 0.9);
     return vec4(tone(c), 1.0);
