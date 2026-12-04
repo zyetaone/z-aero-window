@@ -197,10 +197,10 @@ fn ground_fs(in: GroundOut) -> @location(0) vec4<f32> {
     let detail = detail_fbm(detail_uv) - 0.5;
     let detail_fade = (1.0 - smoothstep(8000.0, 15000.0, length(in.world.xz - f.eye.xz))) * f.look.w;
     albedo = albedo * (1.0 + detail * 0.12 * detail_fade);
-    let lamp = textureSample(lights, samp, in.uv).r;
-    // Road glow: sodium on lit streets. The green channel carries the road mask (0..1), and the
-    // red channel the VIIRS radiance. Where both are nonzero, roads glow orange.
-    let road = textureSample(lights, samp, in.uv).g;
+    // Sample lights once: R = VIIRS radiance, G = road mask (baked by terrain.rs).
+    let lights_sample = textureSample(lights, samp, in.uv);
+    let lamp = lights_sample.r;
+    let road = lights_sample.g;
     let wet = textureSample(water, samp, in.uv).b;
     var n = normalize(in.normal);
     let to_eye = f.eye.xyz - in.world;
@@ -208,14 +208,12 @@ fn ground_fs(in: GroundOut) -> @location(0) vec4<f32> {
     let v = to_eye / dist;
 
     // Wind on water (aero-3 maps.ts): FBM-perturbed normal for glint variation, ~500 m cells,
-    // drifting slowly on the wall clock. The perturbation fades with distance (no jitter at cruise).
-    if wet > 0.5 {
-        let wuv = in.world.xz / 500.0 + vec2(f.screen.z * 0.00008, 0.0);
-        let wnoise = detail_fbm(wuv) - 0.5;
-        let wperturb = vec3(wnoise * 0.15, 0.0, (detail_fbm(wuv + 7.0) - 0.5) * 0.15);
-        let wfade = 1.0 - smoothstep(3000.0, 12000.0, dist);
-        n = normalize(n + wperturb * wfade * wet);
-    }
+    // drifting slowly on the wall clock. Branchless: the perturbation scales with wetness, so
+    // land pixels pay the ALU but skip the normalize (which costs more than the branch saved).
+    let wuv = in.world.xz / 500.0 + vec2(f.screen.z * 0.00008, 0.0);
+    let wperturb = vec3((detail_fbm(wuv) - 0.5) * 0.15, 0.0, (detail_fbm(wuv + 7.0) - 0.5) * 0.15);
+    let wfade = (1.0 - smoothstep(3000.0, 12000.0, dist)) * wet;
+    n = normalize(n + wperturb * wfade);
 
     let ndl = max(dot(n, sun), 0.0);
     let sun_col = sun_color(sun);
@@ -226,6 +224,10 @@ fn ground_fs(in: GroundOut) -> @location(0) vec4<f32> {
     let fres = (0.02 + 0.98 * pow(1.0 - max(dot(n, v), 0.0), 5.0)) * wet * f.look.w;
     c = mix(c, sky(reflect(-v, n)), fres * 0.8);
     c += sun_col * pow(max(dot(reflect(-sun, n), v), 0.0), 18.0) * wet * 0.35 * (1.0 - night) * f.look.w;
+    // Moon glint on water: a fainter reflection of the moon disc, silver-white. The moon's gain
+    // (f.moon.w) fades it out when the moon is below the horizon or new.
+    let moon_refl = pow(max(dot(reflect(-f.moon.xyz, n), v), 0.0), 80.0);
+    c += vec3(0.6, 0.65, 0.75) * moon_refl * wet * night * f.moon.w * 0.4;
     // Night: aero-3's nightGround (maps.ts), in the shader instead of baked at boot. Raw VIIRS
     // over a city is mid-bright almost everywhere, so the knee sits at 0.35..0.75: a faint
     // amber carpet (GLOW 0.12) and the real ground showing warm where a district is lit (REVEAL 0.3).
@@ -250,6 +252,10 @@ fn ground_fs(in: GroundOut) -> @location(0) vec4<f32> {
     c += albedo * vec3(0.05, 0.06, 0.09) * moon_fill * night * mix(1.0, 0.08, f.look.w);
 
     let fog = 1.0 - exp(-dist / (f.look.y * mix(1.0, 1.7, f.look.w)));
+    // Atmospheric perspective: real haze desaturates before it shifts blue (Rayleigh). Distant trees
+    // go grey-green, then blue-grey. This is what makes depth read as distance in paintings.
+    let fog_luma = dot(c, vec3(0.2126, 0.7152, 0.0722));
+    c = mix(c, vec3(fog_luma), fog * 0.35 * (1.0 - night));
     // Chromatic haze: Rayleigh scattering shifts distant objects blue. Real haze is not neutral grey.
     // A subtle blue lift (+0.06 in B) makes the ground feel like it recedes into depth.
     c = mix(c, sky(-v) + vec3(0.0, 0.01, 0.06) * (1.0 - night), fog * 0.9);
