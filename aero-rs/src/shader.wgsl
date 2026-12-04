@@ -576,6 +576,18 @@ fn label_ink(p: vec2<f32>, origin: bool) -> f32 {
     return f32((glyph(i32(code)) >> u32(c.y * 5 + c.x)) & 1u);
 }
 
+// The middle of a label's letters, in its pixels: the first to the last letter that is not a space.
+fn label_mid(origin: bool) -> f32 {
+    var lo = 15;
+    var hi = 0;
+    for (var i = 0; i < 16; i++) {
+        var code = f.label[i / 4][i % 4];
+        if origin { code = f.origin[i / 4][i % 4]; }
+        if code > 0.0 { lo = min(lo, i); hi = max(hi, i); }
+    }
+    return f32(lo + hi) * 3.0 + 2.5;
+}
+
 // Inside the heart curve (x^2 + y^2 - 1)^3 < x^2 y^3, y up, about 2.3 wide and 2 tall.
 fn heart_in(p: vec2<f32>) -> bool {
     let y = p.y + 0.2;
@@ -593,18 +605,24 @@ fn cabin_fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
         let grip = lip * (1.0 - smoothstep(60.0, 70.0, abs(pos.x - f.screen.x * 0.5)));
         var c = vec3(0.9, 0.9, 0.9) * rib * (1.0 - 0.2 * lip) * (1.0 - 0.3 * grip);
         // Where the wall is going, and the hour there, pressed into the blind once it is most of the way down.
-        let px = f.screen.y * 0.011;
-        let q = (pos.xy - vec2(f.screen.x * 0.5 - 48.0 * px, edge - f.screen.y * 0.56)) / px;
-        let unit = f.screen.y * 0.022;
-        let d = (pos.xy - vec2(f.screen.x * 0.5 - 2.9 * unit, edge - f.screen.y * 0.44)) / unit;
+        // One column on the pane's centre line, its middle at the blind's middle: the heart, the
+        // origin (small, faint), a chevron, the destination (the largest thing), the hour.
+        // Each name is centred on its own letters (label_mid), so an odd count sits true.
+        let cx = f.screen.x * 0.5;
+        let H = f.screen.y;
+        let px = H * 0.016;
+        let q = vec2((pos.x - cx) / px + label_mid(false), (pos.y - (edge - H * 0.47)) / px);
+        let unit = H * 0.028;
+        let d = (pos.xy - vec2(cx - 2.9 * unit, edge - H * 0.33)) / unit;
         let hh = i32(floor(f.ui.y)) % 24;
         let mm = i32(floor(fract(f.ui.y) * 60.0));
         var ink = label_ink(q, false);
         // Leaving one city for the next: the origin above, fainter, and a chevron down to the destination.
         let leaving = f.origin[0] + f.origin[1] + f.origin[2] + f.origin[3];
         if leaving.x + leaving.y + leaving.z + leaving.w > 0.0 {
-            ink += 0.5 * label_ink(q + vec2(0.0, 22.0), true);
-            let v = q - vec2(48.0, -8.0);
+            let opx = H * 0.009;
+            ink += 0.5 * label_ink(vec2((pos.x - cx) / opx + label_mid(true), (pos.y - (edge - H * 0.60)) / opx), true);
+            let v = (pos.xy - vec2(cx, edge - H * 0.525)) / opx;
             ink += 0.7 * step(abs(abs(v.x) - (3.0 - v.y)), 0.7) * step(0.0, v.y) * step(v.y, 3.0);
         }
         if d.x > -0.2 && d.x < 6.0 && d.y > -0.2 && d.y < 2.2 {
@@ -615,7 +633,7 @@ fn cabin_fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
         c *= 1.0 - 0.45 * min(ink, 1.0) * shown;
         // The airline's heart over the names: blue, red and yellow bands in a silver rim.
         // ponytail: drawn from a formula, an approximation; swap in the official artwork as a texture if the brand team minds.
-        let hp = (pos.xy - vec2(f.screen.x * 0.5, edge - f.screen.y * 0.9)) / (f.screen.y * 0.05) * vec2(0.85, -1.0);
+        let hp = (pos.xy - vec2(f.screen.x * 0.5, edge - f.screen.y * 0.72)) / (f.screen.y * 0.05) * vec2(0.85, -1.0);
         if heart_in(hp) {
             // Inside a silver rim: blue, red and yellow bands, leaning.
             let band = hp.x * 0.95 - hp.y * 0.4;
