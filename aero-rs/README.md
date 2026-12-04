@@ -116,10 +116,10 @@ It draws aero-3's ground with the same tiles, grids, sizes and flight:
 - **Filtering:** 4× MSAA, mipmaps, vsync, and anisotropic 4× on the imagery only, as aero-3's
   terrain.ts sets it (lights and water at 1×). The `RUN` line prints `aniso=1` if the GPU cannot.
 
-**It does not draw:** the ground's detail map, the cabin, or the Babylon atmosphere. **Its number is a ceiling, not a verdict.** `run.sh rust` and `run.sh aero3` turn
+**It does not draw:** the cabin, or the Babylon atmosphere. **Its number is a ceiling, not a verdict.** `run.sh rust` and `run.sh aero3` turn
 the same layers off (clouds and wing included); `run.sh rustfull` turns aero-rs's clouds on and pairs with
-`run.sh aero3ported`, which turns off only what aero-rs has not ported. aero-3 still draws its atmosphere, its ground detail and its post chain,
-which aero-rs does not. Both halves draw buildings, lamps, stars and the city haze.
+`run.sh aero3ported`, which turns off only what aero-rs has not ported. aero-3 still draws its atmosphere and its post chain,
+which aero-rs does not. Both halves draw buildings, lamps, stars, the city haze, the ground's detail map (aero-rs uses procedural FBM noise), and road glow.
 
 | file | reason to change |
 |---|---|
@@ -268,7 +268,8 @@ The plan, in order (each lands with its `run.sh aero3ported` switch dropped and 
 What is still missing today:
 
 - The wall-clock rotation (`destinationAt`) and the real-sun clock for a wall pane with nothing pushed.
-- The ground's detail map. Add it before reading a win as a verdict. Trees are built.
+- ~~The ground's detail map.~~ Built: procedural FBM noise breaks up the flat satellite imagery,
+  fading out past 15 km. Off under `--look aero3`.
 - **Building colours (past aero-3):** built (`--facades 0` for aero-3's white model; never under
   `--look aero3`). Inside the sharper imagery's square a roof takes the satellite's own colour
   for its plot, and the walls take it half mixed with one of five wall colours picked from the
@@ -282,7 +283,9 @@ What is still missing today:
   0.8 s. Unmeasured on a Pi: the load time, the 85 MB of texture, and the frame cost.
 - **Roads in the day ground:** built (maps.ts paintRoads; `--paint-roads 0` for the bare
   imagery). OSM roads are stroked into the near imagery at load, so they cost nothing per
-  frame. Not ported: the road mask's sodium glow in the night ground (nightGround's ROAD_GLOW).
+  frame. ~~Not ported: the road mask's sodium glow.~~ Built: a road mask is baked into the
+  lights texture's green channel; the shader reads it for ROAD_GLOW 0.35 sodium where the
+  VIIRS radiance is nonzero, broken by noise so a district's streets glow in patches.
 - Lightning in a storm deck, and the moon's light on the clouds (it is 0 until the moon lands;
   `run.sh aero3` has `moon=0` too). The clouds' sun and ambient are stand-ins for the
   atmosphere's, so their look is close, not tuned.

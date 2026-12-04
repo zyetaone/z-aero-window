@@ -184,6 +184,42 @@ fn sea_colour(img: &RgbaImage, g: Grid, h: &Heights) -> Option<[f64; 3]> {
 /// maps.ts ROAD_M: a road's painted width by OSM class, m.
 const ROAD_M: [(&str, f64); 6] = [("residential", 8.0), ("tertiary", 11.0), ("secondary", 15.0), ("primary", 20.0), ("trunk", 26.0), ("motorway", 32.0)];
 
+/// Create a road mask (0..255 coverage) at the lights texture's resolution. The mask goes into the
+/// green channel of the lights texture, where the shader reads it for sodium road glow.
+fn road_mask(g: Grid, roads: &[crate::lamps::Road], m_per_merc: f64, side: u32) -> Vec<u8> {
+    let (w, h) = (side as usize, side as usize);
+    let s = 2f64.powi(g.z as i32);
+    let px_per_merc = w as f64 / (g.span as f64 / s);
+    let (gx, gy) = (g.x0 as f64 / s, g.y0 as f64 / s);
+    let mut mask = vec![0u8; w * h];
+    for (cls, metres) in ROAD_M {
+        let wide = metres * px_per_merc / m_per_merc;
+        let half = wide.max(1.0) / 2.0;
+        for (coords, _) in roads.iter().filter(|(_, c)| c == cls) {
+            let pts: Vec<(f64, f64)> = coords.iter().map(|c| ((merc_x(c[0]) - gx) * px_per_merc, (merc_y(c[1]) - gy) * px_per_merc)).collect();
+            for seg in pts.windows(2) {
+                let ((x0, y0), (x1, y1)) = (seg[0], seg[1]);
+                let (dx, dy) = (x1 - x0, y1 - y0);
+                let len2 = (dx * dx + dy * dy).max(1e-12);
+                let r = half + 1.0;
+                let (ax, bx) = (((x0.min(x1) - r).floor().max(0.0)) as usize, ((x0.max(x1) + r).ceil().min(w as f64)) as usize);
+                let (ay, by) = (((y0.min(y1) - r).floor().max(0.0)) as usize, ((y0.max(y1) + r).ceil().min(h as f64)) as usize);
+                for py in ay..by {
+                    for px in ax..bx {
+                        let (cx, cy) = (px as f64 + 0.5 - x0, py as f64 + 0.5 - y0);
+                        let t = ((cx * dx + cy * dy) / len2).clamp(0.0, 1.0);
+                        let d = (cx - t * dx).hypot(cy - t * dy);
+                        let cov = ((half + 0.5 - d).clamp(0.0, 1.0) * 255.0) as u8;
+                        let m = &mut mask[py * w + px];
+                        *m = (*m).max(cov);
+                    }
+                }
+            }
+        }
+    }
+    mask
+}
+
 /// maps.ts paintRoads: OSM roads as asphalt lines in the near imagery, before it becomes a
 /// texture: the satellite's roads are smeared by resampling, these stay crisp. A road thinner
 /// than a pixel draws one pixel wide at partial alpha. Each class is one stroke (a coverage mask,
@@ -334,8 +370,16 @@ impl Ground {
             let side = c.span as f64 / 2048.0 * m_per_merc;
             g.close = Some((img, [((c.x0 as f64 / 2048.0 - mx0) * m_per_merc) as f32, ((c.y0 as f64 / 2048.0 - my0) * m_per_merc) as f32, (1.0 / side) as f32, 1.0]));
         }
-        let near_lights = mosaic(&dirs.lights, "png", near, 12, &[8], [0, 0, 0, 255], false);
+        let mut near_lights = mosaic(&dirs.lights, "png", near, 12, &[8], [0, 0, 0, 255], false);
         let far_lights = mosaic(&dirs.lights, "png", far, 8, &[8], [0, 0, 0, 255], false);
+        // Road glow mask (maps.ts ROAD_GLOW): bake the road mask into the green channel of the
+        // lights texture. The shader reads it for sodium glow on lit streets at night.
+        if !roads.is_empty() {
+            let mask = road_mask(near, roads, m_per_merc, near_lights.width());
+            for (p, &m) in near_lights.pixels_mut().zip(&mask) {
+                p.0[1] = m; // green channel = road mask
+            }
+        }
         g.near = g.patch(near, 256, false, near_img, near_lights);
         g.far = g.patch(far, 160, true, far_img, far_lights);
         g

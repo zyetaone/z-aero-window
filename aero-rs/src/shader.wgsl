@@ -69,6 +69,12 @@ fn vnoise(p: vec2<f32>) -> f32 {
     return mix(mix(hash2(i), hash2(i + vec2(1.0, 0.0)), u.x), mix(hash2(i + vec2(0.0, 1.0)), hash2(i + vec2(1.0, 1.0)), u.x), u.y);
 }
 
+// Detail map: FBM noise to break up the ground's flat satellite imagery. aero-3's detailMap uses
+// a 350 m repeat with diffuseBlendLevel 0.12. ponytail: procedural, no texture load.
+fn detail_fbm(p: vec2<f32>) -> f32 {
+    return vnoise(p) * 0.55 + vnoise(p * 2.3 + 7.0) * 0.3 + vnoise(p * 5.1 + 3.0) * 0.15;
+}
+
 // Past aero-3 (off under --look aero3): a sheet of high cloud drawn in the sky itself, no cards.
 // The day's weather deals its amount (ui.w, the cirrus tier's cover) and its kind from the seed
 // (sky.x is unused by it; the pattern's offset rides in ui.w's fraction): long wind-combed streaks
@@ -167,7 +173,16 @@ fn ground_fs(in: GroundOut) -> @location(0) vec4<f32> {
     if ck > 0.0 {
         albedo = mix(albedo, textureSampleGrad(close_img, aniso, cu, cdx, cdy).rgb, ck);
     }
+    // Detail map: FBM noise breaks up the flat satellite imagery. aero-3's 350 m repeat, 0.12 blend.
+    // Fades out past 15 km where the grid would read as artificial; off under --look aero3.
+    let detail_uv = in.world.xz / 350.0;
+    let detail = detail_fbm(detail_uv) - 0.5;
+    let detail_fade = (1.0 - smoothstep(8000.0, 15000.0, length(in.world.xz - f.eye.xz))) * f.look.w;
+    albedo = albedo * (1.0 + detail * 0.12 * detail_fade);
     let lamp = textureSample(lights, samp, in.uv).r;
+    // Road glow: sodium on lit streets. The green channel carries the road mask (0..1), and the
+    // red channel the VIIRS radiance. Where both are nonzero, roads glow orange.
+    let road = textureSample(lights, samp, in.uv).g;
     let wet = textureSample(water, samp, in.uv).b;
     let n = normalize(in.normal);
     let to_eye = f.eye.xyz - in.world;
@@ -188,10 +203,13 @@ fn ground_fs(in: GroundOut) -> @location(0) vec4<f32> {
     // amber carpet (GLOW 0.12) and the real ground showing warm where a district is lit (REVEAL 0.3).
     // nightGround sums canvas bytes (display space) and Babylon decodes the emissive texture from
     // sRGB, so the sum is built in display space and decoded here; linear, it lit every field.
-    // ponytail: no ROAD_GLOW term (aero-rs has no road mask on the ground); lamps carry the roads.
     let k = smoothstep(0.35, 0.75, lamp) * (0.25 + 0.6 * lamp * lamp) * 0.12;
     let lit = smoothstep(0.3, 0.8, lamp) * 0.3;
-    let disp = vec3(1.0, 150.0 / 255.0, 60.0 / 255.0) * k + pow(albedo, vec3(1.0 / 2.2)) * vec3(1.0, 0.8, 0.6) * lit;
+    // Road glow (maps.ts ROAD_GLOW 0.35): sodium on the asphalt of a lit district's streets,
+    // broken by ~430 m noise so a district's streets glow in patches the way sodium pools do.
+    let road_noise = smoothstep(0.3, 0.65, vnoise(in.world.xz / 430.0 * 12.0));
+    let r = road * smoothstep(0.3, 0.6, lamp) * road_noise * 0.35;
+    let disp = vec3(1.0, 150.0 / 255.0, 60.0 / 255.0) * k + vec3(1.0, 165.0 / 255.0, 70.0 / 255.0) * r + pow(albedo, vec3(1.0 / 2.2)) * vec3(1.0, 0.8, 0.6) * lit;
     // The brighter city (look.w 1) keeps 0.12 of it: VIIRS is ~600 m a pixel and reads 0.9+ over
     // the whole near patch, fields too, so no knee can find the districts; the lamps and lit rooms
     // carry the city instead (aero-1's lesson: soft VIIRS lit whole districts as one amber soak).
