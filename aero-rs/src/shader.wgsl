@@ -214,9 +214,12 @@ fn ground_fs(in: GroundOut) -> @location(0) vec4<f32> {
     // the whole near patch, fields too, so no knee can find the districts; the lamps and lit rooms
     // carry the city instead (aero-1's lesson: soft VIIRS lit whole districts as one amber soak).
     c += pow(min(disp, vec3(1.0)), vec3(2.2)) * f.look.z * mix(1.0, 0.06, f.look.w);
-    // Moonlight; the brighter city (look.w 1) keeps unlit ground and walls darker, as aero-1's dark void.
+    // Moonlight (lighting.ts moonlightAt): 0.4 at peak, fading to zero as the moon sets. The ground
+    // lights up under a high moon; below the horizon, no fill. aero-3's constant 0.25 becomes a
+    // moon-altitude curve: smoothstep from -5° to +30° scaled by 0.4.
+    let moon_fill = smoothstep(-0.087, 0.5, f.moon.y) * 0.4;
     // The brighter city keeps a fifth of the moonlight: night is the lamps, not a dusk-lit ground.
-    c += albedo * vec3(0.05, 0.06, 0.09) * 0.25 * night * mix(1.0, 0.08, f.look.w);
+    c += albedo * vec3(0.05, 0.06, 0.09) * moon_fill * night * mix(1.0, 0.08, f.look.w);
 
     let fog = 1.0 - exp(-dist / (f.look.y * mix(1.0, 1.7, f.look.w)));
     c = mix(c, sky(-v), fog * 0.9);

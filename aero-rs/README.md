@@ -41,8 +41,9 @@ It draws aero-3's ground with the same tiles, grids, sizes and flight:
   storm day is flight/storm.ts strikeAt, pinned: it lights the cloud cards around the strike
   (clouds.ts boltTerm) and, past aero-3, the sky. Past aero-3 (off under `--look aero3`): an
   overcast or storm sky is a grey lid with the sun lost in it, and twilight warms the horizon toward
-  the sun and deepens the sky overhead. Not built: thunder, the moon's light on the ground (the
-  ground's night fill is still a constant), a night colour grade.
+  the sun and deepens the sky overhead. The night's colour grade (darks blued, lights warmed)
+  applies in the post pass. The ground's moonlight fill varies with the moon's altitude (lighting.ts
+  moonlightAt, 0.4 at peak). Not built: thunder.
 - **Manoeuvres (past aero-3; off under `--look aero3`, `--ride 0` or a pinned `--alt`):** over each
   visit the aircraft descends about 2 km through the near cloud layer and climbs back above it, nose
   following the climb (to about 6°), and now and then rolls into a held bank of up to 15°, which tips
