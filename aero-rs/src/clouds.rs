@@ -120,7 +120,8 @@ impl Clouds {
     /// createClouds: `center` the pin (scene m), `deck_m` the cloud base (m above sea level),
     /// `cover` aero-3's `?clouds=`, `ground_at` the curved ground (terrain.groundAt).
     /// `under` (past aero-3; None is aero-3's deck): the aircraft's cruise height, m above sea level.
-    /// The near cumulus then ride a kilometre under it, twice as many and more solid, so they pass
+    /// The near cumulus then ride one to four kilometres under it (a kilometre under put them all
+    /// edge-on along the horizon: nothing over the ground), twice as many and more solid, so they pass
     /// at and below the window at any altitude instead of lying 4 km down as specks.
     pub fn new(w: &Weather, center: (f64, f64), deck_m: f64, cover: f64, under: Option<f64>, ground_at: impl Fn(f64, f64) -> f64) -> Clouds {
         let mut rng = Rng::new(w.seed);
@@ -131,11 +132,14 @@ impl Clouds {
             let tier_cover = w.cover[COVER_OF[tier]];
             let near = under.filter(|_| tier == 0);
             for _ in 0..js_round(t.count * cover * tier_cover * if near.is_some() { 2.0 } else { 1.0 }) as usize {
-                let (ox, oz) = spot(&mut rng, w, &clumps, tier, t.r0, t.rs);
+                // Past aero-3: the near cumulus lie all round the pin, not in the day's few clumps. Measured
+                // over Hyderabad on a Clumps day: no near puff within 15 km of the eye, the nearest at 28 km.
+                let (ox, oz) = spot(&mut rng, w, &clumps, tier, t.r0, t.rs, if near.is_some() { 2.0 * PI } else { 0.5 });
                 let (cx, cz) = (center.0 + ox, center.1 + oz);
                 let jitter = rng.next() - 0.5;
-                let cy = near.map_or(deck_m + t.lift + jitter * 400.0, |y| (y - 1_000.0 + jitter * 1_400.0).max(deck_m));
-                let base = (t.s0 + rng.next().powi(2) * t.ss * 1.3) * if tier < TIERS.len() - 1 { w.size } else { 1.0 };
+                let cy = near.map_or(deck_m + t.lift + jitter * 400.0, |y| (y - 2_500.0 + jitter * 3_000.0).max(deck_m));
+                let base = (t.s0 + rng.next().powi(2) * t.ss * 1.3) * if tier < TIERS.len() - 1 { w.size } else { 1.0 }
+                    * if near.is_some() { 1.5 } else { 1.0 }; // past aero-3: seen from above, the near puffs read small
                 let n = if rng.next() < t.lonely { 1 } else { t.n0 + (rng.next() * t.ns as f64).floor() as u32 };
                 let heap = if tier == 0 { w.build } else { 0.0 };
                 let tone = 1.0 - w.grey * (0.15 + 0.3 * rng.next()) - 0.08 * rng.next();
@@ -156,7 +160,7 @@ impl Clouds {
                         x,
                         z,
                         y,
-                        alpha: 0.26 + rng.next() * 0.28 + if near.is_some() { 0.25 } else { 0.0 },
+                        alpha: 0.26 + rng.next() * 0.28 + if near.is_some() { 0.45 } else { 0.0 },
                         shade: (0.84 + 0.14 * lift) * tone,
                         normal: normalize([x - cx, y - cy, z - cz]),
                         wrap: t.r0 + t.rs + t.s0 + t.ss,
@@ -235,7 +239,7 @@ impl Clouds {
 }
 
 /// A cluster's offset from the centre, by today's layout (only the near and mid tiers take it).
-fn spot(rng: &mut Rng, w: &Weather, clumps: &[f64], tier: usize, r0: f64, rs: f64) -> (f64, f64) {
+fn spot(rng: &mut Rng, w: &Weather, clumps: &[f64], tier: usize, r0: f64, rs: f64, fan: f64) -> (f64, f64) {
     let layout = if tier < 2 { w.layout } else { Layout::Scatter };
     let (wx, wz) = (w.wind_dir.cos(), w.wind_dir.sin());
     if layout == Layout::Streets {
@@ -246,7 +250,7 @@ fn spot(rng: &mut Rng, w: &Weather, clumps: &[f64], tier: usize, r0: f64, rs: f6
     }
     let a = match layout {
         Layout::Front => w.wind_dir + PI / 2.0 + (rng.next() - 0.5) * 1.4,
-        Layout::Clumps => clumps[(rng.next() * clumps.len() as f64).floor() as usize] + (rng.next() - 0.5) * 0.5,
+        Layout::Clumps => clumps[(rng.next() * clumps.len() as f64).floor() as usize] + (rng.next() - 0.5) * fan,
         _ => rng.next() * PI * 2.0,
     };
     let d = r0 + rng.next().sqrt() * rs;
