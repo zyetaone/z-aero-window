@@ -2,10 +2,10 @@
 //! pane polls `{origin}/api/wall` every 5 s, and a new version changes over on its `applyAt`
 //! second, so three panes switch together without talking frame by frame.
 //!
-//! Used: place, weather, clock, alt, the street/building/far/haze gains and mode (blind and
-//! standby both draw black: aero-rs has no blind yet), the audio playlist and its volume. Checked
-//! but ignored: scale, glow (no bloom) and the video clip. A push with any field out of range is ignored whole, as
-//! parsePush drops it. LAN only: plain http, no TLS, no redirects.
+//! Used: place, weather, clock, alt, the street/building/far/haze/glow gains, mode, the audio
+//! playlist and its volume. Read but not honoured: scale (no render scale here) and the video clip
+//! (no decoder); `Wall::unmet` names them so the pane can say so. A push with any field out of
+//! range is ignored whole, as parsePush drops it. LAN only: plain http, no TLS, no redirects.
 
 use serde_json::Value;
 use std::io::{Read, Write};
@@ -32,6 +32,11 @@ pub struct Wall {
     pub building: Option<f64>,
     pub far: Option<f64>,
     pub haze: Option<f64>,
+    /// The night glow's strength, 0..1 (main.ts GLOW 0.35 when null).
+    pub glow: Option<f64>,
+    /// Render scale 1..3 and the video clip: aero-rs honours neither (see `unmet`).
+    pub scale: Option<f64>,
+    pub video: Option<String>,
     /// "blind" or "standby": nothing drawn.
     pub mode: Option<String>,
     /// The operator's playlist (media ids under {origin}/media/) and the cabin's volume, 0..1.
@@ -49,13 +54,13 @@ fn num(v: Option<&Value>, min: f64, max: f64) -> Result<Option<f64>, ()> {
 }
 
 /// wall.ts MEDIA_ID: /^[A-Za-z0-9][A-Za-z0-9._%-]{0,63}$/, or null.
-fn media_id(v: Option<&Value>) -> Result<(), ()> {
+fn media_id(v: Option<&Value>) -> Result<Option<String>, ()> {
     match v {
-        None | Some(Value::Null) => Ok(()),
+        None | Some(Value::Null) => Ok(None),
         Some(Value::String(s)) => {
             let b = s.as_bytes();
             let ok = (1..=64).contains(&b.len()) && b[0].is_ascii_alphanumeric() && b.iter().all(|c| c.is_ascii_alphanumeric() || b"._%-".contains(c));
-            ok.then_some(()).ok_or(())
+            ok.then(|| Some(s.clone())).ok_or(())
         }
         _ => Err(()),
     }
@@ -89,14 +94,11 @@ pub fn parse(body: &str) -> Option<Wall> {
     let audio = match media.and_then(|m| m.get("audio")) {
         None | Some(Value::Null) => vec![],
         Some(Value::Array(a)) if a.len() <= 8 => {
-            a.iter().try_for_each(|t| if t.is_null() { Err(()) } else { media_id(Some(t)) }).ok()?;
+            a.iter().try_for_each(|t| if t.is_null() { Err(()) } else { media_id(Some(t)).map(drop) }).ok()?;
             a.iter().filter_map(|t| t.as_str().map(String::from)).collect()
         }
         _ => return None,
     };
-    media_id(media.and_then(|m| m.get("video"))).ok()?;
-    num(f("scale"), 1.0, 3.0).ok()?;
-    num(g("glow"), 0.0, 1.0).ok()?;
     Some(Wall {
         version: f("version")?.as_f64().filter(|x| x.is_finite())?,
         apply_at: f("applyAt")?.as_f64().filter(|x| x.is_finite())?,
@@ -108,10 +110,28 @@ pub fn parse(body: &str) -> Option<Wall> {
         building: num(g("building"), 0.0, 2.0).ok()?,
         far: num(g("far"), 0.0, 2.0).ok()?,
         haze: num(g("haze"), 0.0, 1.0).ok()?,
+        glow: num(g("glow"), 0.0, 1.0).ok()?,
+        scale: num(f("scale"), 1.0, 3.0).ok()?,
+        video: media_id(media.and_then(|m| m.get("video"))).ok()?,
         mode: name(f("mode"), |s| s == "blind" || s == "standby").ok()?,
         audio,
         volume: num(g("volume"), 0.0, 1.0).ok()?,
     })
+}
+
+impl Wall {
+    /// What this push asks for that aero-rs cannot do: the pane reports it, so a dropped field is
+    /// never silent. A scale of 1 asks for nothing.
+    pub fn unmet(&self) -> Vec<&'static str> {
+        let mut v = vec![];
+        if self.scale.is_some_and(|s| s != 1.0) {
+            v.push("scale");
+        }
+        if self.video.is_some() {
+            v.push("video");
+        }
+        v
+    }
 }
 
 /// GET {origin}/api/wall over plain HTTP/1.0, 2 s to connect and per read. None on any failure.
@@ -171,6 +191,10 @@ mod tests {
             "gains":{"street":1.5,"building":null,"far":0,"haze":0.3,"glow":0.5,"volume":0.6},"media":{"audio":["a.mp3"],"video":null},"mode":null}"#)
         .unwrap();
         assert_eq!((w.place.as_deref(), w.weather.as_deref(), w.clock, w.street, w.building, w.far, w.haze), (Some("dubai"), Some("storm"), Some(17.6), Some(1.5), None, Some(0.0), Some(0.3)));
+        assert_eq!((w.glow, w.scale, w.video.as_deref(), w.unmet()), (Some(0.5), Some(2.0), None, vec!["scale"]));
+        let v = parse(r#"{"version":4,"applyAt":0,"scale":1,"media":{"audio":[],"video":"clip.mp4"}}"#).unwrap();
+        assert_eq!((v.glow, v.unmet()), (None, vec!["video"]), "a scale of 1 asks for nothing; a clip does");
+        assert!(parse(r#"{"version":1,"applyAt":0}"#).unwrap().unmet().is_empty());
         // A wall stored before gains and media existed still parses (main.ts's `?.`).
         assert_eq!(parse(r#"{"version":1,"applyAt":0}"#).unwrap().place, None);
         // Any field out of range drops the whole push, as parsePush does.
@@ -183,6 +207,8 @@ mod tests {
             r#"{"version":1,"applyAt":0,"gains":{"street":3}}"#,
             r#"{"version":1,"applyAt":0,"gains":[]}"#,
             r#"{"version":1,"applyAt":0,"media":{"audio":["../etc"]}}"#,
+            r#"{"version":1,"applyAt":0,"gains":{"glow":1.5}}"#,
+            r#"{"version":1,"applyAt":0,"media":{"video":"../x.mp4"}}"#,
             r#"{"version":1,"applyAt":0,"mode":"party"}"#,
             r#"{"applyAt":0}"#,
             r#"[1]"#,

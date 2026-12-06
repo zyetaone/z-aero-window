@@ -23,7 +23,7 @@ It draws aero-3's ground with the same tiles, grids, sizes and flight:
   over the sea floor painted out, the far ring's water pulled 0.85 of the way to it.
 - **Weather light and rain:** weather.ts `sun` scales the sunlight per regime (1.05 clear to 0.55
   storm) and greys the shade; `rain` (a shower 0.4, overcast and storm 1) draws beads streaking aft
-  on the glass in the cabin overlay (aero-3 draws DOM beads). No rain sound, no lightning.
+  on the glass in the cabin overlay (aero-3 draws DOM beads). No rain sound.
 - **Blind and glass:** a wall's change (a push, or the slot's rollover) happens under the blind, as
   main.ts: it comes down 2 s ahead of the second, the scenes swap behind it, it lifts. The blind is
   white, and once most of the way down it carries where the wall is going and the solar hour there
@@ -274,8 +274,9 @@ The plan, in order (each lands with its `run.sh aero3ported` switch dropped and 
   At night the scene is drawn to a texture, its bright parts are shrunk to a quarter and blurred
   (three small passes), and one full-screen pass adds the glow and a blue-shadow, warm-light
   grade. By day and on a blank wall none of it runs: the frame is byte-identical to before
-  (checked with `cmp` on a day shot). Not benched: the cost at night on a Pi is unmeasured, and
-  the wall's `glow` gain does not drive it yet. ponytail: the vignette is still its own
+  (checked with `cmp` on a day shot). Not benched: the cost at night on a Pi is unmeasured.
+  The wall's `glow` gain (0..1, aero-3's 0.35 with nothing pushed) scales the glow, as does
+  `--glow` on a lone pane; at 0.35 the frame is byte-identical to before the gain existed. ponytail: the vignette is still its own
   full-screen draw; fold it into the compose if the Pi minds.
 - **E. Past aero-3 (flags, off by default):** off-axis pane frusta, water glint, and the like.
 
@@ -285,7 +286,9 @@ sun and moon, lightning in a storm deck (`weather::strike_at`) and the moon's li
 
 What is still missing today:
 
-- From a wall push: `scale` and the video clip (`wall.rs` reads and drops them). No thunder.
+- From a wall push: `scale` and the video clip. The pane cannot do either, and says so: on
+  stderr and as its last error on `/admin` (`wall.rs` `unmet`). The post to `/api/error` was
+  not tried against a real aero-3 server. No thunder.
 - On a lone pane: aero-3's HUD and the 15 s hold for the admin QR code.
 - Operations: nothing sheds on heat, no deploy unit, no fleet heartbeat (see `PROPOSAL.md`).
 - The clouds' sun and ambient are stand-ins for the atmosphere's, so their look is close, not tuned.
@@ -308,7 +311,7 @@ Notes on what is built:
   near patch is 38 m), with the sea and the roads painted in. The ground's shader uses it inside
   that square, faded at the rim, and fetches it only there. The load time is not stated: the
   last timing (2026-12-07) ran on a Mac under heavy load from other work and read 3 to 6 s in
-  every look, so it could not split this cost from the rest. Unmeasured on a Pi: the load time,
+  the default look; the other looks were not timed (the flags did not reach the runs). Unmeasured on a Pi: the load time,
   the 85 MB of texture, and the frame cost.
 - **Roads in the day ground:** built (maps.ts paintRoads; `--paint-roads 0` for the bare
   imagery). OSM roads are stroked into the near imagery at load, so they cost nothing per

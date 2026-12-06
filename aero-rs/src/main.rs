@@ -65,6 +65,8 @@ struct Args {
     /// The Lights mix (main.ts `mix`): street, building and far lamp groups, and the haze sheet's gain.
     groups: [f64; 3],
     haze_mix: f64,
+    /// The night glow's strength (main.ts GLOW 0.35, or the wall's glow gain 0..1).
+    glow: f64,
     /// A wall in blind or standby mode: nothing drawn.
     blank: bool,
     /// --look aero3: aero-3's night exactly (for like-for-like shots); default is the brighter city.
@@ -128,6 +130,7 @@ fn args() -> Args {
         wall: get("--wall"),
         groups: [1.0; 3],
         haze_mix: 0.12,
+        glow: num("--glow").unwrap_or(GLOW).clamp(0.0, 1.0),
         blank: false,
         blind_mode: false,
         aero3_look: get("--look").as_deref() == Some("aero3"),
@@ -162,6 +165,7 @@ impl Args {
             alt: w.alt.or(self.alt),
             groups: [w.street.unwrap_or(1.0), w.building.unwrap_or(1.0), w.far.unwrap_or(1.0)],
             haze_mix: w.haze.unwrap_or(0.12),
+            glow: w.glow.unwrap_or(GLOW),
             blank: w.mode.is_some(),
             blind_mode: w.mode.as_deref() == Some("blind"),
             tracks: w.audio.clone(),
@@ -246,6 +250,7 @@ struct Scene {
     yaw: f64,
     groups: [f64; 3],
     haze_mix: f64,
+    glow: f64,
     blank: bool,
     aero3_look: bool,
     ride: bool,
@@ -352,6 +357,7 @@ impl Scene {
             yaw: a.yaw,
             groups: a.groups,
             haze_mix: a.haze_mix,
+            glow: a.glow,
             blank: a.blank,
             aero3_look: a.aero3_look,
             ride: a.ride,
@@ -454,7 +460,7 @@ impl Scene {
             // z: the night ground's and windows' emissive, lighting.ts emissive/carpet: it follows
             // dark (the sun's elevation, -8..2 deg) as aero-3's does, not the sky's night.
             look: [1.6, 60_000.0, 0.45 * self.dark() as f32, if self.aero3_look { 0.0 } else { 1.0 }],
-            right: right.extend(0.0).to_array(),
+            right: right.extend((self.glow / GLOW) as f32).to_array(),
             up: cam_up.extend(moon_share as f32).to_array(),
             screen: [w as f32, h as f32, sec.rem_euclid(86_400.0) as f32, self.lamp_gain()],
             sky: [self.lat as f32, self.lst as f32, self.stars_gain(), self.haze_gain()],
@@ -1431,6 +1437,10 @@ impl App {
             self.sound = None;
             self.sound = sound_for(&a);
             eprintln!("aero-rs: wall v{} ({}) due in {:.1}s", w.version, a.place, due - unix_now());
+            // Never drop a field silently: say it here and on /admin, where a pane's last error shows.
+            if let Some(o) = &self.args.wall {
+                report_unmet(&w, o);
+            }
             self.next_place = Some(a.place.clone());
             self.next = Some((due, std::thread::spawn(move || Scene::load(&a))));
         }
@@ -1638,6 +1648,21 @@ fn sound_for(a: &Args) -> Option<audio::Sound> {
 
 /// The slot's next visit starts building this long before its second.
 const ROLLOVER_LEAD_SEC: f64 = 45.0;
+/// main.ts GLOW: the night glow's strength with nothing pushed. The compose's 0.9 is tuned at this.
+const GLOW: f64 = 0.35;
+
+/// A push that asks for what this pane cannot do (wall.rs unmet) is never dropped silently: it is
+/// said here and as the pane's last error, which /admin shows.
+fn report_unmet(w: &wall::Wall, origin: &str) {
+    let unmet = w.unmet();
+    if unmet.is_empty() {
+        return;
+    }
+    let note = format!("aero-rs: wall v{} asks for {}, which this pane cannot do", w.version, unmet.join(" and "));
+    eprintln!("{note}");
+    let o = origin.to_string();
+    std::thread::spawn(move || wall::post(&o, "/api/error", &note));
+}
 
 /// What aero-3's page tells the kiosk server on its own machine (ops/kiosk.ts): the frame rate every
 /// 30 s (a hung renderer reports 0), and a panic's message as the pane's last error. health-check.sh
@@ -1671,6 +1696,9 @@ fn main() {
         Some(origin) => {
             let boot = wall::fetch(&origin);
             eprintln!("aero-rs: wall {origin}: {}", boot.as_ref().map_or("unreachable, flying the flags".into(), |w| format!("v{}", w.version)));
+            if let Some(w) = &boot {
+                report_unmet(w, &origin);
+            }
             let run = a.plan(boot.as_ref(), unix_now());
             (run, Some(wall::follow(origin, boot.as_ref().map_or(0.0, |w| w.version))), boot)
         }

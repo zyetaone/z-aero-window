@@ -7,7 +7,7 @@ struct Frame {
     eye: vec4<f32>,      // w 1: each building takes a wall and roof colour (0: aero-3's white model, --facades 0)
     sun: vec4<f32>,      // xyz direction, w = night 0..1
     look: vec4<f32>,     // x exposure, y fog distance m, z night ground and windows' emissive (x dark), w 1 for the brighter city (0: --look aero3)
-    right: vec4<f32>,    // the camera's right and up, world space
+    right: vec4<f32>,    // the camera's right and up, world space; right.w the night glow's gain (1 at aero-3's 0.35)
     up: vec4<f32>,       // w the moon's share of the night's light on the ground, 0.25 (none) .. 1 (full, high)
     screen: vec4<f32>,   // x, y size px, z wall-clock s of the day, w lamp gain
     sky: vec4<f32>,      // x latitude rad, y local sidereal rad, z stars' gain, w haze gain
@@ -736,7 +736,7 @@ fn compose_fs(in: SkyOut) -> @location(0) vec4<f32> {
     let uv = post_uv(in.ndc);
     // Both fade in with the night, so nothing pops when the pass switches on at dusk.
     let k = smoothstep(0.02, 0.4, f.sun.w);
-    var c = textureSampleLevel(imagery, samp, uv, 0.0).rgb + textureSampleLevel(lights, samp, uv, 0.0).rgb * 0.9 * k;
+    var c = textureSampleLevel(imagery, samp, uv, 0.0).rgb + textureSampleLevel(lights, samp, uv, 0.0).rgb * 0.9 * k * f.right.w;
     // The night's grade: the dark goes a little blue, the lights a little warm.
     let l = dot(c, vec3(0.2126, 0.7152, 0.0722));
     c *= mix(vec3(1.0), mix(vec3(0.85, 0.96, 1.15), vec3(1.06, 1.0, 0.92), smoothstep(0.0, 0.4, l)), 0.6 * k);
