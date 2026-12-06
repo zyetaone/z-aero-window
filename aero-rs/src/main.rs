@@ -270,7 +270,7 @@ impl Scene {
         let t = Instant::now();
         let dirs = terrain::Dirs::from_env();
         let roads = lamps::read_roads(&dirs.roads.join(format!("{}.geojson", a.place))).unwrap_or_default();
-        let ground = terrain::Ground::load(&dirs, lat, lon, if a.paint_roads { &roads } else { &[] }, a.sharp && !a.aero3_look);
+        let ground = terrain::Ground::load(&dirs, lat, lon, if a.paint_roads { &roads } else { &[] }, a.sharp && !a.aero3_look, !a.aero3_look);
         eprintln!("aero-rs: {} ground loaded in {:.1}s", a.place, t.elapsed().as_secs_f64());
         // main.ts: the sky's moment is now, or today at the pinned solar hour.
         let clock = if a.live { ephemeris::solar_hour(a.sec * 1000.0, lon) } else { a.clock };

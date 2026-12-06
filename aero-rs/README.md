@@ -279,9 +279,19 @@ The plan, in order (each lands with its `run.sh aero3ported` switch dropped and 
   full-screen draw; fold it into the compose if the Pi minds.
 - **E. Past aero-3 (flags, off by default):** off-axis pane frusta, water glint, and the like.
 
+Built since this list was first written (checked against the code 2026-12-07): the wall-clock
+rotation (`flight::destination_at`), the real-sun clock (`ephemeris::solar_hour`), the ephemeris
+sun and moon, lightning in a storm deck (`weather::strike_at`) and the moon's light on the clouds.
+
 What is still missing today:
 
-- The wall-clock rotation (`destinationAt`) and the real-sun clock for a wall pane with nothing pushed.
+- From a wall push: `scale` and the video clip (`wall.rs` reads and drops them). No thunder.
+- On a lone pane: aero-3's HUD and the 15 s hold for the admin QR code.
+- Operations: nothing sheds on heat, no deploy unit, no fleet heartbeat (see `PROPOSAL.md`).
+- The clouds' sun and ambient are stand-ins for the atmosphere's, so their look is close, not tuned.
+
+Notes on what is built:
+
 - **The ground's detail map:** built, as aero-3's (maps.ts groundDetail at terrain.ts's blend):
   grain in cells of 44 m and 22 m, each fading out as it nears two pixels, as the texture's mips
   do. On in both looks. From cruise it is barely there, as aero-3's is (a few levels of 255 against
@@ -296,15 +306,13 @@ What is still missing today:
 - **Sharper ground (past aero-3):** built (`--sharp 0` turns it off; never under `--look aero3`).
   One 4096 px image of zoom-13 imagery, about 78 km square around the pin at 19 m a pixel (the
   near patch is 38 m), with the sea and the roads painted in. The ground's shader uses it inside
-  that square, faded at the rim, and fetches it only there. Mac: the scene loads in 2.3 s, not
-  0.8 s. Unmeasured on a Pi: the load time, the 85 MB of texture, and the frame cost.
+  that square, faded at the rim, and fetches it only there. The load time is not stated: the
+  last timing (2026-12-07) ran on a Mac under heavy load from other work and read 3 to 6 s in
+  every look, so it could not split this cost from the rest. Unmeasured on a Pi: the load time,
+  the 85 MB of texture, and the frame cost.
 - **Roads in the day ground:** built (maps.ts paintRoads; `--paint-roads 0` for the bare
   imagery). OSM roads are stroked into the near imagery at load, so they cost nothing per
   frame. The road mask's sodium glow (nightGround's ROAD_GLOW) is built: the same strokes in
   white are the near lights texture's alpha, 0 wherever no road runs, so the far ring and
   `--paint-roads 0` glow nowhere; the shader adds the sodium where NASA's radiance is lit, in
   patches of about 430 m. The patches' noise is the shader's, not maps.ts noise2: not pinned.
-- Lightning in a storm deck, and the moon's light on the clouds (it is 0 until the moon lands;
-  `run.sh aero3` has `moon=0` too). The clouds' sun and ambient are stand-ins for the
-  atmosphere's, so their look is close, not tuned.
-- Ephemeris sun and moon. The sun follows a plain arc from `--clock`.

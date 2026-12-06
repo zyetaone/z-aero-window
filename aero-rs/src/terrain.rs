@@ -242,7 +242,7 @@ fn paint_roads(img: &mut RgbaImage, g: Grid, roads: &[crate::lamps::Road], m_per
 /// the ground shader reads for nightGround's sodium on lit streets. Alpha is 0 wherever no road
 /// runs, so a patch with no roads (the far ring, --paint-roads 0) glows nowhere. The lights' red
 /// stays NASA's: the haze dome and the far towns read it on the CPU.
-fn road_alpha(lights: &mut RgbaImage, g: Grid, roads: &[crate::lamps::Road], m_per_merc: f64) {
+fn road_alpha(lights: &mut RgbaImage, g: Grid, roads: &[crate::lamps::Road], m_per_merc: f64, density: bool) {
     // Green is the street density below (0 without roads); red stays NASA's radiance.
     lights.pixels_mut().for_each(|p| (p.0[1], p.0[3]) = (0, 0));
     if roads.is_empty() {
@@ -255,6 +255,9 @@ fn road_alpha(lights: &mut RgbaImage, g: Grid, roads: &[crate::lamps::Road], m_p
             p.0[3] = ((src + dst * (1.0 - src)) * 255.0).round() as u8;
         }
     });
+    if !density {
+        return; // --look aero3: the shader never reads green there, so the bench look does not pay for the blur
+    }
     // Past aero-3: street density in green, the mask blurred over about 250 m and scaled up, so a
     // district of lit streets is a soft patch the shader can warm the ground under (VIIRS cannot
     // find districts: at ~600 m a pixel it is bright over the whole city).
@@ -332,7 +335,8 @@ fn water_mask(img: &RgbaImage) -> RgbaImage {
 impl Ground {
     /// `roads` (the place's OSM pack, or none) are painted into the near imagery by day.
     /// `sharp`: also load the zoom-13 imagery around the pin (twice the near patch's detail).
-    pub fn load(dirs: &Dirs, lat: f64, lon: f64, roads: &[crate::lamps::Road], sharp: bool) -> Self {
+    /// `density`: also bake the street density the night ground warms under (past aero-3).
+    pub fn load(dirs: &Dirs, lat: f64, lon: f64, roads: &[crate::lamps::Road], sharp: bool, density: bool) -> Self {
         let (near, far) = grids_for(lat, lon);
         let s10 = 1024.0;
         let (mx0, my0) = ((near.x0 as f64 + near.span as f64 / 2.0) / s10, (near.y0 as f64 + near.span as f64 / 2.0) / s10);
@@ -376,8 +380,8 @@ impl Ground {
         let mut near_lights = mosaic(&dirs.lights, "png", near, 12, &[8], [0, 0, 0, 255], false);
         let mut far_lights = mosaic(&dirs.lights, "png", far, 8, &[8], [0, 0, 0, 255], false);
         // terrain.ts: nightGround takes the road mask on the near patch only.
-        road_alpha(&mut near_lights, near, roads, m_per_merc);
-        road_alpha(&mut far_lights, far, &[], m_per_merc);
+        road_alpha(&mut near_lights, near, roads, m_per_merc, density);
+        road_alpha(&mut far_lights, far, &[], m_per_merc, false);
         g.near = g.patch(near, 256, false, near_img, near_lights);
         g.far = g.patch(far, 160, true, far_img, far_lights);
         g
@@ -498,7 +502,7 @@ mod tests {
         let m = 40_075_017.0 * lat.to_radians().cos();
         let roads = vec![(vec![[lon - 0.2, lat], [lon + 0.2, lat]], "motorway".to_string()), (vec![[lon, lat - 0.2], [lon, lat + 0.2]], "residential".to_string())];
         let mut lights = RgbaImage::from_pixel(512, 512, image::Rgba([90, 90, 90, 255]));
-        road_alpha(&mut lights, g, &roads, m);
+        road_alpha(&mut lights, g, &roads, m, true);
         let s = 2f64.powi(g.z as i32);
         let at = |v: f64, o: i64| ((v - o as f64 / s) * 512.0 / (g.span as f64 / s)) as u32;
         let (cx, cy) = (at(merc_x(lon), g.x0), at(merc_y(lat), g.y0));
@@ -510,8 +514,12 @@ mod tests {
         assert!(density(cx + 60, cy + 2) > density(cx + 60, cy + 60), "green is the street density: more by the road than off it");
         // No roads (the far ring, --paint-roads 0): alpha 0 everywhere, not the 255 the mosaic filled.
         let mut bare = RgbaImage::from_pixel(64, 64, image::Rgba([90, 90, 90, 255]));
-        road_alpha(&mut bare, g, &[], m);
+        road_alpha(&mut bare, g, &[], m, true);
         assert!(bare.pixels().all(|p| p.0 == [90, 0, 90, 0]));
+        // --look aero3: the mask alone, no density.
+        let mut plain = RgbaImage::from_pixel(512, 512, image::Rgba([90, 90, 90, 255]));
+        road_alpha(&mut plain, g, &roads, m, false);
+        assert!(plain.get_pixel(cx + 60, cy).0[3] > 0 && plain.pixels().all(|p| p.0[1] == 0));
     }
 
     #[test]

@@ -279,4 +279,16 @@ mod tests {
         }
         assert_eq!(Clouds::new(&weather_for("hyderabad", ms, None), (0.0, 0.0), 2000.0, 0.0, None, |_, _| 0.0).len(), 0);
     }
+
+    // Past aero-3: on a day of clumps the near cumulus still lie on every side of the pin, so some pass
+    // under the window wherever the orbit is (in the day's few clumps the nearest was 28 km off).
+    #[test]
+    fn near_clouds_lie_all_round_the_pin() {
+        let w = (0..40).map(|d| weather_for("hyderabad", 1_790_000_000_000.0 + d as f64 * 86_400_000.0, Some("scattered"))).find(|w| w.layout == Layout::Clumps).expect("a day of clumps");
+        let c = Clouds::new(&w, (0.0, 0.0), 2_000.0, 1.0, Some(3_000.0), |_, _| 0.0);
+        for (sx, sz) in [(1.0, 1.0), (1.0, -1.0), (-1.0, 1.0), (-1.0, -1.0)] {
+            let n = c.puffs.iter().filter(|p| p.wrap < 60_000.0 && p.x * sx > 0.0 && p.z * sz > 0.0).count();
+            assert!(n >= 50, "quadrant ({sx}, {sz}): {n} near puffs");
+        }
+    }
 }
