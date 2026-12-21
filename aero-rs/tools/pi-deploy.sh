@@ -56,7 +56,7 @@ cargo zigbuild --release --target aarch64-unknown-linux-gnu.2.36
 
 mkdir -p dist
 cp target/aarch64-unknown-linux-gnu/release/aero-rs tools/run.sh tools/aero-rs.service dist/
-REV="$(git rev-parse --short HEAD)$(git status --porcelain -- . | grep -q . && echo +dirty)"
+REV="$(git rev-parse --short HEAD)$(git status --porcelain -- . | grep -q . && echo +dirty || true)"
 echo "==> Built dist/aero-rs ($REV)"
 
 if [[ "$BUILD_ONLY" -eq 1 ]]; then
