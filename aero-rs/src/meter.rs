@@ -13,6 +13,97 @@ use std::time::{Duration, Instant};
 
 pub const WARMUP_S: f64 = 180.0;
 
+/// Pi 5 thermal shedding tiers with 5 °C hysteresis so the renderer sheds optional night post-processing
+/// before hitting the 85 °C hardware throttle ceiling, without flapping.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ThermalLevel {
+    Normal,
+    /// >= 76 °C (recovers <= 71 °C): sheds night bloom post-pass.
+    Warm,
+    /// >= 82 °C (recovers <= 77 °C): sheds night bloom + city haze sheet.
+    Hot,
+}
+
+pub struct ThermalGuard {
+    level: ThermalLevel,
+    last_poll: Option<Instant>,
+}
+
+impl ThermalGuard {
+    const WARM_ENTER_C: f64 = 76.0;
+    const WARM_EXIT_C: f64 = 71.0;
+    const HOT_ENTER_C: f64 = 82.0;
+    const HOT_EXIT_C: f64 = 77.0;
+    const POLL_INTERVAL: Duration = Duration::from_secs(5);
+
+    pub fn new() -> Self {
+        Self { level: ThermalLevel::Normal, last_poll: None }
+    }
+
+    #[cfg(test)]
+    pub fn level(&self) -> ThermalLevel {
+        self.level
+    }
+
+    pub fn allow_bloom(&self) -> bool {
+        self.level == ThermalLevel::Normal
+    }
+
+    pub fn allow_haze(&self) -> bool {
+        self.level != ThermalLevel::Hot
+    }
+
+    /// Update state from a temperature reading; returns `Some(new_level)` only on transition.
+    pub fn update(&mut self, temp: f64) -> Option<ThermalLevel> {
+        let next = match self.level {
+            ThermalLevel::Normal => {
+                if temp >= Self::HOT_ENTER_C {
+                    ThermalLevel::Hot
+                } else if temp >= Self::WARM_ENTER_C {
+                    ThermalLevel::Warm
+                } else {
+                    ThermalLevel::Normal
+                }
+            }
+            ThermalLevel::Warm => {
+                if temp >= Self::HOT_ENTER_C {
+                    ThermalLevel::Hot
+                } else if temp <= Self::WARM_EXIT_C {
+                    ThermalLevel::Normal
+                } else {
+                    ThermalLevel::Warm
+                }
+            }
+            ThermalLevel::Hot => {
+                if temp <= Self::WARM_EXIT_C {
+                    ThermalLevel::Normal
+                } else if temp <= Self::HOT_EXIT_C {
+                    ThermalLevel::Warm
+                } else {
+                    ThermalLevel::Hot
+                }
+            }
+        };
+        if next != self.level {
+            self.level = next;
+            Some(next)
+        } else {
+            None
+        }
+    }
+
+    /// Poll SoC temperature at most once every 5 seconds; returns `Some((new_level, temp_c))` on transition.
+    pub fn poll(&mut self) -> Option<(ThermalLevel, f64)> {
+        let now = Instant::now();
+        if self.last_poll.is_some_and(|t| now.duration_since(t) < Self::POLL_INTERVAL) {
+            return None;
+        }
+        self.last_poll = Some(now);
+        let temp = temp_c()?;
+        self.update(temp).map(|lvl| (lvl, temp))
+    }
+}
+
 fn temp_c() -> Option<f64> {
     let s = std::fs::read_to_string("/sys/class/thermal/thermal_zone0/temp").ok()?;
     s.trim().parse::<f64>().ok().map(|m| m / 1000.0)
@@ -248,5 +339,31 @@ mod tests {
         assert_eq!(throttle_flags("0x50000"), "0x50000 throttled_now=0x0");
         assert_eq!(throttle_flags("0x50005"), "0x50005 throttled_now=0x5");
         assert_eq!(throttle_flags("0x0"), "0x0 throttled_now=0x0");
+    }
+
+    #[test]
+    fn thermal_guard_escalates_and_recovers_with_hysteresis() {
+        let mut g = ThermalGuard::new();
+        assert_eq!(g.level(), ThermalLevel::Normal);
+        assert!(g.allow_bloom() && g.allow_haze());
+
+        // Below 76 °C stays Normal.
+        assert_eq!(g.update(75.5), None);
+        // Crossing 76 °C enters Warm (sheds bloom, keeps haze).
+        assert_eq!(g.update(76.2), Some(ThermalLevel::Warm));
+        assert!(!g.allow_bloom() && g.allow_haze());
+        // Hysteresis: 73 °C stays Warm until <= 71 °C.
+        assert_eq!(g.update(73.0), None);
+        assert_eq!(g.level(), ThermalLevel::Warm);
+        // Crossing 82 °C enters Hot (sheds bloom + haze).
+        assert_eq!(g.update(82.1), Some(ThermalLevel::Hot));
+        assert!(!g.allow_bloom() && !g.allow_haze());
+        // Hysteresis: 79 °C stays Hot until <= 77 °C.
+        assert_eq!(g.update(79.0), None);
+        assert_eq!(g.update(76.8), Some(ThermalLevel::Warm));
+        assert!(!g.allow_bloom() && g.allow_haze());
+        // Cooling to <= 71 °C restores Normal.
+        assert_eq!(g.update(70.9), Some(ThermalLevel::Normal));
+        assert!(g.allow_bloom() && g.allow_haze());
     }
 }

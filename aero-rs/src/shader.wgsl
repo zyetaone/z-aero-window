@@ -673,24 +673,49 @@ fn cabin_fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
         let across = abs(fract(y) - 0.5);
         rain = live * (1.0 - smoothstep(0.1, 0.35, across)) * smoothstep(0.0, 1.0, along) * step(along, 1.0) * (0.15 + 0.45 * fract(k * 131.0));
     }
-    // Past aero-3: the pane of an aircraft window darkens into its corners.
+    // Past aero-3: Aero-1 sculpted aircraft window recess, night-reactive rim darkening,
+    // subtle curved acrylic sheen, and soft blind cast shadow (gated on f.look.w so --look aero3 is untouched).
     let e = (pos.xy / f.screen.xy - 0.5) * 2.0;
-    let vig = smoothstep(0.75, 1.45, length(e)) * 0.4 * f.look.w;
-    if f.ui.z < 0.5 {
-        let a = 1.0 - (1.0 - rain) * (1.0 - vig);
-        if a < 0.004 { discard; }
-        return vec4(vec3(0.75, 0.8, 0.86) * (1.0 - 0.8 * f.sun.w) * rain / a, a);
+    let aspect = f.screen.x / max(f.screen.y, 1.0);
+    let p_win = vec2(e.x * aspect, e.y);
+    let b_win = vec2(max(aspect - 0.24, 0.1), 0.76);
+    let q_win = abs(p_win) - b_win;
+    let r_sd = length(max(q_win, vec2(0.0))) + min(max(q_win.x, q_win.y), 0.0) - 0.24;
+    let rim_depth = 0.40 + 0.24 * f.sun.w;
+    let rim = smoothstep(-0.18, 0.02, r_sd) * rim_depth;
+    let bezel = smoothstep(0.0, 0.055, r_sd) * 0.52;
+    let corner = smoothstep(0.78, 1.48, length(e)) * (0.26 + 0.14 * f.sun.w);
+    let vig = (1.0 - (1.0 - rim) * (1.0 - bezel) * (1.0 - corner)) * f.look.w;
+    // Soft cast shadow on the glass just beneath the pulled blind's bottom lip.
+    let blind_shadow = (1.0 - smoothstep(edge, edge + 28.0, pos.y)) * smoothstep(0.0, 12.0, edge) * 0.48 * f.look.w;
+    // Subtle curved acrylic glass reflection arc (stronger at dusk/night, masked inside the bezel).
+    let glass_in = 1.0 - smoothstep(-0.02, 0.03, r_sd);
+    let sheen_band = exp(-pow((e.x * 0.65 + e.y * 0.85 + 0.58) * 2.4, 2.0));
+    let sheen = sheen_band * glass_in * (0.012 + 0.030 * f.sun.w) * f.look.w;
+
+    var clock_a = 0.0;
+    if f.ui.z >= 0.5 {
+        // HH:MM, solar, low on the glass.
+        let unit = f.screen.y * 0.03;
+        let p = (pos.xy - vec2(f.screen.x * 0.5 - 2.9 * unit, f.screen.y * 0.86)) / unit;
+        if p.x >= -0.2 && p.x <= 6.0 && p.y >= -0.2 && p.y <= 2.2 {
+            let hh = i32(floor(f.ui.y)) % 24;
+            let mm = i32(floor(fract(f.ui.y) * 60.0));
+            var ca = digit(p, hh / 10) + digit(p - vec2(1.4, 0.0), hh % 10);
+            ca += digit(p - vec2(3.4, 0.0), mm / 10) + digit(p - vec2(4.8, 0.0), mm % 10);
+            ca += seg_box(p, vec2(2.9, 0.65), vec2(0.08, 0.08)) + seg_box(p, vec2(2.9, 1.35), vec2(0.08, 0.08));
+            clock_a = min(ca, 1.0) * 0.85;
+        }
     }
-    // HH:MM, solar, low on the glass.
-    let unit = f.screen.y * 0.03;
-    let p = (pos.xy - vec2(f.screen.x * 0.5 - 2.9 * unit, f.screen.y * 0.86)) / unit;
-    if p.x < -0.2 || p.x > 6.0 || p.y < -0.2 || p.y > 2.2 { discard; }
-    let hh = i32(floor(f.ui.y)) % 24;
-    let mm = i32(floor(fract(f.ui.y) * 60.0));
-    var a = digit(p, hh / 10) + digit(p - vec2(1.4, 0.0), hh % 10);
-    a += digit(p - vec2(3.4, 0.0), mm / 10) + digit(p - vec2(4.8, 0.0), mm % 10);
-    a += seg_box(p, vec2(2.9, 0.65), vec2(0.08, 0.08)) + seg_box(p, vec2(2.9, 1.35), vec2(0.08, 0.08));
-    return vec4(vec3(1.0), min(a, 1.0) * 0.85);
+
+    let dark = 1.0 - (1.0 - vig) * (1.0 - blind_shadow);
+    let a = 1.0 - (1.0 - rain) * (1.0 - sheen) * (1.0 - dark) * (1.0 - clock_a);
+    if a < 0.004 { discard; }
+    let rain_col = vec3(0.75, 0.8, 0.86) * (1.0 - 0.8 * f.sun.w) * rain;
+    let sheen_col = vec3(0.82, 0.88, 0.96) * sheen;
+    let clock_col = vec3(1.0) * clock_a;
+    let rgb = rain_col + sheen_col * (1.0 - clock_a) + clock_col;
+    return vec4(rgb / a, a);
 }
 
 // The post pass (night only; main.rs Post): the scene's bright parts shrunk to a quarter, blurred

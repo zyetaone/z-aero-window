@@ -1053,7 +1053,7 @@ impl Renderer {
         }
     }
 
-    fn draw(&self, out: &wgpu::TextureView, frame: &FrameUniform, cards: &[clouds::Card]) {
+    fn draw(&self, out: &wgpu::TextureView, frame: &FrameUniform, cards: &[clouds::Card], allow_bloom: bool) {
         self.queue.write_buffer(&self.uniform, 0, bytemuck::bytes_of(frame));
         if !cards.is_empty() {
             self.queue.write_buffer(&self.cards, 0, bytemuck::cast_slice(cards));
@@ -1061,7 +1061,7 @@ impl Renderer {
         let mut enc = self.device.create_command_encoder(&Default::default());
         // The glow fades in with the night (shader: smoothstep from 0.02), so by day and on a blank
         // wall the frame goes straight to the output and costs what it did.
-        let post = self.post.as_ref().filter(|_| frame.sun[3] > 0.02 && frame.groups[3] < 0.5);
+        let post = self.post.as_ref().filter(|_| allow_bloom && frame.sun[3] > 0.02 && frame.groups[3] < 0.5);
         let cabin_on = frame.ui[0] > 0.001 || frame.ui[2] > 0.5 || frame.air[1] > 0.0 || frame.look[3] > 0.0;
         {
             let target = post.map_or(out, |p| &p.t.scene);
@@ -1237,7 +1237,7 @@ fn shot(a: &Args, path: &str) {
     if let Ok(from) = std::env::var("AERO_SHOT_FROM") {
         f.origin = flight::label(&from);
     }
-    r.draw(&out.create_view(&Default::default()), &f, scene.cards(sec, f.eye));
+    r.draw(&out.create_view(&Default::default()), &f, scene.cards(sec, f.eye), true);
     let buf = r.device.create_buffer(&wgpu::BufferDescriptor { label: None, size: (w * h * 4) as u64, usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ, mapped_at_creation: false });
     let mut enc = r.device.create_command_encoder(&Default::default());
     // 2560 × 4 bytes is a multiple of 256, so rows need no padding.
@@ -1278,6 +1278,7 @@ struct App {
     frames: std::sync::Arc<std::sync::atomic::AtomicU32>,
     touch: Touch,
     sound: Option<audio::Sound>,
+    thermal: meter::ThermalGuard,
 }
 
 /// A lone pane's gestures (cabin.ts loneGestures, and a hold): drag the blind down to depart for
@@ -1602,7 +1603,15 @@ impl ApplicationHandler for App {
                 if let Some(p) = self.next_place.as_ref().filter(|p| **p != scene.place) {
                     (f.origin, f.label) = (f.label, flight::label(p));
                 }
-                r.draw(&frame.texture.create_view(&Default::default()), &f, scene.cards(sec, f.eye));
+                if !self.args.aero3_look {
+                    if let Some((lvl, temp)) = self.thermal.poll() {
+                        eprintln!("aero-rs: thermal {lvl:?} ({temp:.1}°C) — bloom={} haze={}", self.thermal.allow_bloom(), self.thermal.allow_haze());
+                    }
+                    if !self.thermal.allow_haze() {
+                        f.sky[3] = 0.0;
+                    }
+                }
+                r.draw(&frame.texture.create_view(&Default::default()), &f, scene.cards(sec, f.eye), self.args.aero3_look || self.thermal.allow_bloom());
                 let cpu_ms = cpu.elapsed().as_secs_f64() * 1000.0;
                 window.pre_present_notify();
                 r.queue.present(frame);
@@ -1710,7 +1719,7 @@ fn main() {
     }
     let el = EventLoop::new().expect("event loop");
     let sound = sound_for(&a);
-    let mut app = App { args: a, scene: None, window: None, surface: None, config: None, renderer: None, meter: None, start: Instant::now(), wall, next: None, lost: 0, slot: flight::slot_at(unix_now()), last_wall, next_place: None, frames, touch: Touch::default(), sound };
+    let mut app = App { args: a, scene: None, window: None, surface: None, config: None, renderer: None, meter: None, start: Instant::now(), wall, next: None, lost: 0, slot: flight::slot_at(unix_now()), last_wall, next_place: None, frames, touch: Touch::default(), sound, thermal: meter::ThermalGuard::new() };
     el.run_app(&mut app).expect("run");
 }
 
