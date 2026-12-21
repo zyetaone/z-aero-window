@@ -374,6 +374,21 @@ impl Scene {
         }
     }
 
+    /// Release CPU-side textures and mesh buffers that have already been uploaded to the GPU.
+    /// Saves ~200 MB of steady-state RAM per scene on a Raspberry Pi 5.
+    fn release_uploaded(&mut self) {
+        self.ground.release_uploaded();
+        self.buildings = None;
+        self.trees.clear();
+        self.trees.shrink_to_fit();
+        self.lamps.clear();
+        self.lamps.shrink_to_fit();
+        self.stars.clear();
+        self.stars.shrink_to_fit();
+        self.haze = (image::RgbaImage::new(0, 0), Vec::new(), Vec::new());
+        self.wing = None;
+    }
+
     /// The moon now (ephemeris.ts moonAt at the sky's moment): to the disc and its gain (moon.ts), and
     /// its light (lighting.ts moonlightAt): for the clouds at aero-3's default strength 0.4, and
     /// for the ground its share alone, 0.25 with no moon (a clear night's skyglow) to 1 full and high.
@@ -471,7 +486,7 @@ impl Scene {
             moon,
             label: flight::label(&self.place),
             origin: [[0.0; 4]; 4],
-            close: self.ground.close.as_ref().map_or([0.0; 4], |c| c.1),
+            close: self.ground.close_bounds,
             // w: the sky's own high cloud: whole part its cover in hundredths (the day's cirrus tier), fraction its kind.
             ui: [0.0, self.clock as f32, 0.0, (self.weather.cover[2] * 40.0).min(99.0).floor() as f32 + (flight::hash(self.weather.seed + 21.0) * 0.98) as f32],
         }
@@ -690,16 +705,21 @@ fn texture(device: &wgpu::Device, queue: &wgpu::Queue, img: &image::RgbaImage, s
         usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
         view_formats: &[],
     });
-    let mut level = img.clone();
+    // Upload mip 0 directly from `img` (avoiding a full 67 MB clone for 4096² textures on Pi 5),
+    // then iteratively downsample into a smaller owned buffer for mip 1..levels.
+    let mut owned: Option<image::RgbaImage> = None;
     for mip in 0..levels {
+        let level: &image::RgbaImage = owned.as_ref().unwrap_or(img);
         queue.write_texture(
             wgpu::TexelCopyTextureInfo { texture: &tex, mip_level: mip, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
-            &level,
+            level,
             wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(4 * level.width()), rows_per_image: Some(level.height()) },
             wgpu::Extent3d { width: level.width(), height: level.height(), depth_or_array_layers: 1 },
         );
-        let (w, h) = ((level.width() / 2).max(1), (level.height() / 2).max(1));
-        level = image::imageops::resize(&level, w, h, image::imageops::FilterType::Triangle);
+        if mip + 1 < levels {
+            let (w, h) = ((level.width() / 2).max(1), (level.height() / 2).max(1));
+            owned = Some(image::imageops::resize(level, w, h, image::imageops::FilterType::Triangle));
+        }
     }
     tex.create_view(&Default::default())
 }
@@ -1480,13 +1500,14 @@ impl App {
             return;
         }
         let (due, h) = self.next.take().unwrap();
-        let Ok(scene) = h.join() else {
+        let Ok(mut scene) = h.join() else {
             // The blind goes back up over the scene we have, and touch is live again.
             (self.touch.target, self.touch.departing, self.next_place) = (0.0, false, None);
             return eprintln!("aero-rs: the next scene failed to load; staying put");
         };
         eprintln!("aero-rs: changed over {:+.2}s from the wall's second", unix_now() - due);
         self.renderer = Some(Renderer::new(r.device.clone(), r.queue.clone(), cfg.format, self.args.msaa, &scene, cfg.width, cfg.height));
+        scene.release_uploaded();
         self.scene = Some(scene);
         (self.touch.target, self.touch.departing, self.next_place) = (0.0, false, None);
     }
@@ -1509,7 +1530,7 @@ impl ApplicationHandler for App {
         }
         let window = Arc::new(el.create_window(attrs).expect("window"));
         window.set_cursor_visible(self.args.windowed);
-        let scene = Scene::load(&self.args);
+        let mut scene = Scene::load(&self.args);
         let inst = instance(Some(el.owned_display_handle()));
         let surface = inst.create_surface(window.clone()).expect("surface");
         let (adapter, device, queue) = pollster::block_on(adapter_device(&inst, Some(&surface)));
@@ -1539,6 +1560,7 @@ impl ApplicationHandler for App {
         );
         println!("RUN {label}");
         self.renderer = Some(Renderer::new(device, queue, format, self.args.msaa, &scene, config.width, config.height));
+        scene.release_uploaded();
         // The meter starts here, after the ground has loaded: warm-up and run length both count
         // from the first frame, not from a load that takes tens of seconds on a Pi.
         let mut meter = meter::Meter::new(self.args.csv.as_deref());

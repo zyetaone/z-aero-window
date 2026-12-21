@@ -313,6 +313,8 @@ pub struct Ground {
     /// Sharper imagery around the pin (past aero-3), and where it lies for the ground's shader:
     /// [west edge x m, north edge -z m, 1 / side m, 1].
     pub close: Option<(RgbaImage, [f32; 4])>,
+    /// Shader bounds for `close` kept after `release_uploaded()` frees the 67 MB CPU image.
+    pub close_bounds: [f32; 4],
     mx0: f64,
     my0: f64,
     m_per_merc: f64,
@@ -352,6 +354,7 @@ impl Ground {
             near_g: near,
             far_g: far,
             close: None,
+            close_bounds: [0.0; 4],
             mx0,
             my0,
             m_per_merc,
@@ -359,7 +362,8 @@ impl Ground {
         let mut near_img = mosaic(&dirs.imagery, "jpg", near, 12, &[11, 12], bg, true);
         let mut far_img = mosaic(&dirs.imagery, "jpg", far, 8, &[7, 8], bg, true);
         // terrain.ts: one sea across both patches (the far ring's two imagery sources disagree on water).
-        if let Some(sea) = sea_colour(&near_img, near, &g.near_h) {
+        let sea = sea_colour(&near_img, near, &g.near_h);
+        if let Some(sea) = sea {
             paint_sea(&mut near_img, near, &g.near_h, sea, 0.0);
             paint_sea(&mut far_img, far, &g.far_h, sea, 0.85);
         }
@@ -370,12 +374,14 @@ impl Ground {
             // limit. ponytail: one zoom up, not two; zoom 14 covers 39 km, less than the view takes in.
             let c = Grid { z: 11, x0: (merc_x(lon) * 2048.0).round() as i64 - 2, y0: (merc_y(lat) * 2048.0).round() as i64 - 2, span: 4 };
             let mut img = mosaic(&dirs.imagery, "jpg", c, 13, &[11, 12, 13], bg, true);
-            if let Some(sea) = sea_colour(&near_img, near, &g.near_h) {
+            if let Some(sea) = sea {
                 paint_sea(&mut img, c, &g.near_h, sea, 0.0);
             }
             paint_roads(&mut img, c, roads, m_per_merc);
             let side = c.span as f64 / 2048.0 * m_per_merc;
-            g.close = Some((img, [((c.x0 as f64 / 2048.0 - mx0) * m_per_merc) as f32, ((c.y0 as f64 / 2048.0 - my0) * m_per_merc) as f32, (1.0 / side) as f32, 1.0]));
+            let bounds = [((c.x0 as f64 / 2048.0 - mx0) * m_per_merc) as f32, ((c.y0 as f64 / 2048.0 - my0) * m_per_merc) as f32, (1.0 / side) as f32, 1.0];
+            g.close_bounds = bounds;
+            g.close = Some((img, bounds));
         }
         let mut near_lights = mosaic(&dirs.lights, "png", near, 12, &[8], [0, 0, 0, 255], false);
         let mut far_lights = mosaic(&dirs.lights, "png", far, 8, &[8], [0, 0, 0, 255], false);
@@ -419,6 +425,14 @@ impl Ground {
             [x, self.height_merc(mx, my) - drop(x, z) + 10.0, z]
         };
         crate::lamps::light_sites(&self.far.lights, g.z, g.x0, g.y0, |mx, my| self.in_near(mx, my), at)
+    }
+
+    /// Free CPU-side imagery, lights, water, and mesh buffers after GPU upload (~200 MB on Pi 5),
+    /// while preserving height grids and shader bounds needed every frame.
+    pub fn release_uploaded(&mut self) {
+        self.near = empty_patch();
+        self.far = empty_patch();
+        self.close = None;
     }
 
     /// Ground in scene metres under (x, z), curvature included.

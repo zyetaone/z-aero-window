@@ -68,11 +68,12 @@ pub fn lights(side: f64, dark: f64, sec: f64) -> [f32; 4] {
 /// The model (a .glb: positions, normals, u32 or u16 indices, flat material colours) baked for `seat`.
 pub fn load(path: &std::path::Path, seat: &str) -> Option<(Vec<Vertex>, Vec<u32>)> {
     let b = std::fs::read(path).ok()?;
-    let le = |o: usize| u32::from_le_bytes(b[o..o + 4].try_into().unwrap()) as usize;
+    let le = |o: usize| b.get(o..o + 4).and_then(|s| s.try_into().ok()).map(|a| u32::from_le_bytes(a) as usize);
     (b.len() > 20 && &b[0..4] == b"glTF").then_some(())?;
-    let json_len = le(12);
-    let j: Value = serde_json::from_slice(&b[20..20 + json_len]).ok()?;
-    let bin = &b[20 + json_len + 8..];
+    let json_len = le(12)?;
+    let json_end = 20usize.checked_add(json_len)?;
+    let j: Value = serde_json::from_slice(b.get(20..json_end)?).ok()?;
+    let bin = b.get(json_end.checked_add(8)?..)?;
     // An accessor's components as f64, `n` per element.
     let read = |i: u64| -> Option<(Vec<f64>, usize)> {
         let a = &j["accessors"][i as usize];

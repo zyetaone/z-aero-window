@@ -98,6 +98,7 @@ pub struct Clouds {
     wind: f64,
     dir: (f64, f64),
     order: Vec<usize>,
+    dist2: Vec<f64>,
     frame: u32,
     pos: Vec<[f64; 3]>,
     /// The near tier rides under the aircraft (past aero-3): its far towers are thinned.
@@ -175,7 +176,7 @@ impl Clouds {
         }
         puffs.truncate(MAX); // aero-3's manager holds 2500; past it Babylon drops sprites too
         let order = (0..puffs.len()).collect();
-        Clouds { pos: vec![[0.0; 3]; puffs.len()], puffs, center, wind: w.wind, dir: (wx, wz), order, frame: 0, under: under.is_some() }
+        Clouds { pos: vec![[0.0; 3]; puffs.len()], dist2: vec![0.0; puffs.len()], puffs, center, wind: w.wind, dir: (wx, wz), order, frame: 0, under: under.is_some() }
     }
 
     pub fn len(&self) -> usize {
@@ -195,12 +196,19 @@ impl Clouds {
             self.pos[i] = [x, p.y - drop(x, z), z];
         }
         // Alpha blending wants back-to-front; the deck drifts slowly, so re-sort now and then.
+        // Precompute squared distances once per puff (O(N)) rather than inside the O(N log N) comparator.
         if self.frame.is_multiple_of(30) {
-            let (e, pos) = (l.eye, &self.pos);
-            let d2 = |i: usize| (0..3).map(|k| (pos[i][k] - e[k]).powi(2)).sum::<f64>();
-            self.order.sort_by(|&a, &b| d2(b).total_cmp(&d2(a)));
+            let e = l.eye;
+            for (d, p) in self.dist2.iter_mut().zip(&self.pos) {
+                let (dx, dy, dz) = (p[0] - e[0], p[1] - e[1], p[2] - e[2]);
+                *d = dx * dx + dy * dy + dz * dz;
+            }
+            let dist2 = &self.dist2;
+            self.order.sort_unstable_by(|&a, &b| dist2[b].total_cmp(&dist2[a]));
         }
         self.frame += 1;
+        let inv_city_sigma2 = 1.0 / (CITY_SIGMA_M * CITY_SIGMA_M);
+        let inv_bolt_sigma2 = 1.0 / (12_000.0 * 12_000.0);
         for &i in &self.order {
             let (p, pos) = (&self.puffs[i], self.pos[i]);
             let (dx, dz) = (pos[0] - c0, pos[2] - c1);
@@ -219,9 +227,12 @@ impl Clouds {
             let lit = p.shade * (0.7 + sun_side + mie * 1.5);
             // After dusk the moon and the city below take over (clouds.ts nightTerms).
             let moon_body = 0.55 * l.moon_gain + dot(p.normal, l.to_moon).max(0.0) * l.moon_gain;
-            let city = l.city_glow * (-(dx.hypot(dz) / CITY_SIGMA_M).powi(2)).exp();
+            let city = l.city_glow * (-(dx * dx + dz * dz) * inv_city_sigma2).exp();
             // clouds.ts boltTerm: a strike lights the deck around it, 12 km wide.
-            let bolt = l.bolt.map_or(0.0, |(f, bx, bz)| f * 3.0 * (-((dx - bx).hypot(dz - bz) / 12_000.0).powi(2)).exp());
+            let bolt = l.bolt.map_or(0.0, |(f, bx, bz)| {
+                let (bdx, bdz) = (dx - bx, dz - bz);
+                f * 3.0 * (-(bdx * bdx + bdz * bdz) * inv_bolt_sigma2).exp()
+            });
             let ch = |k: usize| {
                 ((l.ambient[k] + l.sun_color[k] * lit) * p.shade + NIGHT_FLOOR[k] + MOON[k] * moon_body * p.shade + UNDERGLOW[k] * city + [0.85, 0.9, 1.0][k] * bolt).min(1.0) as f32
             };
