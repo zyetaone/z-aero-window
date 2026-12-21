@@ -1,0 +1,10 @@
+[Unit]
+Description=Aero Window OTA Updater (aero-rs)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/aero-rs-updater.sh
+StandardOutput=journal
+StandardError=journal

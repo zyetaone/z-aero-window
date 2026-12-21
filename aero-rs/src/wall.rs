@@ -9,14 +9,22 @@
 
 use serde_json::Value;
 use std::io::{Read, Write};
-use std::net::{TcpStream, ToSocketAddrs};
+use std::net::{IpAddr, TcpStream, ToSocketAddrs, UdpSocket};
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::mpsc::{channel, Receiver};
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const POLL: Duration = Duration::from_secs(5);
 const TIMEOUT: Duration = Duration::from_secs(2);
 /// main.ts MAX_WAIT_MS: a push never waits more than LEAD_SEC + 5 s, whatever its applyAt says.
 pub const MAX_WAIT_SEC: f64 = 15.0;
+/// UDP LAN broadcast port for zero-config 3-panel auto-discovery (`--wall auto`).
+pub const BEACON_PORT: u16 = 45330;
+const BEACON_MAGIC: &str = "AERO-WALL";
+const BEACON_INTERVAL: Duration = Duration::from_secs(3);
+const REDISCOVER_AFTER_FAILS: u32 = 3;
+const MDNS_FALLBACK: &str = "http://aero-center.local:3000";
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Wall {
@@ -134,19 +142,147 @@ impl Wall {
     }
 }
 
-/// GET {origin}/api/wall over plain HTTP/1.0, 2 s to connect and per read. None on any failure.
-fn get(origin: &str) -> Option<String> {
+fn local_unix_now() -> f64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64())
+}
+
+/// Parse an RFC 7231 IMF-fixdate header (`Tue, 22 Dec 2026 04:36:12 GMT`) into Unix seconds.
+/// Used to lock follower panes to the lead Pi's clock even on air-gapped WiFi without NTP.
+fn parse_http_date(val: &str) -> Option<f64> {
+    let parts: Vec<&str> = val.split_whitespace().collect();
+    // Format: "Tue,", "22", "Dec", "2026", "04:36:12", "GMT"
+    if parts.len() < 6 {
+        return None;
+    }
+    let day: i64 = parts[1].parse().ok()?;
+    let month: i64 = match parts[2] {
+        "Jan" => 1,
+        "Feb" => 2,
+        "Mar" => 3,
+        "Apr" => 4,
+        "May" => 5,
+        "Jun" => 6,
+        "Jul" => 7,
+        "Aug" => 8,
+        "Sep" => 9,
+        "Oct" => 10,
+        "Nov" => 11,
+        "Dec" => 12,
+        _ => return None,
+    };
+    let year: i64 = parts[3].parse().ok()?;
+    let mut hms = parts[4].split(':');
+    let h: i64 = hms.next()?.parse().ok()?;
+    let m: i64 = hms.next()?.parse().ok()?;
+    let s: i64 = hms.next()?.parse().ok()?;
+    if !(1..=31).contains(&day) || !(0..=23).contains(&h) || !(0..=59).contains(&m) || !(0..=60).contains(&s) {
+        return None;
+    }
+    // Howard Hinnant's civil-from-days inverse: days since 1970-01-01.
+    let y = year - if month <= 2 { 1 } else { 0 };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let doy = (153 * (month + if month > 2 { -3 } else { 9 }) + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    Some((days * 86_400 + h * 3_600 + m * 60 + s) as f64)
+}
+
+/// Extract the `Date:` header timestamp (Unix seconds) from an HTTP response header block.
+fn header_date_sec(head: &str) -> Option<f64> {
+    head.lines().find_map(|line| {
+        let (k, v) = line.split_once(':')?;
+        k.trim().eq_ignore_ascii_case("date").then(|| parse_http_date(v.trim())).flatten()
+    })
+}
+
+/// Parse a UDP LAN beacon payload (`AERO-WALL <port>`) into `http://<sender>:<port>`.
+pub fn parse_beacon(payload: &str, sender: IpAddr) -> Option<String> {
+    let mut parts = payload.split_whitespace();
+    if parts.next()? != BEACON_MAGIC {
+        return None;
+    }
+    let port: u16 = parts.next()?.parse().ok().filter(|&p| p > 0)?;
+    Some(match sender {
+        IpAddr::V4(ip) => format!("http://{ip}:{port}"),
+        IpAddr::V6(ip) => format!("http://[{ip}]:{port}"),
+    })
+}
+
+/// Extract the TCP port from an `http://host[:port]` origin (defaults to 80).
+pub fn origin_port(origin: &str) -> u16 {
+    let host = origin.strip_prefix("http://").unwrap_or(origin).trim_end_matches('/');
+    host.rsplit_once(':').and_then(|(_, p)| p.parse::<u16>().ok()).unwrap_or(80)
+}
+
+/// Lead Pi beacon: broadcasts `AERO-WALL <port>` on LAN UDP every 3 s so outer panes (`--wall auto`)
+/// find this Pi automatically even if DHCP reassigns its IP.
+pub fn broadcast_beacon(port: u16) {
+    std::thread::spawn(move || {
+        let payload = format!("{BEACON_MAGIC} {port}\n");
+        let target = format!("255.255.255.255:{BEACON_PORT}");
+        loop {
+            if let Ok(sock) = UdpSocket::bind("0.0.0.0:0") {
+                let _ = sock.set_broadcast(true);
+                let _ = sock.send_to(payload.as_bytes(), &target);
+            }
+            std::thread::sleep(BEACON_INTERVAL);
+        }
+    });
+}
+
+/// Listen on UDP `BEACON_PORT` for up to `timeout` for a lead Pi's LAN beacon.
+pub fn discover(timeout: Duration) -> Option<String> {
+    let sock = UdpSocket::bind(("0.0.0.0", BEACON_PORT)).ok()?;
+    sock.set_read_timeout(Some(Duration::from_millis(500))).ok()?;
+    let deadline = Instant::now() + timeout;
+    let mut buf = [0u8; 128];
+    while Instant::now() < deadline {
+        if let Ok((n, addr)) = sock.recv_from(&mut buf)
+            && let Ok(text) = std::str::from_utf8(&buf[..n])
+            && let Some(origin) = parse_beacon(text, addr.ip())
+        {
+            return Some(origin);
+        }
+    }
+    None
+}
+
+/// GET {origin}/api/wall over plain HTTP/1.0, returning (body, optional lead Unix seconds).
+fn get_with_time(origin: &str) -> Option<(String, Option<f64>)> {
     let host = origin.strip_prefix("http://")?.trim_end_matches('/');
     let addr = if host.contains(':') { host.to_string() } else { format!("{host}:80") };
     let mut s = TcpStream::connect_timeout(&addr.to_socket_addrs().ok()?.next()?, TIMEOUT).ok()?;
     s.set_read_timeout(Some(TIMEOUT)).ok()?;
     s.set_write_timeout(Some(TIMEOUT)).ok()?;
+    let t0 = local_unix_now();
     write!(s, "GET /api/wall HTTP/1.0\r\nHost: {host}\r\nConnection: close\r\n\r\n").ok()?;
     let mut buf = String::new();
     s.take(64 * 1024).read_to_string(&mut buf).ok()?;
+    let t1 = local_unix_now();
     let (head, body) = buf.split_once("\r\n\r\n")?;
     // HTTP/1.0 gets a plain body; a chunked one would not parse, and is dropped as a failed poll.
-    (head.split(' ').nth(1) == Some("200") && !head.to_ascii_lowercase().contains("chunked")).then(|| body.to_string())
+    if head.split(' ').nth(1) != Some("200") || head.to_ascii_lowercase().contains("chunked") {
+        return None;
+    }
+    // Adjust server Date by half RTT for sub-second clock lock against the lead Pi.
+    let lead_sec = header_date_sec(head).map(|d| d + (t1 - t0) * 0.5);
+    Some((body.to_string(), lead_sec))
+}
+
+fn update_offset(offset_ms: &AtomicI64, lead_sec: f64) {
+    let sample_ms = ((lead_sec - local_unix_now()) * 1000.0).round() as i64;
+    // Ignore absurd offsets (> 10 years, e.g. uninitialized 1970 RTC on lead).
+    if sample_ms.abs() > 315_360_000_000 {
+        return;
+    }
+    let prev = offset_ms.load(Ordering::Relaxed);
+    let next = if prev == 0 || (sample_ms - prev).abs() > 2_000 {
+        sample_ms
+    } else {
+        (prev * 3 + sample_ms) / 4
+    };
+    offset_ms.store(next, Ordering::Relaxed);
 }
 
 /// POST a short text body to a local server's route (the kiosk's /api/fps and /api/error). Best effort.
@@ -161,24 +297,103 @@ pub fn post(origin: &str, path: &str, body: &str) -> Option<()> {
     s.read(&mut buf).ok().map(|_| ())
 }
 
-/// The wall now, with main.ts's three tries at boot; None if it can't be had.
-pub fn fetch(origin: &str) -> Option<Wall> {
-    (0..3).find_map(|_| get(origin).and_then(|b| parse(&b)))
+/// Live wall synchronization handle: receives new wall pushes, exposes the lead-locked clock,
+/// and tracks the active lead origin (including automatic LAN re-discovery for `--wall auto`).
+pub struct WallSync {
+    pub rx: Receiver<Wall>,
+    offset_ms: Arc<AtomicI64>,
+    origin: Arc<Mutex<Option<String>>>,
 }
 
-/// Every new version of the wall after `seen`, from a thread polling every 5 s.
-pub fn follow(origin: String, mut seen: f64) -> Receiver<Wall> {
+impl WallSync {
+    /// Current wall Unix seconds, adjusted by the smoothed clock offset to the lead Pi.
+    pub fn wall_now(&self) -> f64 {
+        local_unix_now() + self.offset_ms.load(Ordering::Relaxed) as f64 / 1000.0
+    }
+
+    pub fn current_origin(&self) -> Option<String> {
+        self.origin.lock().ok().and_then(|g| g.clone())
+    }
+}
+
+/// Boot-time resolution: if `arg == "auto"`, listen on LAN UDP for the lead Pi (fallback mDNS),
+/// then fetch the standing wall push (three tries). Returns (resolved_origin, boot_wall, initial_offset_ms).
+pub fn connect_boot(arg: &str) -> (Option<String>, Option<Wall>, i64) {
+    let origin = if arg.eq_ignore_ascii_case("auto") {
+        let found = discover(Duration::from_secs(5));
+        if let Some(ref o) = found {
+            eprintln!("aero-rs: auto-discovered lead wall at {o}");
+        } else {
+            eprintln!("aero-rs: no LAN beacon yet; trying {MDNS_FALLBACK}");
+        }
+        found.or_else(|| Some(MDNS_FALLBACK.to_string()))
+    } else {
+        Some(arg.to_string())
+    };
+    let offset = AtomicI64::new(0);
+    let boot = origin.as_deref().and_then(|o| {
+        (0..3).find_map(|_| {
+            let (body, lead_sec) = get_with_time(o)?;
+            if let Some(ls) = lead_sec {
+                update_offset(&offset, ls);
+            }
+            parse(&body)
+        })
+    });
+    (origin, boot, offset.load(Ordering::Relaxed))
+}
+
+/// Follow the wall in a background thread. When `auto_discover` is true, 3 consecutive failed polls
+/// trigger a fresh UDP LAN beacon listen so DHCP IP changes or lead reboots self-heal automatically.
+pub fn follow(initial_origin: Option<String>, auto_discover: bool, mut seen: f64, initial_offset_ms: i64) -> WallSync {
     let (tx, rx) = channel();
-    std::thread::spawn(move || loop {
-        std::thread::sleep(POLL);
-        if let Some(w) = get(&origin).and_then(|b| parse(&b)).filter(|w| w.version != seen) {
-            seen = w.version;
-            if tx.send(w).is_err() {
-                return;
+    let offset_ms = Arc::new(AtomicI64::new(initial_offset_ms));
+    let shared_origin = Arc::new(Mutex::new(initial_origin.clone()));
+    let bg_offset = Arc::clone(&offset_ms);
+    let bg_origin = Arc::clone(&shared_origin);
+    std::thread::spawn(move || {
+        let mut current = initial_origin;
+        let mut fails: u32 = 0;
+        loop {
+            std::thread::sleep(POLL);
+            if current.is_none() && auto_discover {
+                if let Some(found) = discover(Duration::from_secs(4)) {
+                    eprintln!("aero-rs: auto-discovered lead wall at {found}");
+                    if let Ok(mut g) = bg_origin.lock() {
+                        *g = Some(found.clone());
+                    }
+                    current = Some(found);
+                    fails = 0;
+                } else {
+                    continue;
+                }
+            }
+            let Some(ref o) = current else { continue };
+            match get_with_time(o) {
+                Some((body, lead_sec)) => {
+                    fails = 0;
+                    if let Some(ls) = lead_sec {
+                        update_offset(&bg_offset, ls);
+                    }
+                    if let Some(w) = parse(&body).filter(|w| w.version != seen) {
+                        seen = w.version;
+                        if tx.send(w).is_err() {
+                            return;
+                        }
+                    }
+                }
+                None => {
+                    fails = fails.saturating_add(1);
+                    if auto_discover && fails >= REDISCOVER_AFTER_FAILS {
+                        eprintln!("aero-rs: lead wall {o} unreachable ({fails}×); listening for LAN beacon…");
+                        current = None;
+                        fails = 0;
+                    }
+                }
             }
         }
     });
-    rx
+    WallSync { rx, offset_ms, origin: shared_origin }
 }
 
 #[cfg(test)]
@@ -215,5 +430,25 @@ mod tests {
         ] {
             assert_eq!(parse(bad), None, "{bad}");
         }
+    }
+
+    #[test]
+    fn parses_beacon_payload() {
+        let ip: IpAddr = "192.168.1.42".parse().unwrap();
+        assert_eq!(parse_beacon("AERO-WALL 3000\n", ip), Some("http://192.168.1.42:3000".into()));
+        assert_eq!(parse_beacon("AERO-WALL 0", ip), None);
+        assert_eq!(parse_beacon("OTHER 3000", ip), None);
+        assert_eq!(origin_port("http://127.0.0.1:3300"), 3300);
+        assert_eq!(origin_port("http://aero-center.local"), 80);
+    }
+
+    #[test]
+    fn parses_http_date_rfc7231() {
+        // 2024-02-29T12:34:56Z (leap day) = 1709210096
+        assert_eq!(parse_http_date("Thu, 29 Feb 2024 12:34:56 GMT"), Some(1_709_210_096.0));
+        // 1970-01-01T00:00:00Z = 0
+        assert_eq!(parse_http_date("Thu, 01 Jan 1970 00:00:00 GMT"), Some(0.0));
+        assert_eq!(parse_http_date("not a date"), None);
+        assert_eq!(header_date_sec("HTTP/1.0 200 OK\r\nDate: Thu, 29 Feb 2024 12:34:56 GMT\r\n"), Some(1_709_210_096.0));
     }
 }

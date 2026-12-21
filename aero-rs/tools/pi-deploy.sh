@@ -1,10 +1,16 @@
 #!/usr/bin/env bash
 # Cross-builds aero-rs for Raspberry Pi 5 (aarch64, glibc 2.36 / Bookworm) and installs it
-# as a live systemd kiosk service on the target Pi.
+# as a live systemd kiosk + OTA updater on the target Pi.
 #
 # Usage:
 #   bash aero-rs/tools/pi-deploy.sh --build-only
-#   bash aero-rs/tools/pi-deploy.sh <user>@<pi-host> [--args "--wall http://lead:3300 --role center"]
+#   bash aero-rs/tools/pi-deploy.sh <user>@<pi-host> [--role solo|left|center|right] [--args "..."] [--update-url "https://.../manifest.json"]
+#
+# Role presets (when --args is omitted):
+#   solo   : --place hyderabad --clock live
+#   center : --role center --wall http://127.0.0.1:3000 --beacon
+#   left   : --role left --wall auto --audio 0
+#   right  : --role right --wall auto --audio 0
 #
 # One-time Mac prerequisites for cross-building:
 #   rustup target add aarch64-unknown-linux-gnu
@@ -15,14 +21,18 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 BUILD_ONLY=0
 TARGET=""
-AERO_ARGS="--place hyderabad --clock live"
+ROLE="solo"
+CUSTOM_ARGS=""
+UPDATE_URL=""
 
 while [[ $# -gt 0 ]]; do
 	case "$1" in
 		--build-only) BUILD_ONLY=1; shift ;;
-		--args) AERO_ARGS="$2"; shift 2 ;;
+		--role) ROLE="$2"; shift 2 ;;
+		--args) CUSTOM_ARGS="$2"; shift 2 ;;
+		--update-url) UPDATE_URL="$2"; shift 2 ;;
 		-h|--help)
-			sed -n '2,12p' "$0"
+			sed -n '2,18p' "$0"
 			exit 0
 			;;
 		*)
@@ -35,8 +45,17 @@ while [[ $# -gt 0 ]]; do
 	esac
 done
 
+case "$ROLE" in
+	solo)   DEFAULT_ARGS="--place hyderabad --clock live" ;;
+	center) DEFAULT_ARGS="--role center --wall http://127.0.0.1:3000 --beacon" ;;
+	left)   DEFAULT_ARGS="--role left --wall auto --audio 0" ;;
+	right)  DEFAULT_ARGS="--role right --wall auto --audio 0" ;;
+	*) echo "invalid --role '$ROLE' (expected solo|left|center|right)" >&2; exit 1 ;;
+esac
+AERO_ARGS="${CUSTOM_ARGS:-$DEFAULT_ARGS}"
+
 if [[ "$BUILD_ONLY" -eq 0 && -z "$TARGET" ]]; then
-	echo "usage: $0 --build-only | <user>@<pi-host> [--args \"...\"]" >&2
+	echo "usage: $0 --build-only | <user>@<pi-host> [--role solo|left|center|right] [--args \"...\"] [--update-url \"...\"]" >&2
 	exit 1
 fi
 
@@ -55,7 +74,13 @@ echo "==> Cross-building aero-rs for Raspberry Pi 5 (aarch64-unknown-linux-gnu.2
 cargo zigbuild --release --target aarch64-unknown-linux-gnu.2.36
 
 mkdir -p dist
-cp target/aarch64-unknown-linux-gnu/release/aero-rs tools/run.sh tools/aero-rs.service dist/
+cp target/aarch64-unknown-linux-gnu/release/aero-rs \
+	tools/run.sh \
+	tools/aero-rs.service \
+	tools/aero-rs-updater.sh \
+	tools/aero-rs-updater.service \
+	tools/aero-rs-updater.timer \
+	dist/
 REV="$(git rev-parse --short HEAD)$(git status --porcelain -- . | grep -q . && echo +dirty || true)"
 echo "==> Built dist/aero-rs ($REV)"
 
@@ -66,14 +91,16 @@ fi
 PI_USER="${TARGET%%@*}"
 [[ "$PI_USER" == "$TARGET" ]] && PI_USER="pi"
 
-echo "==> Copying bundle to $TARGET:~/aero-rs-deploy/ ..."
+echo "==> Copying bundle to $TARGET:~/aero-rs-deploy/ (role=${ROLE}) ..."
 rsync -a --partial dist/ "$TARGET:aero-rs-deploy/"
 
-echo "==> Installing systemd kiosk service on $TARGET ..."
-ssh -t "$TARGET" bash -s -- "$PI_USER" "$AERO_ARGS" <<'EOF'
+echo "==> Installing systemd kiosk + OTA updater on $TARGET ..."
+ssh -t "$TARGET" bash -s -- "$PI_USER" "$AERO_ARGS" "$UPDATE_URL" "$REV" <<'EOF'
 set -euo pipefail
 PI_USER="$1"
 AERO_ARGS="$2"
+UPDATE_URL="$3"
+REV="$4"
 
 # Check required Vulkan & X11 runtime libs
 MISSING=()
@@ -87,6 +114,9 @@ if [[ ${#MISSING[@]} -gt 0 ]]; then
 fi
 
 sudo install -m 0755 "$HOME/aero-rs-deploy/aero-rs" /usr/local/bin/aero-rs
+sudo install -m 0755 "$HOME/aero-rs-deploy/aero-rs-updater.sh" /usr/local/bin/aero-rs-updater.sh
+sudo mkdir -p /var/lib/aero-rs
+echo "$REV" | sudo tee /var/lib/aero-rs/version >/dev/null
 
 # Customize User/Group/XAUTHORITY for the SSH user
 sed \
@@ -95,10 +125,15 @@ sed \
 	-e "s|^Environment=XAUTHORITY=.*|Environment=XAUTHORITY=/home/${PI_USER}/.Xauthority|" \
 	"$HOME/aero-rs-deploy/aero-rs.service" | sudo tee /etc/systemd/system/aero-rs.service >/dev/null
 
+sudo install -m 0644 "$HOME/aero-rs-deploy/aero-rs-updater.service" /etc/systemd/system/aero-rs-updater.service
+sudo install -m 0644 "$HOME/aero-rs-deploy/aero-rs-updater.timer" /etc/systemd/system/aero-rs-updater.timer
+
 if [[ ! -f /etc/default/aero-rs ]]; then
 	sudo tee /etc/default/aero-rs >/dev/null <<ENV
 # Flags passed to /usr/local/bin/aero-rs
 AERO_ARGS="${AERO_ARGS}"
+# Optional OTA manifest URL (JSON: {"version","url","sha256"})
+AERO_UPDATE_URL="${UPDATE_URL}"
 ENV
 	echo "==> Wrote /etc/default/aero-rs"
 else
@@ -112,7 +147,7 @@ if systemctl is-active --quiet aero-kiosk 2>/dev/null; then
 fi
 
 sudo systemctl daemon-reload
-sudo systemctl enable --now aero-rs.service
+sudo systemctl enable --now aero-rs.service aero-rs-updater.timer
 sudo systemctl --no-pager --full status aero-rs.service | head -n 20
 EOF
 

@@ -13,23 +13,37 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 /// Cached board telemetry sampled once per second on a background thread so the render thread
-/// never blocks on `/sys` reads or spawning `vcgencmd pmic_read_adc` (which would spike p95).
+/// never blocks on `/sys` reads, `/run/aero/thermal.json`, or spawning `vcgencmd pmic_read_adc`.
 #[derive(Clone, Copy, Default)]
 struct BoardTelemetry {
     temp_c: Option<f64>,
     fan_rpm: Option<f64>,
     power_w: Option<f64>,
+    /// True when `health-check.sh` wrote `{"action":"shed"}` to `/run/aero/thermal.json` (e.g. under-voltage).
+    external_shed: bool,
+}
+
+fn parse_thermal_json(raw: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(raw)
+        .ok()
+        .and_then(|v| v.get("action")?.as_str().map(|a| a.eq_ignore_ascii_case("shed")))
+        .unwrap_or(false)
+}
+
+fn external_thermal_shed() -> bool {
+    let path = std::env::var("AERO_THERMAL_STATE_PATH").unwrap_or_else(|_| "/run/aero/thermal.json".into());
+    std::fs::read_to_string(path).map(|s| parse_thermal_json(&s)).unwrap_or(false)
 }
 
 fn telemetry() -> BoardTelemetry {
     static CELL: OnceLock<Arc<Mutex<BoardTelemetry>>> = OnceLock::new();
     let shared = CELL.get_or_init(|| {
-        let initial = BoardTelemetry { temp_c: temp_c(), fan_rpm: fan_rpm(), power_w: power_w() };
+        let initial = BoardTelemetry { temp_c: temp_c(), fan_rpm: fan_rpm(), power_w: power_w(), external_shed: external_thermal_shed() };
         let state = Arc::new(Mutex::new(initial));
         let bg = Arc::clone(&state);
         std::thread::spawn(move || loop {
             std::thread::sleep(Duration::from_secs(1));
-            let sample = BoardTelemetry { temp_c: temp_c(), fan_rpm: fan_rpm(), power_w: power_w() };
+            let sample = BoardTelemetry { temp_c: temp_c(), fan_rpm: fan_rpm(), power_w: power_w(), external_shed: external_thermal_shed() };
             if let Ok(mut guard) = bg.lock() {
                 *guard = sample;
             }
@@ -120,16 +134,23 @@ impl ThermalGuard {
         }
     }
 
-    /// Poll cached SoC temperature at most once every 5 seconds (zero render-thread I/O);
-    /// returns `Some((new_level, temp_c))` on transition.
+    /// Poll cached SoC temperature and `/run/aero/thermal.json` at most once every 5 seconds
+    /// (zero render-thread I/O); returns `Some((new_level, temp_c))` on transition.
     pub fn poll(&mut self) -> Option<(ThermalLevel, f64)> {
         let now = Instant::now();
         if self.last_poll.is_some_and(|t| now.duration_since(t) < Self::POLL_INTERVAL) {
             return None;
         }
         self.last_poll = Some(now);
-        let temp = telemetry().temp_c?;
-        self.update(temp).map(|lvl| (lvl, temp))
+        let t = telemetry();
+        let temp = t.temp_c.unwrap_or(0.0);
+        // External shed (e.g. Pi 5 PMIC under-voltage / throttle bits from health-check.sh)
+        // forces at least Warm shedding immediately even if SoC °C is below 76 °C.
+        let effective = if t.external_shed { temp.max(Self::WARM_ENTER_C) } else { temp };
+        if t.temp_c.is_none() && !t.external_shed {
+            return None;
+        }
+        self.update(effective).map(|lvl| (lvl, temp))
     }
 }
 
@@ -288,7 +309,7 @@ impl Meter {
         let fps = (!self.periods.is_empty()).then(|| 1000.0 / pct(&mut self.periods, 0.5));
         let p95 = (!self.periods.is_empty()).then(|| pct(&mut self.periods, 0.95));
         let cpu = (!self.cpu.is_empty()).then(|| pct(&mut self.cpu, 0.5));
-        let BoardTelemetry { temp_c: temp, fan_rpm: fan, power_w: power } = telemetry();
+        let BoardTelemetry { temp_c: temp, fan_rpm: fan, power_w: power, .. } = telemetry();
         let now = cpu_jiffies();
         let load = match (self.jiffies, now) {
             (Some((b0, t0)), Some((b1, t1))) if t1 > t0 => Some(100.0 * (b1 - b0) as f64 / (t1 - t0) as f64),
@@ -394,5 +415,12 @@ mod tests {
         // Cooling to <= 71 °C restores Normal.
         assert_eq!(g.update(70.9), Some(ThermalLevel::Normal));
         assert!(g.allow_bloom() && g.allow_haze());
+    }
+
+    #[test]
+    fn parses_external_thermal_json() {
+        assert!(parse_thermal_json(r#"{"action":"shed","temp":79}"#));
+        assert!(!parse_thermal_json(r#"{"action":"ok","temp":62}"#));
+        assert!(!parse_thermal_json("not json"));
     }
 }

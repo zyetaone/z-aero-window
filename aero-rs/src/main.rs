@@ -98,6 +98,8 @@ struct Args {
     blind_mode: bool,
     /// The kiosk server on this machine that takes the pane's fps and errors (loopback only there).
     status: Option<String>,
+    /// Broadcast a UDP LAN beacon so outer panes (`--wall auto`) find this lead Pi without fixed IPs.
+    beacon: bool,
 }
 
 fn args() -> Args {
@@ -150,6 +152,9 @@ fn args() -> Args {
         live: get("--clock").as_deref() == Some("live"),
         // --status, else the wall's own server when that is this machine.
         status: get("--status").or_else(|| get("--wall").filter(|w| w.contains("//localhost") || w.contains("//127.0.0.1"))),
+        beacon: v.iter().any(|a| a == "--beacon")
+            || (get("--role").as_deref() == Some("center")
+                && get("--wall").is_some_and(|w| w.contains("//localhost") || w.contains("//127.0.0.1"))),
     }
 }
 
@@ -1284,8 +1289,8 @@ struct App {
     renderer: Option<Renderer>,
     meter: Option<meter::Meter>,
     start: Instant,
-    /// The wall's new versions, and a changeover being built: its due second and the next scene.
-    wall: Option<std::sync::mpsc::Receiver<wall::Wall>>,
+    /// The wall's live sync handle (pushes + lead clock offset + auto-discovery), and a pending changeover.
+    wall: Option<wall::WallSync>,
     next: Option<(f64, std::thread::JoinHandle<Scene>)>,
     /// Frames in a row with no surface texture: X restarted or the device was lost.
     lost: u32,
@@ -1294,8 +1299,10 @@ struct App {
     last_wall: Option<wall::Wall>,
     /// Where the scene being built is, for the blind's label.
     next_place: Option<String>,
-    /// Frames presented, for the heartbeat thread.
+    /// Frames presented and blank state, for the watchdog / heartbeat thread.
     frames: std::sync::Arc<std::sync::atomic::AtomicU32>,
+    blank_flag: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    notified_ready: bool,
     touch: Touch,
     sound: Option<audio::Sound>,
     thermal: meter::ThermalGuard,
@@ -1455,19 +1462,29 @@ fn change_step(now: f64, next: Option<(f64, bool)>, on_wall: bool, departing: bo
 }
 
 impl App {
+    /// Lead-locked wall time when synced to a wall, or local Unix time when flying solo.
+    fn wall_now(&self) -> f64 {
+        self.wall.as_ref().map_or_else(unix_now, wall::WallSync::wall_now)
+    }
+
     /// A wall push: build its scene off the render thread now; swap it in on applyAt (main.ts
-    /// reloads then, under its blind). ponytail: no blind, the frame just changes on the second.
+    /// reloads then, under its blind).
     fn changeover(&mut self) {
-        if let Some(w) = self.wall.as_ref().and_then(|rx| rx.try_iter().last()) {
-            let due = w.apply_at.min(unix_now() + wall::MAX_WAIT_SEC);
-            let a = self.args.plan(Some(&w), due);
+        let now = self.wall_now();
+        if let Some(w) = self.wall.as_ref().and_then(|ws| ws.rx.try_iter().last()) {
+            let due = w.apply_at.min(now + wall::MAX_WAIT_SEC);
+            let mut a = self.args.plan(Some(&w), due);
+            if let Some(live_origin) = self.wall.as_ref().and_then(wall::WallSync::current_origin) {
+                a.wall = Some(live_origin);
+            }
             (self.slot, self.last_wall) = (flight::slot_at(due), Some(w.clone()));
+            self.blank_flag.store(a.blank, std::sync::atomic::Ordering::Relaxed);
             // The push's sound starts with its build: a playlist or volume change is not held for the picture.
             self.sound = None;
             self.sound = sound_for(&a);
-            eprintln!("aero-rs: wall v{} ({}) due in {:.1}s", w.version, a.place, due - unix_now());
+            eprintln!("aero-rs: wall v{} ({}) due in {:.1}s", w.version, a.place, due - now);
             // Never drop a field silently: say it here and on /admin, where a pane's last error shows.
-            if let Some(o) = &self.args.wall {
+            if let Some(o) = &a.wall {
                 report_unmet(&w, o);
             }
             self.next_place = Some(a.place.clone());
@@ -1475,21 +1492,21 @@ impl App {
         }
         // main.ts: every 10-minute slot is a fresh flight (a new city when following the rotation, new
         // weather, a new track). The next visit is built ahead and swapped in on the slot's second, the
-        // same second on every pane. ponytail: two scenes in memory for the lead; shorten it if the Pi minds.
+        // same second on every pane.
         else if self.wall.is_some() && self.next.is_none() && self.last_wall.as_ref().is_none_or(|w| w.mode.is_none()) {
-            let ahead = flight::slot_at(unix_now() + ROLLOVER_LEAD_SEC);
+            let ahead = flight::slot_at(now + ROLLOVER_LEAD_SEC);
             // `!=`: a clock stepped back (NTP) re-plans for the slot it is now in, not the one it left.
             if ahead != self.slot {
                 let due = ahead * flight::DWELL_SEC;
                 let a = self.args.plan(self.last_wall.as_ref(), due);
-                eprintln!("aero-rs: slot {ahead} ({}) due in {:.1}s", a.place, due - unix_now());
+                eprintln!("aero-rs: slot {ahead} ({}) due in {:.1}s", a.place, due - now);
                 self.slot = ahead;
                 self.next_place = Some(a.place.clone());
                 self.next = Some((due, std::thread::spawn(move || Scene::load(&a))));
             }
         }
         // main.ts: a wall's change happens under the blind, which comes down just ahead of the second.
-        let (covering, ready) = change_step(unix_now(), self.next.as_ref().map(|(due, h)| (*due, h.is_finished())), self.wall.is_some(), self.touch.departing, self.touch.blind);
+        let (covering, ready) = change_step(now, self.next.as_ref().map(|(due, h)| (*due, h.is_finished())), self.wall.is_some(), self.touch.departing, self.touch.blind);
         // A wall pane takes no touch, so its blind follows the change alone: a push that moves the
         // second, or a clock stepped back, lets it up again.
         if self.wall.is_some() {
@@ -1505,7 +1522,7 @@ impl App {
             (self.touch.target, self.touch.departing, self.next_place) = (0.0, false, None);
             return eprintln!("aero-rs: the next scene failed to load; staying put");
         };
-        eprintln!("aero-rs: changed over {:+.2}s from the wall's second", unix_now() - due);
+        eprintln!("aero-rs: changed over {:+.2}s from the wall's second", self.wall_now() - due);
         self.renderer = Some(Renderer::new(r.device.clone(), r.queue.clone(), cfg.format, self.args.msaa, &scene, cfg.width, cfg.height));
         scene.release_uploaded();
         self.scene = Some(scene);
@@ -1646,8 +1663,8 @@ impl ApplicationHandler for App {
                 self.lost = 0;
                 // CPU ms: from a free swapchain image to submitted work, vsync wait excluded.
                 let cpu = Instant::now();
-                // A wall pane flies on the real clock, as aero-3's Date.now(), so its panes agree.
-                let sec = if self.wall.is_some() { unix_now() } else { self.args.sec + self.start.elapsed().as_secs_f64() };
+                // A wall pane flies on the lead-locked clock so all 3 panes stay synced even without NTP.
+                let sec = self.wall.as_ref().map_or_else(|| self.args.sec + self.start.elapsed().as_secs_f64(), wall::WallSync::wall_now);
                 if scene.live {
                     // The day follows the real moment too, so the sun and moon do not jump a day
                     // when the solar hour wraps at midnight (half a day's margin for the floor).
@@ -1673,6 +1690,10 @@ impl ApplicationHandler for App {
                 window.pre_present_notify();
                 r.queue.present(frame);
                 self.frames.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if !self.notified_ready {
+                    self.notified_ready = true;
+                    notify_systemd("READY=1");
+                }
                 let Some(m) = self.meter.as_mut() else { return };
                 m.frame(cpu_ms);
                 if self.args.seconds.is_some_and(|s| self.start.elapsed().as_secs_f64() >= s) {
@@ -1730,22 +1751,70 @@ fn report_unmet(w: &wall::Wall, origin: &str) {
     std::thread::spawn(move || wall::post(&o, "/api/error", &note));
 }
 
-/// What aero-3's page tells the kiosk server on its own machine (ops/kiosk.ts): the frame rate every
-/// 30 s (a hung renderer reports 0), and a panic's message as the pane's last error. health-check.sh
-/// carries both to /admin, so a Rust pane shows there as a browser pane does.
-fn heartbeat(origin: String, frames: std::sync::Arc<std::sync::atomic::AtomicU32>) {
-    let o = origin.clone();
-    let hook = std::panic::take_hook();
-    std::panic::set_hook(Box::new(move |info| {
-        let _ = wall::post(&o, "/api/error", &format!("aero-rs: {info}").chars().take(180).collect::<String>());
-        hook(info);
-    }));
-    let mut t = Instant::now();
-    std::thread::spawn(move || loop {
-        std::thread::sleep(std::time::Duration::from_secs(30));
-        // Over the time since the last count, which a slow post stretches past 30 s.
-        let fps = frames.swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / std::mem::replace(&mut t, Instant::now()).elapsed().as_secs_f64();
-        let _ = wall::post(&origin, "/api/fps", &format!("{fps:.1}"));
+/// Send a systemd sd_notify datagram (e.g. `READY=1` or `WATCHDOG=1`) on Linux when `NOTIFY_SOCKET` is set.
+#[cfg(target_os = "linux")]
+fn notify_systemd(msg: &str) {
+    if let Ok(path) = std::env::var("NOTIFY_SOCKET") {
+        let addr = path.strip_prefix('@').map_or(path.as_str(), |s| s);
+        if let Ok(sock) = std::os::unix::net::UnixDatagram::unbound() {
+            let _ = sock.send_to(msg.as_bytes(), addr);
+        }
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn notify_systemd(_msg: &str) {}
+
+/// Watchdog & fleet heartbeat thread:
+/// - Pets systemd `WATCHDOG=1` every 15 s while frames are advancing (or in standby).
+/// - Posts `/api/fps` every 30 s when `--status` is set, and hooks panics to `/api/error`.
+/// - Exits with code 1 if the renderer is wedged (0 frames for 60 s while active) so systemd restarts it.
+fn watchdog_and_heartbeat(
+    status_origin: Option<String>,
+    frames: std::sync::Arc<std::sync::atomic::AtomicU32>,
+    blank: std::sync::Arc<std::sync::atomic::AtomicBool>,
+) {
+    if let Some(o) = status_origin.clone() {
+        let hook = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            let _ = wall::post(&o, "/api/error", &format!("aero-rs: {info}").chars().take(180).collect::<String>());
+            hook(info);
+        }));
+    }
+    std::thread::spawn(move || {
+        let mut t = Instant::now();
+        let mut accum_frames: u32 = 0;
+        let mut stalled_ticks: u32 = 0;
+        let mut tick: u32 = 0;
+        loop {
+            std::thread::sleep(std::time::Duration::from_secs(15));
+            tick += 1;
+            let n = frames.swap(0, std::sync::atomic::Ordering::Relaxed);
+            accum_frames = accum_frames.saturating_add(n);
+            let is_blank = blank.load(std::sync::atomic::Ordering::Relaxed);
+            if n > 0 || is_blank {
+                stalled_ticks = 0;
+                notify_systemd("WATCHDOG=1");
+            } else {
+                stalled_ticks += 1;
+                if stalled_ticks >= 4 {
+                    let msg = "aero-rs: renderer wedged (0 frames for 60s), exiting for systemd restart";
+                    eprintln!("{msg}");
+                    if let Some(ref o) = status_origin {
+                        let _ = wall::post(o, "/api/error", msg);
+                    }
+                    std::process::exit(1);
+                }
+            }
+            if tick.is_multiple_of(2) {
+                let elapsed = std::mem::replace(&mut t, Instant::now()).elapsed().as_secs_f64();
+                let fps = accum_frames as f64 / elapsed.max(0.001);
+                accum_frames = 0;
+                if let Some(ref o) = status_origin {
+                    let _ = wall::post(o, "/api/fps", &format!("{fps:.1}"));
+                }
+            }
+        }
     });
 }
 
@@ -1757,26 +1826,66 @@ fn main() {
     if let Some(secs) = a.watch {
         return meter::watch(secs, a.csv.as_deref());
     }
+    // Lead Pi UDP LAN beacon so outer panes (`--wall auto`) find us automatically.
+    if a.beacon {
+        let port = a.wall.as_deref().map_or(3000, wall::origin_port);
+        eprintln!("aero-rs: broadcasting LAN wall beacon on udp/{} (port {port})", wall::BEACON_PORT);
+        wall::broadcast_beacon(port);
+    }
     // main.ts: the wall as it stands at boot (three tries), then a poll every 5 s.
     let (a, wall, last_wall) = match a.wall.clone() {
-        Some(origin) => {
-            let boot = wall::fetch(&origin);
-            eprintln!("aero-rs: wall {origin}: {}", boot.as_ref().map_or("unreachable, flying the flags".into(), |w| format!("v{}", w.version)));
-            if let Some(w) = &boot {
-                report_unmet(w, &origin);
+        Some(spec) => {
+            let auto = spec.eq_ignore_ascii_case("auto");
+            let (resolved, boot, offset_ms) = wall::connect_boot(&spec);
+            eprintln!(
+                "aero-rs: wall {}: {} (clock offset {:+.2}s)",
+                resolved.as_deref().unwrap_or("auto"),
+                boot.as_ref().map_or("unreachable, flying the flags".into(), |w| format!("v{}", w.version)),
+                offset_ms as f64 / 1000.0
+            );
+            if let (Some(w), Some(o)) = (&boot, &resolved) {
+                report_unmet(w, o);
             }
-            let run = a.plan(boot.as_ref(), unix_now());
-            (run, Some(wall::follow(origin, boot.as_ref().map_or(0.0, |w| w.version))), boot)
+            let now = unix_now() + offset_ms as f64 / 1000.0;
+            let mut run = a.plan(boot.as_ref(), now);
+            if let Some(ref o) = resolved {
+                run.wall = Some(o.clone());
+            }
+            let sync = wall::follow(resolved, auto, boot.as_ref().map_or(0.0, |w| w.version), offset_ms);
+            (run, Some(sync), boot)
         }
         None => (a, None, None),
     };
     let frames = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
-    if let Some(origin) = a.status.clone() {
-        heartbeat(origin, frames.clone());
+    let blank_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(a.blank));
+    if a.status.is_some() || std::env::var("NOTIFY_SOCKET").is_ok() {
+        watchdog_and_heartbeat(a.status.clone(), frames.clone(), blank_flag.clone());
     }
+    let slot_now = wall.as_ref().map_or_else(unix_now, wall::WallSync::wall_now);
     let el = EventLoop::new().expect("event loop");
     let sound = sound_for(&a);
-    let mut app = App { args: a, scene: None, window: None, surface: None, config: None, renderer: None, meter: None, start: Instant::now(), wall, next: None, lost: 0, slot: flight::slot_at(unix_now()), last_wall, next_place: None, frames, touch: Touch::default(), sound, thermal: meter::ThermalGuard::new() };
+    let mut app = App {
+        args: a,
+        scene: None,
+        window: None,
+        surface: None,
+        config: None,
+        renderer: None,
+        meter: None,
+        start: Instant::now(),
+        wall,
+        next: None,
+        lost: 0,
+        slot: flight::slot_at(slot_now),
+        last_wall,
+        next_place: None,
+        frames,
+        blank_flag,
+        notified_ready: false,
+        touch: Touch::default(),
+        sound,
+        thermal: meter::ThermalGuard::new(),
+    };
     el.run_app(&mut app).expect("run");
 }
 
