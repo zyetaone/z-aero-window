@@ -608,12 +608,17 @@ fn heart_in(p: vec2<f32>) -> bool {
 @fragment
 fn cabin_fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     let edge = f.ui.x * f.screen.y;
+    let e = (pos.xy / f.screen.xy - 0.5) * 2.0;
     if pos.y < edge {
         // A plain cabin blind: warm plastic, faint ribs, a darker lip with its handle at the bottom.
         let rib = 0.96 + 0.04 * sin(pos.y * 0.35);
         let lip = smoothstep(edge - 26.0, edge - 20.0, pos.y);
         let grip = lip * (1.0 - smoothstep(60.0, 70.0, abs(pos.x - f.screen.x * 0.5)));
-        var c = vec3(0.9, 0.9, 0.9) * rib * (1.0 - 0.2 * lip) * (1.0 - 0.3 * grip);
+        // Past aero-3: subtle side-track recess shadow, top valance shade, and night ambient cabin dimming.
+        let track_shade = 1.0 - smoothstep(0.88, 1.0, abs(e.x)) * 0.28 * f.look.w;
+        let valance_shade = 1.0 - (1.0 - smoothstep(0.0, 28.0, pos.y)) * 0.16 * f.look.w;
+        let cabin_light = mix(vec3(1.0), vec3(0.46, 0.48, 0.55), f.sun.w * 0.85 * f.look.w);
+        var c = vec3(0.9, 0.9, 0.9) * rib * (1.0 - 0.2 * lip) * (1.0 - 0.3 * grip) * track_shade * valance_shade * cabin_light;
         // Where the wall is going, and the hour there, pressed into the blind once it is most of the way down.
         // One column on the pane's centre line, its middle at the blind's middle: the heart, the
         // origin (small, faint), a chevron, the destination (the largest thing), the hour.
@@ -675,7 +680,6 @@ fn cabin_fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     }
     // Past aero-3: Aero-1 sculpted aircraft window recess, night-reactive rim darkening,
     // subtle curved acrylic sheen, and soft blind cast shadow (gated on f.look.w so --look aero3 is untouched).
-    let e = (pos.xy / f.screen.xy - 0.5) * 2.0;
     let aspect = f.screen.x / max(f.screen.y, 1.0);
     let p_win = vec2(e.x * aspect, e.y);
     let b_win = vec2(max(aspect - 0.24, 0.1), 0.76);

@@ -1361,24 +1361,32 @@ impl App {
         }
     }
 
+    /// Trigger a lone-pane departure to another city (used by blind drag and `N` key).
+    fn depart_next(&mut self) {
+        if self.wall.is_some() || self.touch.departing {
+            return;
+        }
+        self.touch.departed = Some(Instant::now());
+        let ids: Vec<&str> = flight::PLACE_IDS.iter().copied().filter(|p| *p != self.args.place).collect();
+        let place = ids[((flight::hash(unix_now() * 1000.0) * ids.len() as f64) as usize).min(ids.len() - 1)];
+        let mut a = self.args.clone();
+        a.place = place.into();
+        a.sec = unix_now();
+        a.clock = self.scene.as_ref().map_or(a.clock, |s| s.clock);
+        eprintln!("aero-rs: blind down, departing for {place}");
+        self.args = a.clone();
+        self.next_place = Some(a.place.clone());
+        self.next = Some((0.0, std::thread::spawn(move || Scene::load(&a))));
+        (self.touch.target, self.touch.departing) = (1.0, true);
+    }
+
     fn release(&mut self) {
         let Some((t0, (_, y0))) = self.touch.press.take() else { return };
         let (dy, dt) = (self.touch.at.1 - y0, t0.elapsed().as_secs_f64());
         if self.touch.dragging {
             // cabin.ts BLIND_DEPART_PX: past 120 px down the finger has voted for a new city.
             if dy > 120.0 && self.touch.departed.is_none_or(|t| t.elapsed().as_secs_f64() > DEPART_COOLDOWN_SEC) {
-                self.touch.departed = Some(Instant::now());
-                let ids: Vec<&str> = flight::PLACE_IDS.iter().copied().filter(|p| *p != self.args.place).collect();
-                let place = ids[((flight::hash(unix_now() * 1000.0) * ids.len() as f64) as usize).min(ids.len() - 1)];
-                let mut a = self.args.clone();
-                a.place = place.into();
-                a.sec = unix_now();
-                a.clock = self.scene.as_ref().map_or(a.clock, |s| s.clock);
-                eprintln!("aero-rs: blind down, departing for {place}");
-                self.args = a.clone();
-                self.next_place = Some(a.place.clone());
-                self.next = Some((0.0, std::thread::spawn(move || Scene::load(&a))));
-                (self.touch.target, self.touch.departing) = (1.0, true);
+                self.depart_next();
             } else {
                 self.touch.target = 0.0;
             }
@@ -1558,6 +1566,33 @@ impl ApplicationHandler for App {
                 }
                 el.exit();
             }
+            // Standalone/windowed preview shortcuts (disabled on wall-synced kiosk panes).
+            WindowEvent::KeyboardInput { event: KeyEvent { logical_key, state: ElementState::Pressed, .. }, .. } if self.wall.is_none() => match logical_key {
+                Key::Named(NamedKey::Space) if !self.touch.departing => {
+                    self.touch.target = if self.touch.target > 0.5 { 0.0 } else { 1.0 };
+                }
+                Key::Named(NamedKey::ArrowLeft) => {
+                    if let Some(s) = self.scene.as_mut() {
+                        s.live = false;
+                        s.set_clock(s.clock - 1.0);
+                    }
+                }
+                Key::Named(NamedKey::ArrowRight) => {
+                    if let Some(s) = self.scene.as_mut() {
+                        s.live = false;
+                        s.set_clock(s.clock + 1.0);
+                    }
+                }
+                Key::Character(ref ch) => match ch.as_str() {
+                    "b" | "B" if !self.touch.departing => {
+                        self.touch.target = if self.touch.target > 0.5 { 0.0 } else { 1.0 };
+                    }
+                    "c" | "C" => self.touch.clock_on = !self.touch.clock_on,
+                    "n" | "N" => self.depart_next(),
+                    _ => {}
+                },
+                _ => {}
+            },
             WindowEvent::Resized(s) if s.width > 0 && s.height > 0 => {
                 let (Some(cfg), Some(surface), Some(r)) = (self.config.as_mut(), self.surface.as_ref(), self.renderer.as_mut()) else { return };
                 (cfg.width, cfg.height) = (s.width, s.height);
@@ -1749,7 +1784,7 @@ mod tests {
         assert_eq!(step(110.5, Some((110.0, true)), true, false, 1.0), (true, true));
         // A push that moves the second later lets the blind up again; so does nothing pending
         // (a swap done, or a load that failed).
-        assert_eq!(step(109.0, Some((130.0, false)), true, false, 1.0).0, false);
+        assert!(!step(109.0, Some((130.0, false)), true, false, 1.0).0);
         assert_eq!(step(111.0, None, true, false, 1.0), (false, false));
         // A lone pane: a departure waits for its blind; a plain swap does not need one.
         assert_eq!(step(5.0, Some((0.0, true)), false, true, 0.5), (false, false));

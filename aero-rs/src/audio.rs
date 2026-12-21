@@ -46,34 +46,63 @@ fn drone_wav() -> Vec<u8> {
     wav
 }
 
-/// The player's command for one source at a volume of 0..1, or None if neither player is installed.
-fn player(src: &str, volume: f64, forever: bool) -> Option<Command> {
-    let has = |bin: &str| Command::new(bin).arg("-version").stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok();
-    let vol = (volume.clamp(0.0, 1.0) * 100.0).round().to_string();
-    let mut c;
-    if has("mpv") {
-        c = Command::new("mpv");
-        c.args(["--no-video", "--really-quiet", &format!("--volume={vol}")]);
-        if forever {
-            c.arg("--loop=inf");
-        }
-    } else if has("ffplay") {
-        c = Command::new("ffplay");
-        c.args(["-nodisp", "-loglevel", "quiet", "-autoexit", "-volume", &vol]);
-        if forever {
-            c.args(["-loop", "0"]);
-        }
-    } else {
-        return None;
-    }
-    c.arg(src).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
-    Some(c)
+#[derive(Clone, Copy)]
+enum Player {
+    Mpv,
+    Ffplay,
+    /// Built-in macOS audio player so local Mac testing plays the cabin drone without extra installs.
+    Afplay,
 }
 
-/// The sound while it lives: dropping it stops the player.
+impl Player {
+    fn detect() -> Option<Self> {
+        let has = |bin: &str, flag: &str| Command::new(bin).arg(flag).stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok();
+        if has("mpv", "-version") {
+            Some(Self::Mpv)
+        } else if has("ffplay", "-version") {
+            Some(Self::Ffplay)
+        } else if cfg!(target_os = "macos") && has("afplay", "-h") {
+            Some(Self::Afplay)
+        } else {
+            None
+        }
+    }
+
+    fn command(self, src: &str, volume: f64, forever: bool) -> Command {
+        let vol_pct = (volume.clamp(0.0, 1.0) * 100.0).round().to_string();
+        let mut c = match self {
+            Self::Mpv => {
+                let mut cmd = Command::new("mpv");
+                cmd.args(["--no-video", "--really-quiet", &format!("--volume={vol_pct}")]);
+                if forever {
+                    cmd.arg("--loop=inf");
+                }
+                cmd
+            }
+            Self::Ffplay => {
+                let mut cmd = Command::new("ffplay");
+                cmd.args(["-nodisp", "-loglevel", "quiet", "-autoexit", "-volume", &vol_pct]);
+                if forever {
+                    cmd.args(["-loop", "0"]);
+                }
+                cmd
+            }
+            Self::Afplay => {
+                let mut cmd = Command::new("afplay");
+                cmd.args(["-v", &format!("{:.2}", volume.clamp(0.0, 1.0))]);
+                cmd
+            }
+        };
+        c.arg(src).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+        c
+    }
+}
+
+/// The sound while it lives: dropping it stops the player and removes any temporary drone WAV.
 pub struct Sound {
     stop: Arc<AtomicBool>,
     child: Arc<Mutex<Option<Child>>>,
+    temp_wav: Option<std::path::PathBuf>,
 }
 
 impl Drop for Sound {
@@ -83,32 +112,37 @@ impl Drop for Sound {
             let _ = c.kill();
             let _ = c.wait();
         }
+        if let Some(path) = self.temp_wav.take() {
+            let _ = std::fs::remove_file(path);
+        }
     }
 }
 
 /// The drone, or the wall's playlist round and round (a track that fails is skipped, as media.ts).
 pub fn start(origin: Option<&str>, tracks: &[String], volume: f64) -> Option<Sound> {
+    let Some(player) = Player::detect() else {
+        eprintln!("aero-rs: no sound: neither mpv nor ffplay is installed");
+        return None;
+    };
+    let mut temp_wav = None;
     let sources: Vec<String> = match origin {
         Some(o) if !tracks.is_empty() => tracks.iter().map(|id| format!("{}/media/{id}", o.trim_end_matches('/'))).collect(),
         _ => {
-            let path = std::env::temp_dir().join("aero-rs-drone.wav");
+            let path = std::env::temp_dir().join(format!("aero-rs-drone-{}.wav", std::process::id()));
             std::fs::File::create(&path).and_then(|mut f| f.write_all(&drone_wav())).ok()?;
+            temp_wav = Some(path.clone());
             vec![path.to_string_lossy().into_owned()]
         }
     };
-    let forever = sources.len() == 1;
-    player(&sources[0], volume, forever).or_else(|| {
-        eprintln!("aero-rs: no sound: neither mpv nor ffplay is installed");
-        None
-    })?;
-    let sound = Sound { stop: Arc::new(AtomicBool::new(false)), child: Arc::new(Mutex::new(None)) };
+    let forever = sources.len() == 1 && !matches!(player, Player::Afplay);
+    let sound = Sound { stop: Arc::new(AtomicBool::new(false)), child: Arc::new(Mutex::new(None)), temp_wav };
     let (stop, child) = (sound.stop.clone(), sound.child.clone());
     std::thread::spawn(move || {
         for src in sources.iter().cycle() {
             if stop.load(Ordering::Relaxed) {
                 return;
             }
-            let Some(Ok(c)) = player(src, volume, forever).map(|mut c| c.spawn()) else { return };
+            let Ok(c) = player.command(src, volume, forever).spawn() else { return };
             *child.lock().unwrap() = Some(c);
             // Poll, so Drop can take the child and kill it without waiting on this thread.
             loop {
@@ -118,8 +152,10 @@ pub fn start(origin: Option<&str>, tracks: &[String], volume: f64) -> Option<Sou
                     _ => break,
                 }
             }
-            // A player that dies at once must not spin: a breath between tracks.
-            std::thread::sleep(std::time::Duration::from_millis(500));
+            if !matches!(player, Player::Afplay) {
+                // A player that dies at once must not spin: a breath between tracks.
+                std::thread::sleep(std::time::Duration::from_millis(500));
+            }
         }
     });
     Some(sound)

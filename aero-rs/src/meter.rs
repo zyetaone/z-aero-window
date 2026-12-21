@@ -9,7 +9,35 @@
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::Write;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
+
+/// Cached board telemetry sampled once per second on a background thread so the render thread
+/// never blocks on `/sys` reads or spawning `vcgencmd pmic_read_adc` (which would spike p95).
+#[derive(Clone, Copy, Default)]
+struct BoardTelemetry {
+    temp_c: Option<f64>,
+    fan_rpm: Option<f64>,
+    power_w: Option<f64>,
+}
+
+fn telemetry() -> BoardTelemetry {
+    static CELL: OnceLock<Arc<Mutex<BoardTelemetry>>> = OnceLock::new();
+    let shared = CELL.get_or_init(|| {
+        let initial = BoardTelemetry { temp_c: temp_c(), fan_rpm: fan_rpm(), power_w: power_w() };
+        let state = Arc::new(Mutex::new(initial));
+        let bg = Arc::clone(&state);
+        std::thread::spawn(move || loop {
+            std::thread::sleep(Duration::from_secs(1));
+            let sample = BoardTelemetry { temp_c: temp_c(), fan_rpm: fan_rpm(), power_w: power_w() };
+            if let Ok(mut guard) = bg.lock() {
+                *guard = sample;
+            }
+        });
+        state
+    });
+    shared.lock().map(|g| *g).unwrap_or_default()
+}
 
 pub const WARMUP_S: f64 = 180.0;
 
@@ -92,14 +120,15 @@ impl ThermalGuard {
         }
     }
 
-    /// Poll SoC temperature at most once every 5 seconds; returns `Some((new_level, temp_c))` on transition.
+    /// Poll cached SoC temperature at most once every 5 seconds (zero render-thread I/O);
+    /// returns `Some((new_level, temp_c))` on transition.
     pub fn poll(&mut self) -> Option<(ThermalLevel, f64)> {
         let now = Instant::now();
         if self.last_poll.is_some_and(|t| now.duration_since(t) < Self::POLL_INTERVAL) {
             return None;
         }
         self.last_poll = Some(now);
-        let temp = temp_c()?;
+        let temp = telemetry().temp_c?;
         self.update(temp).map(|lvl| (lvl, temp))
     }
 }
@@ -259,7 +288,7 @@ impl Meter {
         let fps = (!self.periods.is_empty()).then(|| 1000.0 / pct(&mut self.periods, 0.5));
         let p95 = (!self.periods.is_empty()).then(|| pct(&mut self.periods, 0.95));
         let cpu = (!self.cpu.is_empty()).then(|| pct(&mut self.cpu, 0.5));
-        let (temp, fan, power) = (temp_c(), fan_rpm(), power_w());
+        let BoardTelemetry { temp_c: temp, fan_rpm: fan, power_w: power } = telemetry();
         let now = cpu_jiffies();
         let load = match (self.jiffies, now) {
             (Some((b0, t0)), Some((b1, t1))) if t1 > t0 => Some(100.0 * (b1 - b0) as f64 / (t1 - t0) as f64),
