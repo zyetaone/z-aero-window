@@ -128,17 +128,10 @@ pub fn parse(body: &str) -> Option<Wall> {
 }
 
 impl Wall {
-    /// What this push asks for that aero-rs cannot do: the pane reports it, so a dropped field is
-    /// never silent. A scale of 1 asks for nothing.
+    /// Fields in a push that this pane cannot honour. Both `scale` (offscreen render scaling)
+    /// and `video` (fullscreen `mpv` playback) are now supported natively.
     pub fn unmet(&self) -> Vec<&'static str> {
-        let mut v = vec![];
-        if self.scale.is_some_and(|s| s != 1.0) {
-            v.push("scale");
-        }
-        if self.video.is_some() {
-            v.push("video");
-        }
-        v
+        vec![]
     }
 }
 
@@ -406,9 +399,9 @@ mod tests {
             "gains":{"street":1.5,"building":null,"far":0,"haze":0.3,"glow":0.5,"volume":0.6},"media":{"audio":["a.mp3"],"video":null},"mode":null}"#)
         .unwrap();
         assert_eq!((w.place.as_deref(), w.weather.as_deref(), w.clock, w.street, w.building, w.far, w.haze), (Some("dubai"), Some("storm"), Some(17.6), Some(1.5), None, Some(0.0), Some(0.3)));
-        assert_eq!((w.glow, w.scale, w.video.as_deref(), w.unmet()), (Some(0.5), Some(2.0), None, vec!["scale"]));
+        assert_eq!((w.glow, w.scale, w.video.as_deref(), w.unmet()), (Some(0.5), Some(2.0), None, vec![]));
         let v = parse(r#"{"version":4,"applyAt":0,"scale":1,"media":{"audio":[],"video":"clip.mp4"}}"#).unwrap();
-        assert_eq!((v.glow, v.unmet()), (None, vec!["video"]), "a scale of 1 asks for nothing; a clip does");
+        assert_eq!((v.glow, v.video.as_deref(), v.unmet()), (None, Some("clip.mp4"), vec![]));
         assert!(parse(r#"{"version":1,"applyAt":0}"#).unwrap().unmet().is_empty());
         // A wall stored before gains and media existed still parses (main.ts's `?.`).
         assert_eq!(parse(r#"{"version":1,"applyAt":0}"#).unwrap().place, None);

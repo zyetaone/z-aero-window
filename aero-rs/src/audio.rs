@@ -161,6 +161,41 @@ pub fn start(origin: Option<&str>, tracks: &[String], volume: f64) -> Option<Sou
     Some(sound)
 }
 
+/// Play a wall-pushed fullscreen video clip (`{origin}/media/{id}`) via `mpv` on a loop.
+/// Returns `None` if `mpv` is not installed so the caller can report it to `/api/error`.
+pub fn start_video(origin: &str, id: &str, volume: f64, muted: bool) -> Option<Sound> {
+    let has_mpv = Command::new("mpv").arg("-version").stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok();
+    if !has_mpv {
+        eprintln!("aero-rs: cannot play video '{id}': mpv is not installed");
+        return None;
+    }
+    let url = format!("{}/media/{id}", origin.trim_end_matches('/'));
+    let vol_pct = (volume.clamp(0.0, 1.0) * 100.0).round().to_string();
+    let sound = Sound { stop: Arc::new(AtomicBool::new(false)), child: Arc::new(Mutex::new(None)), temp_wav: None };
+    let (stop, child) = (sound.stop.clone(), sound.child.clone());
+    std::thread::spawn(move || {
+        while !stop.load(Ordering::Relaxed) {
+            let mut cmd = Command::new("mpv");
+            cmd.args(["--fs", "--loop=inf", "--really-quiet", "--no-osc", "--no-osd-bar", &format!("--volume={vol_pct}")]);
+            if muted {
+                cmd.arg("--mute=yes");
+            }
+            cmd.arg(&url).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+            let Ok(c) = cmd.spawn() else { return };
+            *child.lock().unwrap() = Some(c);
+            loop {
+                std::thread::sleep(std::time::Duration::from_millis(250));
+                match child.lock().unwrap().as_mut().map(|c| c.try_wait()) {
+                    Some(Ok(None)) => {}
+                    _ => break,
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(500));
+        }
+    });
+    Some(sound)
+}
+
 #[cfg(test)]
 mod tests {
     #[test]

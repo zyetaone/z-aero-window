@@ -100,6 +100,10 @@ struct Args {
     status: Option<String>,
     /// Broadcast a UDP LAN beacon so outer panes (`--wall auto`) find this lead Pi without fixed IPs.
     beacon: bool,
+    /// Render resolution divisor (1.0 native .. 3.0 third-res upscaled), from --scale or wall push.
+    scale: f64,
+    /// Fullscreen video clip media id pushed by the wall (played via mpv).
+    video: Option<String>,
 }
 
 fn args() -> Args {
@@ -155,6 +159,8 @@ fn args() -> Args {
         beacon: v.iter().any(|a| a == "--beacon")
             || (get("--role").as_deref() == Some("center")
                 && get("--wall").is_some_and(|w| w.contains("//localhost") || w.contains("//127.0.0.1"))),
+        scale: num("--scale").unwrap_or(1.0).clamp(1.0, 3.0),
+        video: None,
     }
 }
 
@@ -175,6 +181,8 @@ impl Args {
             blind_mode: w.mode.as_deref() == Some("blind"),
             tracks: w.audio.clone(),
             volume: w.volume.unwrap_or(0.6),
+            scale: w.scale.unwrap_or(self.scale).clamp(1.0, 3.0),
+            video: w.video.clone(),
             ..self.clone()
         }
     }
@@ -267,6 +275,7 @@ struct Scene {
     /// The wall's blind mode: the blind stays down over a black pane. And the place's id, for the blind.
     blind_mode: bool,
     bloom: bool,
+    scale: f64,
     facades: bool,
     place: String,
     lat_deg: f64,
@@ -371,6 +380,7 @@ impl Scene {
             live: a.live,
             blind_mode: a.blind_mode,
             bloom: a.bloom && !a.aero3_look,
+            scale: if a.aero3_look { 1.0 } else { a.scale.clamp(1.0, 3.0) },
             facades: a.facades && !a.aero3_look,
             place: a.place.clone(),
             lat_deg: lat,
@@ -593,13 +603,14 @@ struct Renderer {
     color: Option<wgpu::TextureView>,
     depth: wgpu::TextureView,
     close_bind: wgpu::BindGroup,
-    /// Night glow (bloom) and grade: None with --bloom 0 or --look aero3.
+    /// Night glow (bloom) and/or render-scale upscale pass.
     post: Option<Post>,
+    bloom: bool,
+    scale: f64,
 }
 
-/// The post pass: at night the scene is drawn to `scene`, its bright parts are shrunk to a
-/// quarter and blurred (a, b), and `out` gets scene + glow, graded. By day none of it runs and
-/// the frame goes straight to the output, as before.
+/// The post pass: at night (or when `scale > 1.0`) the 3D scene renders into `scene`, optionally
+/// blurs brights into (a, b), and `out` receives the full-res compose/blit + crisp cabin overlay.
 struct Post {
     layout: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
@@ -607,8 +618,17 @@ struct Post {
     blur_h: wgpu::RenderPipeline,
     blur_v: wgpu::RenderPipeline,
     compose: wgpu::RenderPipeline,
+    blit: wgpu::RenderPipeline,
     cabin: wgpu::RenderPipeline,
     t: PostTargets,
+}
+
+fn scaled_size(w: u32, h: u32, scale: f64) -> (u32, u32) {
+    if scale <= 1.01 {
+        (w.max(1), h.max(1))
+    } else {
+        (((w as f64 / scale).round() as u32).max(1), ((h as f64 / scale).round() as u32).max(1))
+    }
 }
 
 struct PostTargets {
@@ -903,8 +923,9 @@ impl Renderer {
             usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        let (color, depth) = targets(&device, format, msaa, w, h);
-        let post = scene.bloom.then(|| {
+        let (rw, rh) = scaled_size(w, h, scene.scale);
+        let (color, depth) = targets(&device, format, msaa, rw, rh);
+        let post = (scene.bloom || scene.scale > 1.01).then(|| {
             // One triangle, no depth, one sample: these draw to plain textures and the output.
             let pipe = |layout: &wgpu::PipelineLayout, fs: &str, blend: Option<wgpu::BlendState>| {
                 device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -924,8 +945,9 @@ impl Renderer {
                 blur_h: pipe(&ground_layout, "blur_h_fs", None),
                 blur_v: pipe(&ground_layout, "blur_v_fs", None),
                 compose: pipe(&ground_layout, "compose_fs", None),
+                blit: pipe(&ground_layout, "blit_fs", None),
                 cabin: pipe(&sky_layout, "cabin_fs", Some(wgpu::BlendState::ALPHA_BLENDING)),
-                t: post_targets(&device, format, &patch_layout, &sampler, w, h),
+                t: post_targets(&device, format, &patch_layout, &sampler, rw, rh),
                 layout: patch_layout.clone(),
                 sampler: sampler.clone(),
             }
@@ -1068,13 +1090,14 @@ impl Renderer {
         });
         // The cabin: the blind and the tap clock, one triangle over everything, drawn only while either shows.
         let cabin = pipeline(&lamp_pl, "sky_vs", "cabin_fs", &[], false, wgpu::CompareFunction::Always, Some(wgpu::BlendState::ALPHA_BLENDING), tri);
-        Renderer { device, queue, format, msaa, uniform, frame_bind, sky, ground, patches, cloud, cloud_bind, building, city, lamp, lamps, star, stars, tree, trees, haze_pipe, haze, cabin, wing_pipe, wing, cards, color, depth, post, close_bind }
+        Renderer { device, queue, format, msaa, uniform, frame_bind, sky, ground, patches, cloud, cloud_bind, building, city, lamp, lamps, star, stars, tree, trees, haze_pipe, haze, cabin, wing_pipe, wing, cards, color, depth, post, bloom: scene.bloom, scale: scene.scale, close_bind }
     }
 
     fn resize(&mut self, w: u32, h: u32) {
-        (self.color, self.depth) = targets(&self.device, self.format, self.msaa, w, h);
+        let (rw, rh) = scaled_size(w, h, self.scale);
+        (self.color, self.depth) = targets(&self.device, self.format, self.msaa, rw, rh);
         if let Some(p) = self.post.as_mut() {
-            p.t = post_targets(&self.device, self.format, &p.layout, &p.sampler, w, h);
+            p.t = post_targets(&self.device, self.format, &p.layout, &p.sampler, rw, rh);
         }
     }
 
@@ -1084,9 +1107,11 @@ impl Renderer {
             self.queue.write_buffer(&self.cards, 0, bytemuck::cast_slice(cards));
         }
         let mut enc = self.device.create_command_encoder(&Default::default());
-        // The glow fades in with the night (shader: smoothstep from 0.02), so by day and on a blank
-        // wall the frame goes straight to the output and costs what it did.
-        let post = self.post.as_ref().filter(|_| allow_bloom && frame.sun[3] > 0.02 && frame.groups[3] < 0.5);
+        // The glow fades in with the night (shader: smoothstep from 0.02); when render_scale > 1.0
+        // the 3D scene always draws to the scaled `p.t.scene` and upscales cleanly to `out`.
+        let bloom_on = self.bloom && allow_bloom && frame.sun[3] > 0.02 && frame.groups[3] < 0.5;
+        let scaled = self.scale > 1.01;
+        let post = self.post.as_ref().filter(|_| (bloom_on || scaled) && frame.groups[3] < 0.5);
         let cabin_on = frame.ui[0] > 0.001 || frame.ui[2] > 0.5 || frame.air[1] > 0.0 || frame.look[3] > 0.0;
         {
             let target = post.map_or(out, |p| &p.t.scene);
@@ -1204,10 +1229,14 @@ impl Renderer {
                     pass.draw(0..3, 0..1);
                 }
             };
-            full(&p.t.a, &p.bright, 0, false);
-            full(&p.t.b, &p.blur_h, 1, false);
-            full(&p.t.a, &p.blur_v, 2, false);
-            full(out, &p.compose, 3, cabin_on);
+            if bloom_on {
+                full(&p.t.a, &p.bright, 0, false);
+                full(&p.t.b, &p.blur_h, 1, false);
+                full(&p.t.a, &p.blur_v, 2, false);
+                full(out, &p.compose, 3, cabin_on);
+            } else {
+                full(out, &p.blit, 0, cabin_on);
+            }
         }
         self.queue.submit([enc.finish()]);
     }
@@ -1305,6 +1334,7 @@ struct App {
     notified_ready: bool,
     touch: Touch,
     sound: Option<audio::Sound>,
+    video: Option<audio::Sound>,
     thermal: meter::ThermalGuard,
 }
 
@@ -1478,10 +1508,16 @@ impl App {
                 a.wall = Some(live_origin);
             }
             (self.slot, self.last_wall) = (flight::slot_at(due), Some(w.clone()));
-            self.blank_flag.store(a.blank, std::sync::atomic::Ordering::Relaxed);
-            // The push's sound starts with its build: a playlist or volume change is not held for the picture.
+            // Start or stop fullscreen mpv video playback; video pauses 3D rendering and cabin audio.
+            self.video = None;
             self.sound = None;
-            self.sound = sound_for(&a);
+            if let Some(v) = video_for(&a) {
+                self.video = Some(v);
+                a.blank = true;
+            } else {
+                self.sound = sound_for(&a);
+            }
+            self.blank_flag.store(a.blank, std::sync::atomic::Ordering::Relaxed);
             eprintln!("aero-rs: wall v{} ({}) due in {:.1}s", w.version, a.place, due - now);
             // Never drop a field silently: say it here and on /admin, where a pane's last error shows.
             if let Some(o) = &a.wall {
@@ -1591,9 +1627,10 @@ impl ApplicationHandler for App {
         window.request_redraw();
     }
 
-    /// The loop is ending (on macOS the process exits without dropping the app): stop the player.
+    /// The loop is ending (on macOS the process exits without dropping the app): stop the players.
     fn exiting(&mut self, _el: &ActiveEventLoop) {
         self.sound = None;
+        self.video = None;
     }
 
     fn window_event(&mut self, el: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
@@ -1730,7 +1767,21 @@ impl ApplicationHandler for App {
 
 /// main.ts: one pane makes the sound (the centre, or a lone pane), and never a blank wall.
 fn sound_for(a: &Args) -> Option<audio::Sound> {
-    (a.audio && !a.blank && a.role.as_deref().is_none_or(|r| r == "center")).then(|| audio::start(a.wall.as_deref(), &a.tracks, a.volume)).flatten()
+    (a.audio && !a.blank && a.video.is_none() && a.role.as_deref().is_none_or(|r| r == "center")).then(|| audio::start(a.wall.as_deref(), &a.tracks, a.volume)).flatten()
+}
+
+/// Fullscreen video clip playback via `mpv` when the wall pushes `media.video`.
+/// Only the centre (or lone) pane outputs audio; outer panes play muted.
+fn video_for(a: &Args) -> Option<audio::Sound> {
+    let (Some(origin), Some(id)) = (a.wall.as_deref(), a.video.as_deref()) else { return None };
+    let muted = !a.audio || a.role.as_deref().is_some_and(|r| r != "center");
+    let v = audio::start_video(origin, id, a.volume, muted);
+    if v.is_none() {
+        let o = origin.to_string();
+        let msg = format!("aero-rs: video '{id}' requires mpv");
+        std::thread::spawn(move || wall::post(&o, "/api/error", &msg));
+    }
+    v
 }
 
 /// The slot's next visit starts building this long before its second.
@@ -1856,6 +1907,11 @@ fn main() {
         }
         None => (a, None, None),
     };
+    let mut a = a;
+    let video = video_for(&a);
+    if video.is_some() {
+        a.blank = true;
+    }
     let frames = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
     let blank_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(a.blank));
     if a.status.is_some() || std::env::var("NOTIFY_SOCKET").is_ok() {
@@ -1863,7 +1919,7 @@ fn main() {
     }
     let slot_now = wall.as_ref().map_or_else(unix_now, wall::WallSync::wall_now);
     let el = EventLoop::new().expect("event loop");
-    let sound = sound_for(&a);
+    let sound = if video.is_some() { None } else { sound_for(&a) };
     let mut app = App {
         args: a,
         scene: None,
@@ -1884,6 +1940,7 @@ fn main() {
         notified_ready: false,
         touch: Touch::default(),
         sound,
+        video,
         thermal: meter::ThermalGuard::new(),
     };
     el.run_app(&mut app).expect("run");

@@ -760,6 +760,12 @@ fn blur_v_fs(in: SkyOut) -> @location(0) vec4<f32> {
     return blur(post_uv(in.ndc), vec2(0.0, 1.0 / f32(textureDimensions(imagery).y)));
 }
 
+// Linear upscale blit used when --scale / wall `scale` renders the 3D scene below native resolution.
+@fragment
+fn blit_fs(in: SkyOut) -> @location(0) vec4<f32> {
+    return textureSampleLevel(imagery, samp, post_uv(in.ndc), 0.0);
+}
+
 @fragment
 fn compose_fs(in: SkyOut) -> @location(0) vec4<f32> {
     let uv = post_uv(in.ndc);
