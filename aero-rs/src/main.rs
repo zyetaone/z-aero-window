@@ -464,31 +464,52 @@ impl Scene {
     }
 
     /// The moon now (ephemeris.ts moonAt at the sky's moment): to the disc and its gain (moon.ts), and
-    /// its light (lighting.ts moonlightAt). In default aero-rs look, if the real moon is set or high above
-    /// the aircraft window's vertical FOV (>18°), places a scenic moon in the window's sky band (9°..15.5°)
-    /// opposite the sun so the orbiting aircraft sweeps past a real crescent/gibbous moon at dusk & night.
+    /// its light (lighting.ts moonlightAt).
+    ///
+    /// In default `aero-rs` look, each night is indexed Noon-to-Noon (12:00 -> 00:00 -> 12:00 next day)
+    /// so nothing ever flips or re-seeds at `00:00` midnight. If tonight's astronomical moon does not
+    /// enter the window's sky band, we place ONE fixed `(ra, dec)` moon on the celestial sphere rotated
+    /// by `self.lst` (identical to the stars), so it rises once, arcs smoothly once, and sets once.
     fn moon(&self) -> ([f32; 4], [f64; 3], f64, f64) {
-        let m = ephemeris::moon_at(ephemeris::at_solar_hour(self.day_ms, self.lon_deg, self.clock), self.lat_deg, self.lon_deg);
+        let now_ms = ephemeris::at_solar_hour(self.day_ms, self.lon_deg, self.clock);
+        let m = ephemeris::moon_at(now_ms, self.lat_deg, self.lon_deg);
         let dark = self.dark();
-        let (dir, elev_deg, illum) = if !self.aero3_look && (!(3.5..=18.5).contains(&m.elevation_deg) || m.illumination < 0.22) {
-            let day_seed = (self.day_ms / 86_400_000.0).floor();
-            let sun_az = (self.sun.x as f64).atan2(self.sun.z as f64);
-            // Offset 125°..235° from the sun's azimuth so the phase is a natural bright gibbous/crescent,
-            // drifting gently with the solar clock.
-            let az = sun_az + (125.0 + 110.0 * flight::hash(day_seed + 19.0) + (self.clock - 21.0) * 6.0) * flight::RAD;
-            let el_deg = 9.5 + 6.0 * flight::hash(day_seed + 23.0);
-            let el = el_deg * flight::RAD;
-            let d = [el.cos() * az.sin(), el.sin(), el.cos() * az.cos()];
+
+        // Noon-to-Noon local solar night index: constant from 12:00 PM through 00:00 midnight to 12:00 PM next day!
+        let local_solar_ms = now_ms + (self.lon_deg / 15.0) * 3_600_000.0;
+        let night_index = ((local_solar_ms - 12.0 * 3_600_000.0) / 86_400_000.0).floor();
+        // Midnight of THIS Noon-to-Noon night in UTC ms:
+        let mid_ms = (night_index + 1.0) * 86_400_000.0 - (self.lon_deg / 15.0) * 3_600_000.0;
+        let m_mid = ephemeris::moon_at(mid_ms, self.lat_deg, self.lon_deg);
+        let real_ok = (4.0..=21.0).contains(&m_mid.elevation_deg) && m_mid.illumination >= 0.25;
+
+        let (dir, elev_deg, illum) = if self.aero3_look || real_ok {
+            (m.dir, m.elevation_deg, m.illumination)
+        } else {
+            // Peak culmination between -2.0h and +1.5h around tonight's solar midnight (22:00 .. 01:30).
+            let peak_offset_h = -2.0 + 3.5 * flight::hash(night_index + 19.0);
+            let peak_ms = mid_ms + peak_offset_h * 3_600_000.0;
+            let moon_ra = stars::sidereal_deg(peak_ms, self.lon_deg) * flight::RAD;
+            // Declination chosen so peak culmination altitude `90° - |lat - dec|` lands at 13.5°..17.0°.
+            let peak_el_deg = 13.5 + 3.5 * flight::hash(night_index + 23.0);
+            let lat_rad = self.lat;
+            let sign = if self.lat_deg >= 0.0 { -1.0 } else { 1.0 };
+            let moon_dec = (lat_rad + sign * (90.0 - peak_el_deg) * flight::RAD).clamp(-80.0 * flight::RAD, 80.0 * flight::RAD);
+            // Continuous sidereal angle from `now_ms` -> exact same equatorial-to-horizontal transform as `star_vs`:
+            let lst = stars::sidereal_deg(now_ms, self.lon_deg) * flight::RAD;
+            let h = lst - moon_ra;
+            let east = -moon_dec.cos() * h.sin();
+            let north = moon_dec.sin() * lat_rad.cos() - moon_dec.cos() * h.cos() * lat_rad.sin();
+            let up = moon_dec.sin() * lat_rad.sin() + moon_dec.cos() * h.cos() * lat_rad.cos();
+            let d = [east, up, north];
+            let el_deg = up.clamp(-1.0, 1.0).asin().to_degrees();
             let dot_sun = (d[0] * self.sun.x as f64 + d[1] * self.sun.y as f64 + d[2] * self.sun.z as f64).clamp(-1.0, 1.0);
             let phase_illum = (0.5 * (1.0 - dot_sun)).clamp(0.35, 0.99);
             (d, el_deg, phase_illum)
-        } else {
-            (m.dir, m.elevation_deg, m.illumination)
         };
         let disc_vis = if self.aero3_look {
             0.25 + 0.75 * dark
         } else {
-            // Visible as a pale high-altitude moon in late afternoon/dawn too, glowing bright at night.
             (0.22 + 0.78 * dark) * (1.0 - smoothstep(4.0, 18.0, self.elevation_deg()) * 0.65) as f64
         };
         let disc = disc_vis * flight::smoothstep(-1.0, 5.0, elev_deg);
@@ -507,6 +528,12 @@ impl Scene {
     }
 
     fn set_clock(&mut self, hour: f64) {
+        // Advance or rewind `self.day_ms` across `00:00` midnight so scrubbing `23:59 -> 00:01`
+        // moves +2 minutes forward into tomorrow instead of jumping -24 hours backward!
+        let day_shift = (hour / 24.0).floor();
+        if day_shift != 0.0 {
+            self.day_ms += day_shift * 86_400_000.0;
+        }
         self.clock = hour.rem_euclid(24.0);
         (self.sun, self.night) = sun_at(self.day_ms, self.lat_deg, self.lon_deg, self.clock);
         let sky_ms = ephemeris::at_solar_hour(self.day_ms, self.lon_deg, self.clock);
@@ -2012,14 +2039,15 @@ impl ApplicationHandler for App {
                     // when the solar hour wraps at midnight (half a day's margin for the floor).
                     let real_sec = self.wall.as_ref().map_or_else(unix_now, wall::WallSync::wall_now);
                     let target_h = ephemeris::solar_hour(real_sec * 1000.0, scene.lon_deg);
-                    scene.day_ms = real_sec * 1000.0 - (target_h - scene.lon_deg / 15.0) * 3_600_000.0 + 43_200_000.0;
                     // Smoothly glide along shortest 24h arc when returning from a manual override.
                     let diff = (target_h - scene.clock + 12.0).rem_euclid(24.0) - 12.0;
-                    if diff.abs() < 0.08 {
-                        scene.set_clock(target_h);
+                    let next_clock = if diff.abs() < 0.08 {
+                        target_h
                     } else {
-                        scene.set_clock(scene.clock + diff.clamp(-0.12, 0.12));
-                    }
+                        (scene.clock + diff.clamp(-0.12, 0.12)).rem_euclid(24.0)
+                    };
+                    scene.day_ms = real_sec * 1000.0 - (next_clock - scene.lon_deg / 15.0) * 3_600_000.0 + 43_200_000.0;
+                    scene.set_clock(next_clock);
                 }
                 let mut f = scene.frame(sec, cfg.width, cfg.height);
                 f.ui = [ui[0], ui[1], ui[2], f.ui[3]];
@@ -2362,5 +2390,45 @@ mod tests {
         assert_eq!(route(&mut f, 3, Started, 61.0), Act::Press);
         assert_eq!(route(&mut f, 3, Cancelled, 61.0), Act::Cancel);
         assert_eq!(f, None);
+    }
+
+    #[test]
+    fn moon_rises_once_per_night_without_midnight_jump() {
+        let mut a = super::args();
+        a.place = "las_vegas".into();
+        a.buildings = false;
+        a.wing = false;
+        a.sharp = false;
+        a.paint_roads = false;
+        a.clouds = 0.0;
+        a.clock = 16.0;
+        let mut scene = super::Scene::load(&a);
+
+        // Sweep continuously through an entire 18-hour night: 16:00 -> 24:00 midnight -> 10:00 next morning
+        // across 10 different calendar days (covering both real-moon and scenic-moon nights).
+        for day_offset in 0..10 {
+            scene.day_ms = 1_790_000_000_000.0 + day_offset as f64 * 86_400_000.0;
+            scene.set_clock(16.0);
+            let mut prev_dir: Option<glam::Vec3> = None;
+            let mut was_above = false;
+            let mut rises = 0;
+            for _ in 0..72 {
+                scene.set_clock(scene.clock + 0.25);
+                let (m, _, _, _) = scene.moon();
+                let dir = glam::Vec3::new(m[0], m[1], m[2]).normalize();
+                if let Some(p) = prev_dir {
+                    // Every 15-minute step (~3.75° of sky rotation) must be smooth (< 6.5°), never jumping at 00:00!
+                    let angle_deg = p.dot(dir).clamp(-1.0, 1.0).acos().to_degrees();
+                    assert!(angle_deg < 6.5, "day {day_offset} clock {:.2}: moon jumped {angle_deg:.2}°", scene.clock);
+                }
+                let above = dir.y > 0.0;
+                if above && !was_above && prev_dir.is_some() {
+                    rises += 1;
+                }
+                was_above = above;
+                prev_dir = Some(dir);
+            }
+            assert!(rises <= 1, "day {day_offset}: moon rose {rises} times in one night!");
+        }
     }
 }
