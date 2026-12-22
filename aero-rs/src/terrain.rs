@@ -355,12 +355,55 @@ pub fn drop(x: f64, z: f64) -> f64 {
     (x * x + z * z) / (2.0 * EARTH_M)
 }
 
-/// maps.ts waterMask, simplified: dark and blue reads as water (glint), all else matt land.
-fn water_mask(img: &RgbaImage) -> RgbaImage {
-    RgbaImage::from_fn(img.width(), img.height(), |x, y| {
-        let [r, g, b, _] = img.get_pixel(x, y).0;
-        let wet = b > r && b as u32 * 10 >= g as u32 * 9 && (r as u32 + g as u32 + b as u32) < 270;
-        image::Rgba(if wet { [255, 40, 255, 255] } else { [0, 255, 0, 255] })
+/// maps.ts waterMask: dark and blue reads as water (glint), all else matt land.
+/// When `smooth_coastal` is enabled (default `aero-rs` look), gates against elevation so dark urban
+/// roofs never turn into shiny 36m water blocks, and feathers shorelines with a 3×3 kernel.
+fn water_mask(img: &RgbaImage, g: Grid, h: &Heights, smooth_coastal: bool) -> RgbaImage {
+    let (w, ht) = (img.width(), img.height());
+    if !smooth_coastal {
+        return RgbaImage::from_fn(w, ht, |x, y| {
+            let [r, gr, b, _] = img.get_pixel(x, y).0;
+            let wet = b > r && b as u32 * 10 >= gr as u32 * 9 && (r as u32 + gr as u32 + b as u32) < 270;
+            image::Rgba(if wet { [255, 40, 255, 255] } else { [0, 255, 0, 255] })
+        });
+    }
+    let raw_mask: Vec<u8> = (0..ht)
+        .flat_map(|py| {
+            (0..w).map(move |px| {
+                let (mx, my) = pixel_merc(w, g, px, py);
+                let elev = h.raw(mx, my);
+                // Open sea / deep bay (`elev <= -2 m` in Terrarium DEM) is always water, even when silty!
+                if elev <= SEA_FLOOR_M {
+                    return 255u8;
+                }
+                let [r, gr, b, _] = img.get_pixel(px, py).0;
+                let sum = r as u32 + gr as u32 + b as u32;
+                let color_wet = b > r && b as u32 * 10 >= gr as u32 * 9 && sum < 255;
+                // Coastal creeks (`<= +3 m`) or unmistakably dark-blue inland lakes (`sum < 145`), never urban roofs!
+                if color_wet && (elev <= SEA_FLOOR_M + 5.0 || (sum < 145 && b > r.saturating_add(12))) {
+                    255u8
+                } else {
+                    0u8
+                }
+            })
+        })
+        .collect();
+    let wi = w as i32;
+    let hi = ht as i32;
+    RgbaImage::from_fn(w, ht, |x, y| {
+        let (xi, yi) = (x as i32, y as i32);
+        let mut acc = 0u32;
+        for dy in -1..=1 {
+            let yy = (yi + dy).clamp(0, hi - 1) as usize;
+            for dx in -1..=1 {
+                let xx = (xi + dx).clamp(0, wi - 1) as usize;
+                let weight = if dx == 0 && dy == 0 { 4 } else if dx == 0 || dy == 0 { 2 } else { 1 };
+                acc += raw_mask[yy * w as usize + xx] as u32 * weight;
+            }
+        }
+        let wet_u8 = (acc / 16) as u8;
+        let g_ch = 255u8.saturating_sub(((wet_u8 as u32) * 215 / 255) as u8);
+        image::Rgba([wet_u8, g_ch, wet_u8, 255])
     })
 }
 
@@ -399,17 +442,33 @@ impl Ground {
         }
         paint_roads(&mut near_img, near, roads, m_per_merc);
         if sharp {
-            // Four zoom-11 tiles a side, centred on the pin to within half a tile: about 78 km at
-            // the equator, at 19 m a pixel (the near patch is 38 m). One 4096 px texture, the Pi's
-            // limit. ponytail: one zoom up, not two; zoom 14 covers 39 km, less than the view takes in.
-            let c = Grid { z: 11, x0: (merc_x(lon) * 2048.0).round() as i64 - 2, y0: (merc_y(lat) * 2048.0).round() as i64 - 2, span: 4 };
-            let mut img = mosaic(&dirs.imagery, "jpg", c, 13, &[11, 12, 13], bg, true);
+            // Use native zoom-14 Sentinel-2 tiles (9.2 m/px = 4x pixel density, 37 km square around pin)
+            // whenever z14 tiles are present on disk (e.g. Mumbai & Dubai), else zoom-13 (18.5 m/px, 75 km square).
+            // Both produce one 4096×4096 texture within Pi 5 V3D's hardware limit.
+            let (cx14, cy14) = ((merc_x(lon) * 16_384.0).floor() as i64, (merc_y(lat) * 16_384.0).floor() as i64);
+            let has_z14 = dirs.imagery.join(format!("14/{cy14}/{cx14}.jpg")).exists();
+            let (c, out_z, zooms, grid_div): (Grid, u32, &[u32], f64) = if has_z14 {
+                (
+                    Grid { z: 12, x0: (merc_x(lon) * 4096.0).round() as i64 - 2, y0: (merc_y(lat) * 4096.0).round() as i64 - 2, span: 4 },
+                    14,
+                    &[11, 12, 13, 14],
+                    4096.0,
+                )
+            } else {
+                (
+                    Grid { z: 11, x0: (merc_x(lon) * 2048.0).round() as i64 - 2, y0: (merc_y(lat) * 2048.0).round() as i64 - 2, span: 4 },
+                    13,
+                    &[11, 12, 13],
+                    2048.0,
+                )
+            };
+            let mut img = mosaic(&dirs.imagery, "jpg", c, out_z, zooms, bg, true);
             if let Some(sea) = sea {
                 paint_sea(&mut img, c, &g.near_h, sea, 0.0);
             }
             paint_roads(&mut img, c, roads, m_per_merc);
-            let side = c.span as f64 / 2048.0 * m_per_merc;
-            let bounds = [((c.x0 as f64 / 2048.0 - mx0) * m_per_merc) as f32, ((c.y0 as f64 / 2048.0 - my0) * m_per_merc) as f32, (1.0 / side) as f32, 1.0];
+            let side = c.span as f64 / grid_div * m_per_merc;
+            let bounds = [((c.x0 as f64 / grid_div - mx0) * m_per_merc) as f32, ((c.y0 as f64 / grid_div - my0) * m_per_merc) as f32, (1.0 / side) as f32, 1.0];
             g.close_bounds = bounds;
             g.close = Some((img, bounds));
         }
@@ -420,8 +479,8 @@ impl Ground {
         road_alpha(&mut far_lights, far, &[], m_per_merc, false);
         // Higher terrain mesh subdivision (384 vs 256 -> 2.25× crisper ridges) when not benchmarking `--look aero3`.
         let near_sub = if density { 384 } else { 256 };
-        g.near = g.patch(near, near_sub, false, near_img, near_lights);
-        g.far = g.patch(far, 160, true, far_img, far_lights);
+        g.near = g.patch(near, near_sub, false, near_img, near_lights, density);
+        g.far = g.patch(far, 160, true, far_img, far_lights, density);
         g
     }
 
@@ -496,7 +555,7 @@ impl Ground {
         .fold(f64::NEG_INFINITY, f64::max)
     }
 
-    fn patch(&self, g: Grid, sub: u32, sink: bool, imagery: RgbaImage, lights: RgbaImage) -> Patch {
+    fn patch(&self, g: Grid, sub: u32, sink: bool, imagery: RgbaImage, lights: RgbaImage, smooth_coastal: bool) -> Patch {
         let s = 2f64.powi(g.z as i32);
         let (gx, gy, gw) = (g.x0 as f64 / s, g.y0 as f64 / s, g.span as f64 / s);
         let n = sub + 1;
@@ -535,7 +594,8 @@ impl Ground {
                 indices.extend_from_slice(&[a, c, b, b, c, d]);
             }
         }
-        let water = water_mask(&imagery);
+        let h_ref = if sink { &self.far_h } else { &self.near_h };
+        let water = water_mask(&imagery, g, h_ref, smooth_coastal);
         Patch { vertices, indices, imagery, lights, water }
     }
 }

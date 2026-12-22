@@ -214,14 +214,23 @@ fn ground_fs(in: GroundOut) -> @location(0) vec4<f32> {
     // for it but shows none.
     let grain_uv = in.world.xz * (8.0 / 350.0);
     let grain_px = max(fwidth(grain_uv).x, fwidth(grain_uv).y);
+    let fine_grain = (vnoise(grain_uv * 4.5 + 19.0) - 0.5) * 0.35 * (1.0 - smoothstep(0.055, 0.11, grain_px)) * f.look.w;
     let grain = (vnoise(grain_uv) - 0.5) * (1.0 - smoothstep(0.25, 0.5, grain_px))
-        + (vnoise(grain_uv * 2.0 + 7.0) - 0.5) * 0.5 * (1.0 - smoothstep(0.125, 0.25, grain_px));
+        + (vnoise(grain_uv * 2.0 + 7.0) - 0.5) * 0.5 * (1.0 - smoothstep(0.125, 0.25, grain_px))
+        + fine_grain;
     albedo = albedo * (1.0 + grain * 0.13);
     // One fetch: r NASA's radiance, a the road mask (terrain.rs road_alpha; 0 where no road runs).
     let night_px = textureSample(lights, samp, in.uv);
     let lamp = night_px.r;
     let road = night_px.a;
-    let wet = textureSample(water, samp, in.uv).b;
+    var wet = textureSample(water, samp, in.uv).b;
+    if f.look.w > 0.5 {
+        // Keep open sea (`wet > 0.9`) 100% uniform while refining only the 1-texel shoreline band with 9m `albedo`.
+        let luma = dot(albedo, vec3(0.299, 0.587, 0.114));
+        let hi_wet = smoothstep(-0.03, 0.02, albedo.b - albedo.r * 0.88) * (1.0 - smoothstep(0.16, 0.38, luma));
+        let edge_wet = smoothstep(0.20, 0.76, wet * (0.45 + 0.75 * hi_wet));
+        wet = mix(edge_wet, 1.0, smoothstep(0.82, 0.97, wet));
+    }
     let n = normalize(in.normal);
     let to_eye = f.eye.xyz - in.world;
     let dist = length(to_eye);

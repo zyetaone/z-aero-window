@@ -115,13 +115,43 @@ struct Args {
     speed: f64,
     dir: Option<String>,
     has_cli_override: bool,
-    /// Optional built-in HTTP `/admin` & `/api/wall` server port (auto 3000 on `--role center` without `--wall`).
+    /// Optional built-in HTTP `/admin` & `/api/wall` server port (auto 3000 on `--role center` without `--wall`), and PIN (default `"1234"`).
     serve: Option<u16>,
+    pin: Option<String>,
     /// Fullscreen video clip media id pushed by the wall (played via mpv).
     video: Option<String>,
 }
 
 const DEFAULT_SPEED: f64 = 1.15;
+const DEFAULT_PIN: &str = "1234";
+
+/// Minimum safe flight clearance (AGL m) per destination so urban & coastal imagery always frames crisply.
+fn city_min_agl(place: &str) -> f64 {
+    match place {
+        "himalayas" => 2_100.0,
+        "mumbai" => 2_150.0,
+        _ => 1_650.0,
+    }
+}
+
+/// Default scenic cruise altitude (AGL m) when `--alt` / `/admin` altitude is on Auto (`None`).
+fn default_auto_cruise(place: &str, track_cruise_m: f64) -> f64 {
+    match place {
+        "himalayas" => track_cruise_m.max(5_600.0),
+        "mumbai" => (track_cruise_m * 0.58).max(2_750.0),
+        _ => (track_cruise_m * 0.54).max(2_250.0),
+    }
+}
+
+/// Altitude-coupled speed multiplier: slower & calmer near the ground (~0.58x at <=1.0 km AGL),
+/// 1.00x around 2.8 km AGL, and faster high in the sky (up to ~1.62x at >=9.0 km AGL).
+fn altitude_speed_factor(agl_m: f64) -> f64 {
+    if agl_m <= 2_800.0 {
+        0.58 + 0.42 * flight::smoothstep(1_000.0, 2_800.0, agl_m)
+    } else {
+        1.00 + 0.62 * flight::smoothstep(2_800.0, 9_000.0, agl_m)
+    }
+}
 
 fn args() -> Args {
     let v: Vec<String> = std::env::args().collect();
@@ -198,6 +228,10 @@ fn args() -> Args {
         dir: get("--dir").filter(|s| matches!(s.as_str(), "left" | "right")),
         has_cli_override,
         serve,
+        pin: {
+            let raw = get("--pin").or_else(|| std::env::var("AERO_PIN").ok()).unwrap_or_else(|| DEFAULT_PIN.into());
+            (!raw.is_empty() && !raw.eq_ignore_ascii_case("off") && !raw.eq_ignore_ascii_case("none")).then_some(raw)
+        },
         video: get("--video"),
     }
 }
@@ -272,9 +306,14 @@ impl Args {
             groups: [w.street.unwrap_or(1.0), w.building.unwrap_or(1.0), w.far.unwrap_or(1.0)],
             haze_mix: w.haze.unwrap_or(0.12),
             glow: w.glow.unwrap_or(GLOW),
-            blank: matches!(w.mode.as_deref(), Some("blind" | "standby")),
+            // Only `"standby"` blacks out the 3D renderer; `"blind"` glides the physical window shade smoothly over the live 3D flight!
+            blank: w.mode.as_deref() == Some("standby"),
             blind_mode: w.mode.as_deref() == Some("blind"),
-            projection: if pushed { w.mode.as_deref() == Some("projection") } else { w.mode.as_deref() == Some("projection") || (w.mode.is_none() && self.projection) },
+            projection: if pushed {
+                w.mode.as_deref() == Some("projection") || (w.mode.as_deref() == Some("blind") && self.projection)
+            } else {
+                w.mode.as_deref() == Some("projection") || (w.mode.is_none() && self.projection)
+            },
             tracks: w.audio.clone(),
             volume: w.volume.unwrap_or(if pushed { 0.65 } else { self.volume }),
             ambience: if pushed { w.ambience } else { w.ambience.or(self.ambience) },
@@ -421,13 +460,10 @@ impl Scene {
         }
         // Over cities, fly lower (~1.6-2.9 km AGL) so 40k 3D buildings & lit streets read clearly;
         // over the Himalayas (8,849 m peaks above a 5,000 m base), fly high (~5.2-6.8 km AGL = 10-11.8 km ASL)!
-        let is_mountain = a.place == "himalayas";
         let default_cruise = if a.aero3_look {
             track.cruise_m
-        } else if is_mountain {
-            track.cruise_m.max(5_400.0)
         } else {
-            track.cruise_m * 0.44
+            default_auto_cruise(&a.place, track.cruise_m)
         };
         let cruise = ground_m + a.alt.unwrap_or(default_cruise);
         let clear_sky = !a.aero3_look && weather.name == "clear";
@@ -646,13 +682,41 @@ impl Scene {
         self.lst = stars::sidereal_deg(sky_ms, self.lon_deg) * flight::RAD;
     }
 
-    /// Continuous flight clock anchored to `self.speed_anchor` so crossing a 10-minute wall boundary
-    /// or sliding speed live never teleports the aircraft or clouds, while all 3 wall panels stay synced.
+    fn base_agl(&self) -> f64 {
+        self.alt.unwrap_or_else(|| default_auto_cruise(&self.place, self.track.cruise_m))
+    }
+
+    fn effective_speed(&self) -> f64 {
+        if self.aero3_look {
+            1.0
+        } else {
+            self.speed * altitude_speed_factor(self.base_agl())
+        }
+    }
+
+    /// Continuous flight clock anchored to `self.speed_anchor`, coupled to altitude (slower near the ground,
+    /// faster high in the sky) without ever jumping on live speed/altitude edits or drifting across 3 wall Pis.
     fn flight_sec(&self, sec: f64) -> f64 {
         if self.aero3_look {
-            sec
+            return sec;
+        }
+        let base = self.speed_anchor.1 + (sec - self.speed_anchor.0) * self.effective_speed();
+        if self.alt.is_none() && self.ride {
+            // Analytical integral of the visit's sinusoidal climb wave so auto-flights also slow down in
+            // the low-altitude valley and accelerate at the top of the high-sky climb!
+            let omega = 2.0 * std::f64::consts::PI / flight::DWELL_SEC;
+            let ph = flight::hash(self.weather.seed + 42.0) * 2.0 * std::f64::consts::PI;
+            let wave = |t: f64| -(0.14 * self.speed / omega) * (omega * t + ph).cos();
+            base + (wave(sec) - wave(self.speed_anchor.0))
         } else {
-            self.speed_anchor.1 + (sec - self.speed_anchor.0) * self.speed
+            base
+        }
+    }
+
+    fn reanchor_flight(&mut self, anchor_sec: f64) {
+        if !self.aero3_look {
+            let cur_fsec = self.flight_sec(anchor_sec);
+            self.speed_anchor = (anchor_sec, cur_fsec);
         }
     }
 
@@ -662,9 +726,15 @@ impl Scene {
         }
         let clamped = next_speed.clamp(0.2, 4.0);
         if (clamped - self.speed).abs() > 1e-4 {
-            let cur_fsec = self.flight_sec(anchor_sec);
-            self.speed_anchor = (anchor_sec, cur_fsec);
+            self.reanchor_flight(anchor_sec);
             self.speed = clamped;
+        }
+    }
+
+    fn set_alt(&mut self, next_alt: Option<f64>, anchor_sec: f64) {
+        if self.alt != next_alt {
+            self.reanchor_flight(anchor_sec);
+            self.alt = next_alt;
         }
     }
 
@@ -714,13 +784,15 @@ impl Scene {
             let floor = self.ground.ground_at(x, z) + 2000.0;
             (self.ground_m + self.alt.unwrap_or(self.track.cruise_m + p.climb_m)).max(floor)
         } else {
-            let (radar_r, min_agl) = if is_mountain { (2_800.0, 1_850.0) } else { (900.0, 800.0) };
+            let radar_r = if is_mountain { 2_800.0 } else { 1_100.0 };
+            let min_agl = city_min_agl(&self.place);
             let floor = self.ground.safe_ground_around(x, z, radar_r) + min_agl;
-            let gentle_climb = 280.0 * (2.0 * std::f64::consts::PI * fsec / (2.0 * flight::DWELL_SEC)).sin();
+            let gentle_climb = 260.0 * (2.0 * std::f64::consts::PI * fsec / (2.0 * flight::DWELL_SEC)).sin();
+            let base_cruise = default_auto_cruise(&self.place, self.track.cruise_m);
             let auto_agl = if is_mountain {
-                self.track.cruise_m.max(5_400.0) + gentle_climb + m.climb_m * 0.35
+                base_cruise + gentle_climb + m.climb_m * 0.32
             } else {
-                self.track.cruise_m * 0.44 + gentle_climb * 0.5 + m.climb_m * 0.40
+                base_cruise + gentle_climb * 0.42 + m.climb_m * 0.22
             };
             let target_y = (self.ground_m + self.alt.unwrap_or(auto_agl)).max(floor);
             // Update damper only on the primary/first pane per frame.
@@ -745,7 +817,8 @@ impl Scene {
         let gaze_pitch = if self.aero3_look {
             self.pitch
         } else {
-            let lift = (3.4 + 2.6 * self.dark() + if is_mountain { 3.5 } else { 0.0 }) * flight::RAD;
+            let city_lift = if is_mountain { 3.5 } else if self.place == "mumbai" { 2.5 } else { 0.0 };
+            let lift = (3.4 + 2.6 * self.dark() + city_lift) * flight::RAD;
             (self.pitch - lift).max(1.2 * flight::RAD)
         };
         let side = if p.look.sin() < 0.0 { -1.0 } else { 1.0 };
@@ -823,19 +896,17 @@ impl Scene {
         if let Some(a) = self.alt {
             a
         } else if let Some(y) = self.smooth_y.get() {
-            (y - self.ground_m).max(600.0)
-        } else if self.place == "himalayas" {
-            self.track.cruise_m.max(5_400.0)
+            (y - self.ground_m).max(city_min_agl(&self.place))
         } else {
-            self.track.cruise_m * 0.44
+            default_auto_cruise(&self.place, self.track.cruise_m)
         }
     }
 
-    fn step_alt(&mut self, delta_m: f64) {
-        let min_agl = if self.place == "himalayas" { 1_850.0 } else { 600.0 };
+    fn step_alt(&mut self, delta_m: f64, anchor_sec: f64) {
+        let min_agl = city_min_agl(&self.place).min(1_100.0);
         let next = (self.current_agl() + delta_m).clamp(min_agl, 12_000.0);
-        self.alt = Some(next);
-        eprintln!("aero-rs: altitude {next:.0} m AGL");
+        self.set_alt(Some(next), anchor_sec);
+        eprintln!("aero-rs: altitude {next:.0} m AGL (effective speed {:.2}x)", self.effective_speed());
     }
 
     /// Live flight telemetry snapshot `(alt_agl_m, bank_rad, turbulence, rain, bolt)` for the 24 kHz cabin audio synth.
@@ -1716,11 +1787,45 @@ impl Renderer {
             self.queue.write_buffer(&self.cards, 0, bytemuck::cast_slice(cards));
         }
         let mut enc = self.device.create_command_encoder(&Default::default());
+        // Standby blackout (`groups.w > 0.5`) or 100% fully-closed blind (`ui.x >= 0.999`):
+        // render directly onto `out` at full native resolution (skipping 3D & bloom passes, and safe at any `--scale`)!
+        // While the blind is gliding down or up (`ui.x < 0.999`), the full 3D flight renders smoothly underneath!
+        if frame.groups[3] > 0.5 || frame.ui[0] >= 0.999 {
+            let (b_view, b_resolve, cabin_pipe) = if let Some(p) = &self.post {
+                (out, None, &p.cabin)
+            } else {
+                match &self.color {
+                    Some(ms) => (ms, Some(out), &self.cabin),
+                    None => (out, None, &self.cabin),
+                }
+            };
+            let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: None,
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: b_view,
+                    depth_slice: None,
+                    resolve_target: b_resolve,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: if b_resolve.is_some() { wgpu::StoreOp::Discard } else { wgpu::StoreOp::Store },
+                    },
+                })],
+                ..Default::default()
+            });
+            if frame.groups[3] <= 0.5 {
+                pass.set_bind_group(0, &self.frame_bind, &[]);
+                pass.set_pipeline(cabin_pipe);
+                pass.draw(0..3, 0..1);
+            }
+            drop(pass);
+            self.queue.submit([enc.finish()]);
+            return;
+        }
         // The glow fades in with the night (shader: smoothstep from 0.02); when render_scale > 1.0
         // the 3D scene always draws to the scaled `p.t.scene` and upscales cleanly to `out`.
-        let bloom_on = self.bloom && allow_bloom && frame.sun[3] > 0.02 && frame.groups[3] < 0.5;
+        let bloom_on = self.bloom && allow_bloom && frame.sun[3] > 0.02;
         let scaled = self.scale > 1.01;
-        let post = self.post.as_ref().filter(|_| (bloom_on || scaled) && frame.groups[3] < 0.5);
+        let post = self.post.as_ref().filter(|_| bloom_on || scaled);
         let cabin_on = frame.ui[0] > 0.001 || frame.ui[2] > 0.5 || frame.air[1] > 0.0 || frame.look[3] > 0.0 || frame.qr[7][1] != 0;
         {
             let target = post.map_or(out, |p| &p.t.scene);
@@ -1747,18 +1852,6 @@ impl Renderer {
                 }),
                 ..Default::default()
             });
-            // A wall in blind or standby: the cleared black frame and nothing on it.
-            if frame.groups[3] > 0.5 {
-                // Blind mode: the drawn blind, down; standby: black.
-                if frame.ui[0] > 0.5 {
-                    pass.set_bind_group(0, &self.frame_bind, &[]);
-                    pass.set_pipeline(&self.cabin);
-                    pass.draw(0..3, 0..1);
-                }
-                drop(pass);
-                self.queue.submit([enc.finish()]);
-                return;
-            }
             pass.set_bind_group(0, &self.frame_bind, &[]);
             pass.set_pipeline(&self.sky);
             pass.draw(0..3, 0..1);
@@ -1992,15 +2085,18 @@ struct App {
     local_admin_url: String,
     server_handle: Option<server::ServerHandle>,
     local_pushed_ver: f64,
+    last_applied_ver: f64,
+    wall_covering: bool,
     wall_hold_triggered: bool,
 }
 
-/// A lone pane's gestures (cabin.ts loneGestures, and a hold): drag the blind down to depart for
-/// another city, tap for the clock, hold to run the day. Never on a wall pane: it would split the wall.
+/// A lone pane's gestures (cabin.ts loneGestures, and a hold): drag the blind down or up, pull past
+/// the bottom lip to depart for another city, tap for the clock, hold to run the day.
 #[derive(Default)]
 struct Touch {
     at: (f64, f64),
     press: Option<(Instant, (f64, f64))>,
+    press_blind: f32,
     dragging: bool,
     /// The blind: 0 open, 1 down; it eases to `target` when no finger holds it.
     blind: f32,
@@ -2120,6 +2216,7 @@ impl App {
         self.wall_hold_triggered = false;
         if !self.touch.departing {
             self.touch.press = Some((Instant::now(), self.touch.at));
+            self.touch.press_blind = self.touch.blind;
             self.touch.dragging = false;
         }
     }
@@ -2130,13 +2227,39 @@ impl App {
             return;
         }
         let (Some((_, (x0, y0))), Some(cfg)) = (self.touch.press, self.config.as_ref()) else { return };
-        // 32 physical px of travel makes it a drag (generous on 2x Retina trackpads so triple-taps never misfire).
-        if (x - x0).hypot(y - y0) > 32.0 {
+        // 24 physical px of travel makes it a drag (generous on 2x Retina trackpads so triple-taps never misfire).
+        if (x - x0).hypot(y - y0) > 24.0 {
             self.touch.dragging = true;
         }
         if self.touch.dragging {
-            self.touch.blind = ((y - y0) / cfg.height as f64).clamp(0.0, 1.0) as f32;
+            let ph = if self.args.triptych {
+                triptych_metrics(cfg.width, cfg.height).1.max(64) as f64
+            } else {
+                cfg.height.max(64) as f64
+            };
+            self.touch.blind = (self.touch.press_blind + ((y - y0) / ph) as f32).clamp(0.0, 1.0);
         }
+    }
+
+    fn set_blind_closed(&mut self, closed: bool) {
+        self.args.blind_mode = closed;
+        if closed {
+            self.args.blank = false;
+        }
+        if let Some(s) = self.scene.as_mut() {
+            s.blind_mode = closed;
+            if closed {
+                s.blank = false;
+            }
+        }
+        self.touch.target = if closed { 1.0 } else { 0.0 };
+        eprintln!("aero-rs: window blind -> {}", if closed { "down (closed)" } else { "up (open)" });
+        self.sync_local_to_server();
+    }
+
+    fn toggle_blind(&mut self) {
+        let next_closed = !(self.args.blind_mode || self.touch.target > 0.5);
+        self.set_blind_closed(next_closed);
     }
 
     fn current_flight_sec(&self) -> f64 {
@@ -2164,9 +2287,13 @@ impl App {
         self.args.alt = None;
         self.args.speed = DEFAULT_SPEED;
         self.args.dir = None;
+        self.args.blind_mode = false;
+        self.args.blank = false;
         if let Some(s) = self.scene.as_mut() {
             s.live = true;
-            s.alt = None;
+            s.blind_mode = false;
+            s.blank = false;
+            s.set_alt(None, now_sec);
             s.set_speed(DEFAULT_SPEED, now_sec);
             let fsec = s.flight_sec(now_sec);
             s.track.set_dir_mode(None, fsec);
@@ -2187,6 +2314,8 @@ impl App {
         self.args.live = false;
         self.args.live_clock = false;
         self.args.alt = Some(alt);
+        self.args.blind_mode = false;
+        self.args.blank = false;
         let mut a = self.args.clone();
         a.sec = unix_now();
         eprintln!("aero-rs: experience '{name}' -> {place} ({weather}, {clock:.1}h, {alt:.0}m)");
@@ -2211,6 +2340,8 @@ impl App {
         a.place = place.into();
         a.weather = None;
         a.alt = None;
+        a.blind_mode = false;
+        a.blank = false;
         a.sec = unix_now();
         // Alternate wing-view seats ("over" <-> "behind") across fly-bys unless user pinned --seat.
         if a.seat.is_none() && !a.aero3_look {
@@ -2223,6 +2354,8 @@ impl App {
         self.args.follow_place = false;
         self.args.weather = None;
         self.args.alt = None;
+        self.args.blind_mode = false;
+        self.args.blank = false;
         self.next_place = Some(a.place.clone());
         self.next = Some((0.0, std::thread::spawn(move || Scene::load(&a))));
         (self.touch.target, self.touch.departing) = (1.0, true);
@@ -2260,9 +2393,19 @@ impl App {
             return;
         }
         if self.touch.dragging {
-            // cabin.ts BLIND_DEPART_PX: past 120 px down the finger has voted for a new city.
-            if dy > 120.0 && self.touch.departed.is_none_or(|t| t.elapsed().as_secs_f64() > DEPART_COOLDOWN_SEC) {
+            if self.touch.press_blind >= 0.5 {
+                // Blind started closed: dragging upward opens it smoothly; slight nudge eases back down.
+                if self.touch.blind < 0.80 || dy < -40.0 {
+                    self.set_blind_closed(false);
+                } else {
+                    self.touch.target = 1.0;
+                }
+            } else if self.touch.blind >= 0.85 && self.touch.departed.is_none_or(|t| t.elapsed().as_secs_f64() > DEPART_COOLDOWN_SEC) {
+                // Pulled all the way to the bottom lip: depart for the next destination!
                 self.depart_next();
+            } else if self.touch.blind >= 0.36 {
+                // Pulled partway down: close and park the window blind over the current flight!
+                self.set_blind_closed(true);
             } else {
                 self.touch.target = 0.0;
             }
@@ -2270,11 +2413,11 @@ impl App {
         self.touch.dragging = false;
     }
 
-    /// A gesture abandoned: nothing happens, the blind goes back up.
+    /// A gesture abandoned: restore blind to its resting state (`blind_mode` or open).
     fn cancel(&mut self) {
         (self.touch.press, self.touch.dragging) = (None, false);
-        if !self.touch.departing {
-            self.touch.target = 0.0;
+        if !self.touch.departing && !self.wall_covering {
+            self.touch.target = if self.args.blind_mode { 1.0 } else { 0.0 };
         }
     }
 
@@ -2286,7 +2429,7 @@ impl App {
         if !t.dragging {
             // Smooth critically-cushioned blind travel with soft ease-out near open/closed stops.
             let diff = t.target - t.blind;
-            let step = (diff * (6.0 * dt).min(1.0)).clamp(-1.8 * dt, 1.8 * dt);
+            let step = (diff * (7.5 * dt).min(1.0)).clamp(-2.2 * dt, 2.2 * dt);
             t.blind = (t.blind + if diff.abs() < 0.002 { diff } else { step }).clamp(0.0, 1.0);
         }
         if t.blind > 0.995 {
@@ -2303,15 +2446,11 @@ impl App {
                 self.toggle_qr(45);
             }
             let Some(scene) = self.scene.as_ref() else { return [0.0; 3] };
-            let b = if scene.blind_mode { 1.0 } else { cur_blind };
-            return [b, scene.clock as f32, 0.0];
+            return [cur_blind, scene.clock as f32, 0.0];
         }
         // A finger held still for 0.6 s runs the sun at two hours a second, with the clock up.
         let held = t.press.is_some_and(|(t0, _)| !t.dragging && (0.6..HOLD_MAX_SEC).contains(&t0.elapsed().as_secs_f64()));
         let Some(scene) = self.scene.as_mut() else { return [0.0; 3] };
-        if scene.blind_mode {
-            t.blind = 1.0;
-        }
         if held {
             scene.live = false;
             t.manual_clock_at = Some(now);
@@ -2341,12 +2480,22 @@ impl App {
     }
 
     /// A wall push: build its scene off the render thread now; swap it in on applyAt (main.ts
-    /// reloads then, under its blind).
+    /// reloads then, under its blind). In-process `/admin` pushes arrive in 0 ms via `server_handle`.
     fn changeover(&mut self) {
         let now = self.wall_now();
-        if let Some(w) = self.wall.as_ref().and_then(|ws| ws.rx.try_iter().last())
+        let in_proc = self.server_handle.as_ref().and_then(server::ServerHandle::take_live_push);
+        let net_push = self.wall.as_ref().and_then(|ws| ws.rx.try_iter().last());
+        let incoming = match (in_proc, net_push) {
+            (Some(a), Some(b)) => Some(if a.version >= b.version { a } else { b }),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
+        if let Some(w) = incoming
+            && w.version > self.last_applied_ver
             && (w.version - self.local_pushed_ver).abs() > 1e-6
         {
+            self.last_applied_ver = w.version;
             let due = w.apply_at.min(now + wall::MAX_WAIT_SEC);
             let mut a = self.args.plan(Some(&w), due);
             if let Some(live_origin) = self.wall.as_ref().and_then(wall::WallSync::current_origin) {
@@ -2384,37 +2533,40 @@ impl App {
             if let Some(o) = &a.wall {
                 report_unmet(&w, o);
             }
-            // Fast path: if `place`, `weather`, and `scale` match the already-loaded 3D scene,
-            // apply clock, altitude, speed, direction, wing, ride, parallax, projection, blind/standby, and gains LIVE in 0 ms!
+            // Always apply all live properties immediately to the active scene (even while a new city builds)!
+            let anchor_sec = if self.args.wall_locked && w.apply_at > 0.0 { w.apply_at } else { live_sec };
             let needs_reload = self.scene.as_ref().is_none_or(|s| {
                 let target_weather = a.weather.as_deref().unwrap_or(s.weather.name);
                 s.place != a.place || s.weather.name != target_weather || (s.scale - a.scale).abs() > 0.01
             });
-            if !needs_reload {
-                // Multi-Pi walls anchor to `w.apply_at` for deterministic 3-screen phase lock; standalone/triptych anchors to `live_sec` for 0 mm jump.
-                let anchor_sec = if self.args.wall_locked && w.apply_at > 0.0 { w.apply_at } else { live_sec };
-                if let Some(s) = self.scene.as_mut() {
-                    s.live = a.live;
-                    if !a.live {
-                        s.set_clock(a.clock);
-                    }
-                    s.alt = a.alt;
-                    s.set_speed(a.speed, anchor_sec);
-                    let fsec = s.flight_sec(anchor_sec);
-                    s.track.set_dir_mode(a.dir.as_deref(), fsec);
-                    s.show_wing = a.wing;
-                    s.ride = a.ride;
-                    s.yaw = a.yaw;
-                    s.yaw_deg = a.yaw_deg;
-                    s.seat_spread = a.seat_spread;
-                    s.groups = a.groups;
-                    s.haze_mix = a.haze_mix;
-                    s.glow = a.glow;
-                    s.blank = a.blank;
-                    s.blind_mode = a.blind_mode;
-                    s.projection = a.projection;
+            if let Some(s) = self.scene.as_mut() {
+                s.live = a.live;
+                if !a.live {
+                    s.set_clock(a.clock);
+                    self.touch.manual_clock_at = None;
+                }
+                if !needs_reload {
+                    s.set_alt(a.alt, anchor_sec);
+                }
+                s.set_speed(a.speed, anchor_sec);
+                let fsec = s.flight_sec(anchor_sec);
+                s.track.set_dir_mode(a.dir.as_deref(), fsec);
+                s.show_wing = a.wing;
+                s.ride = a.ride;
+                s.yaw = a.yaw;
+                s.yaw_deg = a.yaw_deg;
+                s.seat_spread = a.seat_spread;
+                s.groups = a.groups;
+                s.haze_mix = a.haze_mix;
+                s.glow = a.glow;
+                s.blank = a.blank;
+                s.blind_mode = a.blind_mode;
+                s.projection = a.projection;
+                if !self.touch.departing && !self.wall_covering {
                     self.touch.target = if a.blind_mode { 1.0 } else { 0.0 };
                 }
+            }
+            if !needs_reload {
                 eprintln!("aero-rs: wall v{} applied live in-place ({})", w.version, a.place);
             } else {
                 eprintln!("aero-rs: wall v{} ({}) due in {:.1}s", w.version, a.place, due - now);
@@ -2451,36 +2603,44 @@ impl App {
                 self.next = Some((due, std::thread::spawn(move || Scene::load(&a))));
             }
         }
-        // main.ts: a wall's change happens under the blind, which comes down just ahead of the second.
+        // Lower the blind smoothly on ALL panes (standalone and wall-locked!) when a wall scene changeover is due!
         let (covering, ready) = change_step(now, self.next.as_ref().map(|(due, h)| (*due, h.is_finished())), self.wall.is_some(), self.touch.departing, self.touch.blind);
-        // A wall-locked pane takes no touch, so its blind follows the wall changeover alone.
-        if self.args.wall_locked {
-            self.touch.target = if covering { 1.0 } else { 0.0 };
+        if covering {
+            self.wall_covering = true;
+            self.touch.target = 1.0;
+        } else if self.wall_covering {
+            self.wall_covering = false;
+            if !self.touch.departing {
+                self.touch.target = if self.args.blind_mode { 1.0 } else { 0.0 };
+            }
+        } else if self.args.wall_locked {
+            self.touch.target = if self.args.blind_mode { 1.0 } else { 0.0 };
         }
         let (Some(r), Some(cfg)) = (self.renderer.as_ref(), self.config.as_ref()) else { return };
-        // On a lone-pane departure, hold the closed blind for 0.35s so the city transition feels
-        // calm and seamless rather than snapping open on the very frame it closes.
-        let dwell_ok = !self.touch.departing
+        // Hold the closed blind briefly (0.35s) on departure/changeover so the city swap feels calm & seamless.
+        let dwell_ok = !(self.touch.departing || covering)
             || self.touch.blind_closed_at.is_some_and(|t| t.elapsed().as_secs_f64() >= 0.35);
         if !ready || !dwell_ok {
             return;
         }
         let (due, h) = self.next.take().unwrap();
+        self.wall_covering = false;
         let Ok(mut scene) = h.join() else {
-            // The blind goes back up over the scene we have, and touch is live again.
-            (self.touch.target, self.touch.departing, self.next_place) = (0.0, false, None);
+            let end_target = if self.args.blind_mode { 1.0 } else { 0.0 };
+            (self.touch.target, self.touch.departing, self.next_place) = (end_target, false, None);
             return eprintln!("aero-rs: the next scene failed to load; staying put");
         };
         if due > 0.0 {
-            eprintln!("aero-rs: changed over {:+.2}s from the wall's second", self.wall_now() - due);
+            eprintln!("aero-rs: changed over {:+.2}s from the wall's second ({})", self.wall_now() - due, scene.place);
         } else {
             eprintln!("aero-rs: arrived at {}", scene.place);
         }
+        let end_target = if scene.blind_mode { 1.0 } else { 0.0 };
         self.renderer = Some(Renderer::new(r.device.clone(), r.queue.clone(), cfg.format, self.args.msaa, &scene, cfg.width, cfg.height));
         scene.release_uploaded();
         self.scene = Some(scene);
         self.chime_seq = self.chime_seq.wrapping_add(1);
-        (self.touch.target, self.touch.departing, self.next_place) = (0.0, false, None);
+        (self.touch.target, self.touch.departing, self.next_place) = (end_target, false, None);
     }
 }
 
@@ -2625,7 +2785,7 @@ impl ApplicationHandler for App {
             // Standalone/windowed preview shortcuts (disabled on wall-synced kiosk panes).
             WindowEvent::KeyboardInput { event: KeyEvent { logical_key, state: ElementState::Pressed, .. }, .. } if !self.args.wall_locked => match logical_key {
                 Key::Named(NamedKey::Space) if !self.touch.departing => {
-                    self.touch.target = if self.touch.target > 0.5 { 0.0 } else { 1.0 };
+                    self.toggle_blind();
                 }
                 Key::Named(NamedKey::ArrowLeft) => {
                     if let Some(s) = self.scene.as_mut() {
@@ -2646,22 +2806,24 @@ impl ApplicationHandler for App {
                     self.sync_local_to_server();
                 }
                 Key::Named(NamedKey::ArrowUp) | Key::Named(NamedKey::PageUp) => {
+                    let now_sec = self.current_flight_sec();
                     if let Some(s) = self.scene.as_mut() {
-                        s.step_alt(400.0);
+                        s.step_alt(400.0, now_sec);
                         self.args.alt = s.alt;
                     }
                     self.sync_local_to_server();
                 }
                 Key::Named(NamedKey::ArrowDown) | Key::Named(NamedKey::PageDown) => {
+                    let now_sec = self.current_flight_sec();
                     if let Some(s) = self.scene.as_mut() {
-                        s.step_alt(-400.0);
+                        s.step_alt(-400.0, now_sec);
                         self.args.alt = s.alt;
                     }
                     self.sync_local_to_server();
                 }
                 Key::Character(ref ch) => match ch.as_str() {
                     "b" | "B" if !self.touch.departing => {
-                        self.touch.target = if self.touch.target > 0.5 { 0.0 } else { 1.0 };
+                        self.toggle_blind();
                     }
                     "c" | "C" => self.touch.clock_on = !self.touch.clock_on,
                     "n" | "N" => self.depart_next(),
@@ -2732,14 +2894,14 @@ impl ApplicationHandler for App {
                         }
                         self.sync_local_to_server();
                     }
-                    "1" => self.depart_preset("City Lights", "hyderabad", "scattered", 21.5, 1800.0),
-                    "2" => self.depart_preset("Golden Hour", "dubai", "fair", 17.65, 1600.0),
-                    "3" => self.depart_preset("Monsoon Storm", "mumbai", "storm", 15.5, 2200.0),
-                    "4" => self.depart_preset("Alpine Dawn", "himalayas", "clear", 6.4, 5200.0),
-                    "5" => self.depart_preset("Neon Midnight", "las_vegas", "clear", 23.0, 1700.0),
-                    "6" => self.depart_preset("Lakefront Clouds", "chicago_midway", "towering", 16.5, 1900.0),
-                    "7" => self.depart_preset("Front Range Dusk", "denver", "cirrus", 18.8, 2100.0),
-                    "8" => self.depart_preset("Sonoran Sunset", "phoenix", "hazy", 18.15, 1700.0),
+                    "1" => self.depart_preset("City Lights", "hyderabad", "scattered", 21.5, 2300.0),
+                    "2" => self.depart_preset("Golden Hour", "dubai", "fair", 17.65, 2400.0),
+                    "3" => self.depart_preset("Monsoon Storm", "mumbai", "storm", 15.5, 2850.0),
+                    "4" => self.depart_preset("Alpine Dawn", "himalayas", "clear", 6.4, 5600.0),
+                    "5" => self.depart_preset("Neon Midnight", "las_vegas", "clear", 23.0, 2300.0),
+                    "6" => self.depart_preset("Lakefront Clouds", "chicago_midway", "towering", 16.5, 2350.0),
+                    "7" => self.depart_preset("Front Range Dusk", "denver", "cirrus", 18.8, 2500.0),
+                    "8" => self.depart_preset("Sonoran Sunset", "phoenix", "hazy", 18.15, 2300.0),
                     _ => {}
                 },
                 _ => {}
@@ -2903,8 +3065,9 @@ impl ApplicationHandler for App {
                     winit::event::MouseScrollDelta::PixelDelta(p) => p.y * 2.5,
                 };
                 if dy.abs() > 1.0 {
+                    let now_sec = self.current_flight_sec();
                     if let Some(s) = self.scene.as_mut() {
-                        s.step_alt(dy.clamp(-600.0, 600.0));
+                        s.step_alt(dy.clamp(-600.0, 600.0), now_sec);
                         self.args.alt = s.alt;
                     }
                     self.sync_local_to_server();
@@ -3057,7 +3220,7 @@ fn main() {
     let mut bound_port = None;
     let mut server_handle = None;
     if let Some(pref_port) = a.serve
-        && let Some(srv) = server::start(pref_port, Some(a.to_wall_json()), !a.has_cli_override)
+        && let Some(srv) = server::start(pref_port, Some(a.to_wall_json()), !a.has_cli_override, a.pin.clone())
     {
         bound_port = Some(srv.port);
         let local = format!("http://127.0.0.1:{}", srv.port);
@@ -3138,6 +3301,8 @@ fn main() {
     let cabin_ctrl = audio::CabinControl::new(if is_audio_pane && video.is_none() { a.volume as f32 } else { 0.0 });
     let cabin_sound = is_audio_pane.then(|| audio::start_cabin(cabin_ctrl.clone())).flatten();
     let music = if video.is_some() { None } else { music_for(&a) };
+    let init_blind = if a.blind_mode { 1.0 } else { 0.0 };
+    let init_ver = last_wall.as_ref().map_or(0.0, |w| w.version);
     let mut app = App {
         args: a,
         scene: None,
@@ -3158,7 +3323,7 @@ fn main() {
         blank_flag,
         occluded_flag,
         notified_ready: false,
-        touch: Touch::default(),
+        touch: Touch { blind: init_blind, target: init_blind, ..Touch::default() },
         cabin_ctrl,
         cabin_sound,
         music,
@@ -3171,6 +3336,8 @@ fn main() {
         local_admin_url,
         server_handle,
         local_pushed_ver: 0.0,
+        last_applied_ver: init_ver,
+        wall_covering: false,
         wall_hold_triggered: false,
     };
     el.run_app(&mut app).expect("run");
@@ -3322,7 +3489,8 @@ mod tests {
         assert!((reset.speed - super::DEFAULT_SPEED).abs() < 1e-9);
         assert!(reset.wing && reset.ride && !reset.projection && !reset.blank);
 
-        // 3. `Scene::set_speed` anchors smoothly with zero flight-clock jump at `anchor_sec`.
+        // 3. `Scene::set_speed` & `Scene::set_alt` anchor smoothly with zero flight-clock jump,
+        // and altitude-coupled speed flies slower near the ground and faster high in the sky!
         let mut quick = super::args();
         quick.buildings = false;
         quick.wing = false;
@@ -3332,9 +3500,27 @@ mod tests {
         let mut scene = super::Scene::load(&quick);
         let t_anchor = scene.speed_anchor.0 + 240.0;
         let before = scene.flight_sec(t_anchor);
-        scene.set_speed(2.4, t_anchor);
-        let after = scene.flight_sec(t_anchor);
-        assert!((after - before).abs() < 1e-9, "flight_sec jumped on speed change: {before} -> {after}");
-        assert!(((scene.flight_sec(t_anchor + 10.0) - after) - 24.0).abs() < 1e-9);
+        scene.set_speed(2.0, t_anchor);
+        scene.set_alt(Some(1_150.0), t_anchor); // Low near ground -> slower
+        let after_low = scene.flight_sec(t_anchor);
+        assert!((after_low - before).abs() < 1e-9, "flight_sec jumped on speed/alt change: {before} -> {after_low}");
+        let low_advance = scene.flight_sec(t_anchor + 10.0) - after_low;
+
+        let t_anchor2 = t_anchor + 10.0;
+        let before_high = scene.flight_sec(t_anchor2);
+        scene.set_alt(Some(8_600.0), t_anchor2); // High in sky -> faster!
+        let after_high = scene.flight_sec(t_anchor2);
+        assert!((after_high - before_high).abs() < 1e-9, "flight_sec jumped on climb: {before_high} -> {after_high}");
+        let high_advance = scene.flight_sec(t_anchor2 + 10.0) - after_high;
+        assert!(high_advance > low_advance * 2.2, "high-sky speed ({high_advance:.2}) must exceed low-ground speed ({low_advance:.2})");
+
+        // 4. Blind mode (`mode: "blind"`) keeps `blank == false` so the 3D scene renders behind the moving shade,
+        // while `"standby"` sets `blank == true`.
+        let blind_w = crate::wall::parse(r#"{"version":4,"applyAt":1790000300,"mode":"blind"}"#).unwrap();
+        let blind_a = reset.plan(Some(&blind_w), 1_790_000_300.0);
+        assert!(blind_a.blind_mode && !blind_a.blank);
+        let stby_w = crate::wall::parse(r#"{"version":5,"applyAt":1790000310,"mode":"standby"}"#).unwrap();
+        let stby_a = reset.plan(Some(&stby_w), 1_790_000_310.0);
+        assert!(stby_a.blank && !stby_a.blind_mode);
     }
 }
