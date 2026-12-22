@@ -37,39 +37,47 @@ pub fn grids_for(lat: f64, lon: f64) -> (Grid, Grid) {
 
 pub struct Dirs {
     pub imagery: PathBuf,
+    pub usa_imagery: PathBuf,
     pub terrain: PathBuf,
     pub lights: PathBuf,
     pub buildings: PathBuf,
+    pub usa_buildings: PathBuf,
     pub roads: PathBuf,
+    pub usa_roads: PathBuf,
     pub models: PathBuf,
 }
 
 impl Dirs {
     /// server.ts's env names and defaults, so one data checkout feeds both stacks.
     /// When running from a sibling git worktree (e.g. `z-aero-spike/aero-rs`), falls back
-    /// automatically to `../../z-aero-window/...` so the full 40k-building packs load out of the box.
+    /// automatically to `../../z-aero-window/...` so the full 40k-building packs load out of the box,
+    /// while `../data/tiles/usgs_naip`, `../data/buildings_usa`, and `../data/roads_usa` provide
+    /// leaf-on z11..z15 USGS NAIP aerial orthoimagery & enriched 3D downtown skylines for US cities.
     pub fn from_env() -> Self {
-        let get = |k: &str, d: &str, sib: &str| {
+        let get = |k: &str, d: &str, sib: &str, pi_abs: &str| {
             if let Ok(v) = std::env::var(k) {
                 return PathBuf::from(v);
             }
-            let p = PathBuf::from(d);
-            if p.exists() {
-                p
-            } else {
-                let fallback = PathBuf::from(sib);
-                if fallback.exists() { fallback } else { p }
+            for cand in [d, sib, pi_abs] {
+                let p = PathBuf::from(cand);
+                if p.exists() {
+                    return p;
+                }
             }
+            PathBuf::from(d)
         };
         Dirs {
-            imagery: get("IMAGERY_DIR", "../data/tiles/sentinel2", "../../z-aero-window/data/tiles/sentinel2"),
-            terrain: get("TERRAIN_DIR", "../aero-2/data/tiles/terrarium", "../../z-aero-window/aero-2/data/tiles/terrarium"),
-            lights: get("LIGHTS_DIR", "../aero-2/data/tiles/viirs", "../../z-aero-window/aero-2/data/tiles/viirs"),
+            imagery: get("IMAGERY_DIR", "../data/tiles/sentinel2", "../../z-aero-window/data/tiles/sentinel2", "/opt/aero-window/data/tiles/sentinel2"),
+            usa_imagery: get("USA_IMAGERY_DIR", "../data/tiles/usgs_naip", "../../z-aero-window/data/tiles/usgs_naip", "/opt/aero-window/data/tiles/usgs_naip"),
+            terrain: get("TERRAIN_DIR", "../aero-2/data/tiles/terrarium", "../../z-aero-window/aero-2/data/tiles/terrarium", "/opt/aero-window/aero-2/data/tiles/terrarium"),
+            lights: get("LIGHTS_DIR", "../aero-2/data/tiles/viirs", "../../z-aero-window/aero-2/data/tiles/viirs", "/opt/aero-window/aero-2/data/tiles/viirs"),
             // aero-3's 40k-building GeoJSON packs (not the 600-building mini sample in ../data/buildings).
-            buildings: get("BUILDINGS_DIR", "../aero-3/data/buildings", "../../z-aero-window/aero-3/data/buildings"),
-            roads: get("ROADS_DIR", "../data/roads", "../../z-aero-window/data/roads"),
+            buildings: get("BUILDINGS_DIR", "../aero-3/data/buildings", "../../z-aero-window/aero-3/data/buildings", "/opt/aero-window/aero-3/data/buildings"),
+            usa_buildings: get("USA_BUILDINGS_DIR", "../data/buildings_usa", "../../z-aero-window/data/buildings_usa", "/opt/aero-window/data/buildings_usa"),
+            roads: get("ROADS_DIR", "../data/roads", "../../z-aero-window/data/roads", "/opt/aero-window/data/roads"),
+            usa_roads: get("USA_ROADS_DIR", "../data/roads_usa", "../../z-aero-window/data/roads_usa", "/opt/aero-window/data/roads_usa"),
             // server.ts MODELS_DIR: the wing.
-            models: get("MODELS_DIR", "../aero-2/static/models", "../../z-aero-window/aero-2/static/models"),
+            models: get("MODELS_DIR", "../aero-2/static/models", "../../z-aero-window/aero-2/static/models", "/opt/aero-window/aero-2/static/models"),
         }
     }
 }
@@ -130,33 +138,84 @@ fn bicubic_sharp(img: &RgbaImage, u: f64, v: f64) -> [u8; 4] {
 
 /// terrain.ts mosaic: stack `{z}/{y}/{x}` tiles onto one canvas at `out_z`, coarse zooms first.
 fn mosaic(dir: &Path, ext: &str, g: Grid, out_z: u32, zooms: &[u32], bg: [u8; 4], nodata_clear: bool) -> RgbaImage {
+    mosaic_layers(&[dir], ext, g, out_z, zooms, bg, nodata_clear)
+}
+
+/// Multi-source layered mosaic: composites `dirs` in order (e.g. Copernicus Sentinel-2 base followed by
+/// higher-resolution leaf-on USGS NAIP aerial orthoimagery up to `z15` for United States destinations)
+/// so every covered tile upgrades cleanly while any outer ocean/border tile keeps seamless Sentinel-2 coverage.
+fn mosaic_layers(dirs: &[&Path], ext: &str, g: Grid, out_z: u32, zooms: &[u32], bg: [u8; 4], nodata_clear: bool) -> RgbaImage {
     let side = g.span as u32 * 2u32.pow(out_z - g.z) * TILE;
     let mut canvas = RgbaImage::from_pixel(side, side, image::Rgba(bg));
     let (gx, gy, gw) = (g.x0 as f64 / 2f64.powi(g.z as i32), g.y0 as f64 / 2f64.powi(g.z as i32), g.span as f64 / 2f64.powi(g.z as i32));
     let px_per_merc = 2f64.powi(out_z as i32) * TILE as f64;
+
+    // Fast path (~6x faster load on Pi 5 & Mac): when native `out_z` tiles exist for every cell in the
+    // highest-priority layer (e.g. complete 16x16 USGS NAIP z14 & z15 grids) with no black nodata holes,
+    // blit `out_z` directly in 1:1 pixel copy without wasting ~18s bicubic-upsampling coarse fallback zooms!
+    if zooms.contains(&out_z)
+        && let Some(&top_dir) = dirs.last()
+        && top_dir.exists()
+    {
+        let f = 2f64.powi(out_z as i32);
+        let (x0, x1) = ((gx * f).floor() as i64, ((gx + gw) * f).ceil() as i64);
+        let (y0, y1) = ((gy * f).floor() as i64, ((gy + gw) * f).ceil() as i64);
+        let all_exist = (y0..y1).all(|y| (x0..x1).all(|x| top_dir.join(format!("{out_z}/{y}/{x}.{ext}")).exists()));
+        if all_exist {
+            let mut any_nodata = false;
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    let Some(tile) = load(top_dir, out_z, x, y, ext) else {
+                        any_nodata = true;
+                        break;
+                    };
+                    let (ox, oy) = ((x as f64 / f - gx) * px_per_merc, (y as f64 / f - gy) * px_per_merc);
+                    for py in (oy.max(0.0) as u32)..((oy + TILE as f64).min(side as f64) as u32) {
+                        for px in (ox.max(0.0) as u32)..((ox + TILE as f64).min(side as f64) as u32) {
+                            let p = tile.get_pixel(px - ox as u32, py - oy as u32).0;
+                            if nodata_clear && (p[0] as u32 + p[1] as u32 + p[2] as u32) < 8 {
+                                any_nodata = true;
+                            }
+                            canvas.put_pixel(px, py, image::Rgba(p));
+                        }
+                    }
+                }
+            }
+            if !any_nodata {
+                return canvas;
+            }
+            canvas = RgbaImage::from_pixel(side, side, image::Rgba(bg));
+        }
+    }
+
     let use_bicubic = nodata_clear && out_z >= 14;
     for &z in zooms {
         let f = 2f64.powi(z as i32);
         let size = TILE as f64 * 2f64.powi(out_z as i32 - z as i32);
-        for y in (gy * f).floor() as i64..(((gy + gw) * f).ceil() as i64) {
-            for x in (gx * f).floor() as i64..(((gx + gw) * f).ceil() as i64) {
-                let Some(tile) = load(dir, z, x, y, ext) else { continue };
-                let (ox, oy) = ((x as f64 / f - gx) * px_per_merc, (y as f64 / f - gy) * px_per_merc);
-                let scale = TILE as f64 / size;
-                for py in (oy.max(0.0) as u32)..((oy + size).min(side as f64) as u32) {
-                    for px in (ox.max(0.0) as u32)..((ox + size).min(side as f64) as u32) {
-                        let p = if size == TILE as f64 {
-                            tile.get_pixel(px - ox as u32, py - oy as u32).0
-                        } else if use_bicubic && z >= 13 {
-                            bicubic_sharp(&tile, (px as f64 - ox + 0.5) * scale - 0.5, (py as f64 - oy + 0.5) * scale - 0.5)
-                        } else {
-                            bilinear(&tile, (px as f64 - ox + 0.5) * scale - 0.5, (py as f64 - oy + 0.5) * scale - 0.5)
-                        };
-                        // terrain.ts clearNoData: Sentinel-2's black no-data lets the coarser zoom show.
-                        if nodata_clear && (p[0] as u32 + p[1] as u32 + p[2] as u32) < 8 {
-                            continue;
+        for &dir in dirs {
+            if !dir.exists() {
+                continue;
+            }
+            for y in (gy * f).floor() as i64..(((gy + gw) * f).ceil() as i64) {
+                for x in (gx * f).floor() as i64..(((gx + gw) * f).ceil() as i64) {
+                    let Some(tile) = load(dir, z, x, y, ext) else { continue };
+                    let (ox, oy) = ((x as f64 / f - gx) * px_per_merc, (y as f64 / f - gy) * px_per_merc);
+                    let scale = TILE as f64 / size;
+                    for py in (oy.max(0.0) as u32)..((oy + size).min(side as f64) as u32) {
+                        for px in (ox.max(0.0) as u32)..((ox + size).min(side as f64) as u32) {
+                            let p = if size == TILE as f64 {
+                                tile.get_pixel(px - ox as u32, py - oy as u32).0
+                            } else if use_bicubic && z >= 13 {
+                                bicubic_sharp(&tile, (px as f64 - ox + 0.5) * scale - 0.5, (py as f64 - oy + 0.5) * scale - 0.5)
+                            } else {
+                                bilinear(&tile, (px as f64 - ox + 0.5) * scale - 0.5, (py as f64 - oy + 0.5) * scale - 0.5)
+                            };
+                            // terrain.ts clearNoData: Sentinel-2's black no-data lets the coarser zoom show.
+                            if nodata_clear && (p[0] as u32 + p[1] as u32 + p[2] as u32) < 8 {
+                                continue;
+                            }
+                            canvas.put_pixel(px, py, image::Rgba(p));
                         }
-                        canvas.put_pixel(px, py, image::Rgba(p));
                     }
                 }
             }
@@ -293,11 +352,19 @@ fn strokes(side: (usize, usize), g: Grid, roads: &[crate::lamps::Road], m_per_me
 
 /// maps.ts paintRoads: OSM roads as asphalt lines in the near imagery, before it becomes a
 /// texture: the satellite's roads are smeared by resampling, these stay crisp.
+#[cfg(test)]
 fn paint_roads(img: &mut RgbaImage, g: Grid, roads: &[crate::lamps::Road], m_per_merc: f64) {
+    paint_roads_gain(img, g, roads, m_per_merc, 1.0);
+}
+
+fn paint_roads_gain(img: &mut RgbaImage, g: Grid, roads: &[crate::lamps::Road], m_per_merc: f64, gain: f64) {
+    if gain <= 0.001 || roads.is_empty() {
+        return;
+    }
     strokes((img.width() as usize, img.height() as usize), g, roads, m_per_merc, |alpha, mask| {
         // rgba(60,56,52): a touch warm, so the water mask never reads a road as water.
         for (p, m) in img.pixels_mut().zip(mask).filter(|(_, m)| **m > 0) {
-            let k = alpha * *m as f64 / 255.0;
+            let k = (alpha * gain * *m as f64 / 255.0).clamp(0.0, 1.0);
             for (v, ink) in p.0.iter_mut().zip([60.0, 56.0, 52.0]) {
                 *v = (*v as f64 + (ink - *v as f64) * k).round() as u8;
             }
@@ -382,6 +449,9 @@ pub struct Ground {
     pub close: Option<(RgbaImage, [f32; 4])>,
     /// Shader bounds for `close` kept after `release_uploaded()` frees the 67 MB CPU image.
     pub close_bounds: [f32; 4],
+    /// Ultra-sharp `z15` (`~3.7 m/px`, `4096×4096`, `15×15 km`) inner clipmap ring for US NAIP downtowns.
+    pub detail: Option<(RgbaImage, [f32; 4])>,
+    pub detail_bounds: [f32; 4],
     mx0: f64,
     my0: f64,
     m_per_merc: f64,
@@ -448,13 +518,20 @@ impl Ground {
     /// `roads` (the place's OSM pack, or none) are painted into the near imagery by day.
     /// `sharp`: also load the zoom-13 imagery around the pin (twice the near patch's detail).
     /// `density`: also bake the street density the night ground warms under (past aero-3).
-    pub fn load(dirs: &Dirs, lat: f64, lon: f64, focus_offset_m: (f64, f64), roads: &[crate::lamps::Road], sharp: bool, density: bool) -> Self {
+    #[allow(clippy::too_many_arguments)]
+    pub fn load(dirs: &Dirs, lat: f64, lon: f64, focus_offset_m: (f64, f64), roads: &[crate::lamps::Road], sharp: bool, density: bool, usa_naip: bool) -> Self {
         let (near, far) = grids_for(lat, lon);
         let s10 = 1024.0;
         let (mx0, my0) = ((near.x0 as f64 + near.span as f64 / 2.0) / s10, (near.y0 as f64 + near.span as f64 / 2.0) / s10);
         let m_per_merc = 40_075_017.0 * lat.to_radians().cos();
         let (near_h, far_h) = (Heights::new(dirs, near), Heights::new(dirs, far));
         let bg = [0x3a, 0x40, 0x48, 255];
+        let use_usa = usa_naip && dirs.usa_imagery.exists();
+        let img_layers: Vec<&Path> = if use_usa {
+            vec![dirs.imagery.as_path(), dirs.usa_imagery.as_path()]
+        } else {
+            vec![dirs.imagery.as_path()]
+        };
         let mut g = Ground {
             near: empty_patch(),
             far: empty_patch(),
@@ -465,11 +542,13 @@ impl Ground {
             far_g: far,
             close: None,
             close_bounds: [0.0; 4],
+            detail: None,
+            detail_bounds: [0.0; 4],
             mx0,
             my0,
             m_per_merc,
         };
-        let mut near_img = mosaic(&dirs.imagery, "jpg", near, 12, &[11, 12], bg, true);
+        let mut near_img = mosaic_layers(&img_layers, "jpg", near, 12, &[11, 12], bg, true);
         let mut far_img = mosaic(&dirs.imagery, "jpg", far, 8, &[7, 8], bg, true);
         // terrain.ts: one sea across both patches (the far ring's two imagery sources disagree on water).
         let sea = sea_colour(&near_img, near, &g.near_h);
@@ -477,13 +556,11 @@ impl Ground {
             paint_sea(&mut near_img, near, &g.near_h, sea, 0.0);
             paint_sea(&mut far_img, far, &g.far_h, sea, 0.85);
         }
-        paint_roads(&mut near_img, near, roads, m_per_merc);
+        paint_roads_gain(&mut near_img, near, roads, m_per_merc, if use_usa { 0.72 } else { 1.0 });
         if sharp {
-            // Build `close` at `out_z = 14` (`4096×4096`, `~9.1 m/px`, `37 km × 37 km` square centered on the
-            // city's true scenic skyline focal center!) for ALL 9 destinations:
-            // - Uses native `z14` Sentinel-2 tiles where present (Mumbai, Dubai) and Catmull-Rom bicubic-sharpened
-            //   `z13` tiles on all other cities (Denver, Dallas, Phoenix, Las Vegas, Chicago, Hyderabad, Himalayas),
-            // - Rasterizes all 20,000+ OSM vector roads at full `9.1 m/px` HD crispness (2x sharper streets everywhere!).
+            // Ring 1 (`close`, `4096×4096`, `out_z = 14`, `~7.5–9.1 m/px`, `30–37 km` metro square):
+            // Native USGS NAIP `z14` for US cities, native Sentinel-2 `z14` for Mumbai/Dubai, and
+            // Catmull-Rom bicubic-sharpened `z13` for Hyderabad/Himalayas.
             let focus_mx = merc_x(lon) + focus_offset_m.0 / m_per_merc;
             let focus_my = merc_y(lat) - focus_offset_m.1 / m_per_merc;
             let grid_div = 4096.0;
@@ -493,15 +570,38 @@ impl Ground {
                 y0: (focus_my * grid_div).round() as i64 - 2,
                 span: 4,
             };
-            let mut img = mosaic(&dirs.imagery, "jpg", c, 14, &[11, 12, 13, 14], bg, true);
+            let mut img = mosaic_layers(&img_layers, "jpg", c, 14, &[11, 12, 13, 14], bg, true);
             if let Some(sea) = sea {
                 paint_sea(&mut img, c, &g.near_h, sea, 0.0);
             }
-            paint_roads(&mut img, c, roads, m_per_merc);
+            // On leaf-on USGS NAIP aerial photography, real asphalt highways, bridges, and lane markings
+            // are already razor-sharp, so blend vector road strokes lightly (0.38x) to preserve real detail!
+            paint_roads_gain(&mut img, c, roads, m_per_merc, if use_usa { 0.38 } else { 1.0 });
             let side = c.span as f64 / grid_div * m_per_merc;
             let bounds = [((c.x0 as f64 / grid_div - mx0) * m_per_merc) as f32, ((c.y0 as f64 / grid_div - my0) * m_per_merc) as f32, (1.0 / side) as f32, 1.0];
             g.close_bounds = bounds;
             g.close = Some((img, bounds));
+
+            // Ring 2 (`detail`, `4096×4096`, `out_z = 15`, `~3.7 m/px`, `15×15 km` inner downtown ring):
+            // Native USGS NAIP `z15` aircraft orthoimagery for all 5 United States cities!
+            if use_usa {
+                let d_div = 8192.0;
+                let d = Grid {
+                    z: 13,
+                    x0: (focus_mx * d_div).round() as i64 - 2,
+                    y0: (focus_my * d_div).round() as i64 - 2,
+                    span: 4,
+                };
+                let mut d_img = mosaic_layers(&img_layers, "jpg", d, 15, &[12, 13, 14, 15], bg, true);
+                if let Some(sea) = sea {
+                    paint_sea(&mut d_img, d, &g.near_h, sea, 0.0);
+                }
+                paint_roads_gain(&mut d_img, d, roads, m_per_merc, 0.22);
+                let d_side = d.span as f64 / d_div * m_per_merc;
+                let d_bounds = [((d.x0 as f64 / d_div - mx0) * m_per_merc) as f32, ((d.y0 as f64 / d_div - my0) * m_per_merc) as f32, (1.0 / d_side) as f32, 1.0];
+                g.detail_bounds = d_bounds;
+                g.detail = Some((d_img, d_bounds));
+            }
         }
         let mut near_lights = mosaic(&dirs.lights, "png", near, 12, &[8], [0, 0, 0, 255], false);
         let mut far_lights = mosaic(&dirs.lights, "png", far, 8, &[8], [0, 0, 0, 255], false);
@@ -555,6 +655,7 @@ impl Ground {
         self.near = empty_patch();
         self.far = empty_patch();
         self.close = None;
+        self.detail = None;
     }
 
     /// Ground in scene metres under (x, z), curvature included.

@@ -763,7 +763,7 @@ pub fn start_music(origin: Option<&str>, tracks: &[String], volume: f64) -> Opti
             let Ok(mut c) = spawn_supervised(player.command(&playable, volume, forever), true) else { return };
             let pid = c.id();
             {
-                let mut guard = child.lock().unwrap();
+                let mut guard = child.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                 if stop.load(Ordering::SeqCst) {
                     kill_pid_and_group(pid);
                     let _ = c.kill();
@@ -776,7 +776,7 @@ pub fn start_music(origin: Option<&str>, tracks: &[String], volume: f64) -> Opti
             loop {
                 std::thread::sleep(std::time::Duration::from_millis(200));
                 if stop.load(Ordering::SeqCst) {
-                    if let Some(mut c) = child.lock().unwrap().take() {
+                    if let Some(mut c) = child.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take() {
                         let p = c.id();
                         kill_pid_and_group(p);
                         let _ = c.kill();
@@ -785,9 +785,12 @@ pub fn start_music(origin: Option<&str>, tracks: &[String], volume: f64) -> Opti
                     }
                     return;
                 }
-                let done = !matches!(child.lock().unwrap().as_mut().map(|c| c.try_wait()), Some(Ok(None)));
+                let done = !matches!(
+                    child.lock().unwrap_or_else(std::sync::PoisonError::into_inner).as_mut().map(|c| c.try_wait()),
+                    Some(Ok(None))
+                );
                 if done {
-                    if let Some(c) = child.lock().unwrap().take() {
+                    if let Some(c) = child.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take() {
                         unregister_child_pid(c.id());
                     }
                     break;
@@ -905,7 +908,7 @@ impl VideoStream {
                     return;
                 };
                 {
-                    let mut guard = bg_dec.lock().unwrap();
+                    let mut guard = bg_dec.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                     if bg_stop.load(Ordering::SeqCst) {
                         kill_pid_and_group(pid);
                         let _ = child.kill();
@@ -940,7 +943,7 @@ impl VideoStream {
                         }
                     }
                 }
-                if let Some(mut c) = bg_dec.lock().unwrap().take() {
+                if let Some(mut c) = bg_dec.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take() {
                     let p = c.id();
                     kill_pid_and_group(p);
                     let _ = c.kill();

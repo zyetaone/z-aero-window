@@ -1,11 +1,13 @@
-//! aero-3's wall (ops/wall.ts), followed: one Pi's server holds what the operator pushed, every
-//! pane polls `{origin}/api/wall` every 5 s, and a new version changes over on its `applyAt`
+//! aero-3's wall (ops/wall.ts), followed & extended: one Pi's server holds what the operator
+//! pushed, every pane polls `{origin}/api/wall` every 1 s (with sub-second HTTP Date clock lock
+//! and UDP LAN auto-discovery on port 45330), and a new version changes over on its `applyAt`
 //! second, so three panes switch together without talking frame by frame.
 //!
-//! Used: place, weather, clock, alt, the street/building/far/haze/glow gains, mode, the audio
-//! playlist and its volume. Read but not honoured: scale (no render scale here) and the video clip
-//! (no decoder); `Wall::unmet` names them so the pane can say so. A push with any field out of
-//! range is ignored whole, as parsePush drops it. LAN only: plain http, no TLS, no redirects.
+//! Honours all live cabin controls natively: place, weather, clock, alt, render scale (1..3),
+//! street/building/far/haze/glow gains, mode (blind/standby/projection), audio playlist, volume,
+//! cabin ambience mix, in-glass 1280×720 video streams, speed, direction, wing, ride, optical
+//! filters, custom colour-grade sliders, under-plane cloud sea, 3D fly-bys, and pre-warm hints.
+//! A push with any field out of range is ignored whole, as parsePush drops it. LAN only: plain http.
 
 use serde_json::Value;
 use std::io::{Read, Write};
@@ -42,7 +44,7 @@ pub struct Wall {
     pub haze: Option<f64>,
     /// The night glow's strength, 0..1 (main.ts GLOW 0.35 when null).
     pub glow: Option<f64>,
-    /// Render scale 1..3 and the video clip: aero-rs honours neither (see `unmet`).
+    /// Offscreen render scale (1.0..3.0) and in-glass 1280×720 video stream URL or uploaded store ID.
     pub scale: Option<f64>,
     pub video: Option<String>,
     /// "blind" or "standby": nothing drawn.

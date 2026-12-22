@@ -66,8 +66,22 @@ pub fn read(path: &std::path::Path) -> Option<Vec<Footprint>> {
     )
 }
 
-/// createBuildings(features, project, groundAt, scene, null).
+/// createBuildings(features, project, groundAt, scene, null) — exact aero-3 port for benchmark parity.
 pub fn build(features: &[Footprint], project: impl Fn(f64, f64) -> (f64, f64), ground_at: impl Fn(f64, f64) -> f64) -> Buildings {
+    build_inner(features, project, ground_at, false)
+}
+
+/// Architectural detailed 3D skyline builder (`!aero3_look`):
+/// - Encodes normalized building height `(h / 250.0).clamp(0.0, 1.0)` in `uv2.x` (`ao_ramp` is 1×64 vertical)
+///   so `building_fs` renders curtain-wall skyscraper glass, floor spandrels, Fresnel sky reflections, and
+///   illuminated skyline crowns on tall towers (`>= 36 m`) while keeping masonry/stone on mid/low-rises.
+/// - Adds a sleek recessed rooftop architectural penthouse / setback crown + summit aviation beacons on
+///   major skyscrapers (`h >= 68 m`) so US downtown towers have realistic multi-tier silhouettes!
+pub fn build_detailed(features: &[Footprint], project: impl Fn(f64, f64) -> (f64, f64), ground_at: impl Fn(f64, f64) -> f64) -> Buildings {
+    build_inner(features, project, ground_at, true)
+}
+
+fn build_inner(features: &[Footprint], project: impl Fn(f64, f64) -> (f64, f64), ground_at: impl Fn(f64, f64) -> f64, detailed: bool) -> Buildings {
     let mut rng = Rng::new(0xae3 as f64);
     let (mut vertices, mut indices, mut windows, mut roof_lights) = (vec![], vec![], vec![], vec![]);
     for (coords, height) in features {
@@ -85,11 +99,13 @@ pub fn build(features: &[Footprint], project: impl Fn(f64, f64) -> (f64, f64), g
         let u0 = (rng.next() * CELLS as f64).floor() / CELLS as f64;
         let v0 = ((rng.next() * CELLS as f64).floor() / CELLS as f64) as f32;
         // Shoelace sign: walls face outward whichever way OSM wound the ring.
-        let area: f64 = (0..ring.len()).map(|i| ring[i].0 * ring[(i + 1) % ring.len()].1 - ring[(i + 1) % ring.len()].0 * ring[i].1).sum();
-        let out = if area > 0.0 { 1.0 } else { -1.0 };
+        let signed_area2: f64 = (0..ring.len()).map(|i| ring[i].0 * ring[(i + 1) % ring.len()].1 - ring[(i + 1) % ring.len()].0 * ring[i].1).sum();
+        let out = if signed_area2 > 0.0 { 1.0 } else { -1.0 };
+        let poly_area_m2 = signed_area2.abs() * 0.5;
         let small = h < WINDOW_MIN_M;
         let house_lit = small && rng.next() < HOUSE_LIT;
         let roof_pool = small && rng.next() < ROOF_POOL;
+        let h_tag = if detailed { (h / 250.0).clamp(0.005, 1.0) as f32 } else { 0.5 };
 
         let mut along = u0;
         for (i, &(x0, z0)) in ring.iter().enumerate() {
@@ -111,7 +127,7 @@ pub fn build(features: &[Footprint], project: impl Fn(f64, f64) -> (f64, f64), g
                     pos: corners[k].map(|c| c as f32),
                     normal: [nx as f32, 0.0, nz as f32],
                     uv: uvs[k],
-                    uv2: [0.5, if k < 2 { 0.0 } else { ao_top }],
+                    uv2: [h_tag, if k < 2 { 0.0 } else { ao_top }],
                     color: wall,
                 });
             }
@@ -141,13 +157,66 @@ pub fn build(features: &[Footprint], project: impl Fn(f64, f64) -> (f64, f64), g
                 pos: [x as f32, top as f32, z as f32],
                 normal: [0.0, 1.0, 0.0],
                 uv: if roof_pool { [cell_u(POOL_ROOF, (x - min_x) / span_x), cell_v((z - min_z) / span_z)] } else { [1.0 / N as f32; 2] },
-                uv2: [0.5, 1.0],
+                uv2: [h_tag, 1.0],
                 color: roof,
             });
         }
         let flat: Vec<f64> = ring.iter().flat_map(|p| [p.0, p.1]).collect();
         let tris = earcutr::earcut(&flat, &[], 2).unwrap_or_default();
         indices.extend(tris.iter().map(|&i| v + i as u32));
+
+        // Sleek architectural setback crown / mechanical penthouse + summit beacons on major skyscrapers
+        // (`detailed == true`, `h >= 68 m`, compact polygon `3..=16` pts, footprint `>= 420 m²`).
+        // Does not draw from `rng`, keeping the main RNG stream 100% deterministic!
+        if detailed && h >= 68.0 && (3..=16).contains(&ring.len()) && poly_area_m2 >= 420.0 && !tris.is_empty() {
+            let cx = ring.iter().map(|p| p.0).sum::<f64>() / ring.len() as f64;
+            let cz = ring.iter().map(|p| p.1).sum::<f64>() / ring.len() as f64;
+            let inset = if h >= 150.0 { 0.56 } else { 0.62 };
+            let crown_h = (h * 0.065).clamp(5.2, 13.5);
+            let crown_top = top + crown_h;
+            let crown_ring: Vec<(f64, f64)> = ring.iter().map(|&(rx, rz)| (cx + (rx - cx) * inset, cz + (rz - cz) * inset)).collect();
+            let crown_v_top = (crown_h / FACADE_M) as f32;
+            let crown_wall = [shade * 0.94, shade * 0.95, (shade * 0.98).min(1.0), 1.0];
+            let crown_roof = [shade * 0.80, shade * 0.81, shade * 0.84, 1.0];
+            let crown_tag = ((h + crown_h) / 250.0).clamp(0.005, 1.0) as f32;
+            let mut c_along = u0;
+            for (ci, &(x0, z0)) in crown_ring.iter().enumerate() {
+                let (x1, z1) = crown_ring[(ci + 1) % crown_ring.len()];
+                let len = Some((x1 - x0).hypot(z1 - z0)).filter(|l| *l != 0.0).unwrap_or(1e-6);
+                let (nx, nz) = (out * (z1 - z0) / len, -out * (x1 - x0) / len);
+                let u1 = c_along + len / FACADE_M;
+                let cv = vertices.len() as u32;
+                let (a, b) = (c_along as f32, u1 as f32);
+                let uvs = [[a, v0], [b, v0], [b, v0 + crown_v_top], [a, v0 + crown_v_top]];
+                let corners = [[x0, top, z0], [x1, top, z1], [x1, crown_top, z1], [x0, crown_top, z0]];
+                for k in 0..4 {
+                    vertices.push(Vertex {
+                        pos: corners[k].map(|c| c as f32),
+                        normal: [nx as f32, 0.0, nz as f32],
+                        uv: uvs[k],
+                        uv2: [crown_tag, if k < 2 { 0.82 } else { 1.0 }],
+                        color: crown_wall,
+                    });
+                }
+                indices.extend_from_slice(&[cv, cv + 1, cv + 2, cv, cv + 2, cv + 3]);
+                c_along = u1;
+            }
+            let cr_v = vertices.len() as u32;
+            for &(x, z) in &crown_ring {
+                vertices.push(Vertex {
+                    pos: [x as f32, crown_top as f32, z as f32],
+                    normal: [0.0, 1.0, 0.0],
+                    uv: [1.0 / N as f32; 2],
+                    uv2: [crown_tag, 1.0],
+                    color: crown_roof,
+                });
+            }
+            indices.extend(tris.iter().map(|&i| cr_v + i as u32));
+            // Summit FAA beacon lights on opposite crown corners:
+            roof_lights.push([crown_ring[0].0, crown_top + 1.4, crown_ring[0].1]);
+            let opp = crown_ring[crown_ring.len() / 2];
+            roof_lights.push([opp.0, crown_top + 1.4, opp.1]);
+        }
         // Roof lights scattered over the roof's triangles by area; -1: this roof stays dark.
         let mut lit: i64 = if rng.next() < ROOF_LIT { 0 } else { -1 };
         let mut k = 0;

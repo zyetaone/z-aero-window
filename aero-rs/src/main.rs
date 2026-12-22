@@ -317,9 +317,9 @@ fn default_auto_cruise(place: &str, track_cruise_m: f64) -> f64 {
 /// 1.00x around 2.6 km AGL, and gently brisker high above the clouds (up to ~1.30x at >=8.5 km AGL).
 fn altitude_speed_factor(agl_m: f64) -> f64 {
     if agl_m <= 2_600.0 {
-        0.80 + 0.20 * flight::smoothstep(1_100.0, 2_600.0, agl_m)
+        0.95 + 0.20 * flight::smoothstep(1_100.0, 2_600.0, agl_m)
     } else {
-        1.00 + 0.30 * flight::smoothstep(2_600.0, 8_500.0, agl_m)
+        1.15 + 0.35 * flight::smoothstep(2_600.0, 8_500.0, agl_m)
     }
 }
 
@@ -605,6 +605,8 @@ struct FrameUniform {
     origin: [[f32; 4]; 4],
     /// The sharper imagery's place on the ground (terrain.rs close); w 0 without it.
     close: [f32; 4],
+    /// Inner z15 (~3.7 m/px) USGS NAIP downtown ring for US destinations; w 0 without it.
+    detail: [f32; 4],
     /// Packed 29×29 ISO QR code for `/admin` (`qr[7][1] == 1` when shown on glass).
     qr: [[u32; 4]; 8],
     /// Colour grade knobs: [exposure, contrast, saturation, warmth].
@@ -689,12 +691,26 @@ struct Scene {
 impl Scene {
     fn load(a: &Args) -> Scene {
         let _load_guard = SCENE_LOAD_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let (lat, lon, ground_m, orbit_m) = flight::place(&a.place).unwrap_or_else(|| panic!("unknown --place {}", a.place));
+        let (lat, lon, ground_m, orbit_m) = if a.aero3_look {
+            flight::place(&a.place)
+        } else {
+            flight::scenic_place(&a.place)
+        }
+        .unwrap_or_else(|| panic!("unknown --place {}", a.place));
         let t = Instant::now();
         let dirs = terrain::Dirs::from_env();
-        let roads = lamps::read_roads(&dirs.roads.join(format!("{}.geojson", a.place))).unwrap_or_default();
+        let is_usa = !a.aero3_look && flight::is_usa_place(&a.place);
+        let road_path = {
+            let usa_p = dirs.usa_roads.join(format!("{}.geojson", a.place));
+            if is_usa && usa_p.exists() {
+                usa_p
+            } else {
+                dirs.roads.join(format!("{}.geojson", a.place))
+            }
+        };
+        let roads = lamps::read_roads(&road_path).unwrap_or_default();
         let focus_off = if a.aero3_look { (0.0, 0.0) } else { flight::scenic_focus_offset(&a.place) };
-        let ground = terrain::Ground::load(&dirs, lat, lon, focus_off, if a.paint_roads { &roads } else { &[] }, a.sharp && !a.aero3_look, !a.aero3_look);
+        let ground = terrain::Ground::load(&dirs, lat, lon, focus_off, if a.paint_roads { &roads } else { &[] }, a.sharp && !a.aero3_look, !a.aero3_look, is_usa);
         eprintln!("aero-rs: {} ground loaded in {:.1}s", a.place, t.elapsed().as_secs_f64());
         // main.ts: the sky's moment is now, or today at the pinned solar hour.
         let clock = if a.live { ephemeris::solar_hour(a.sec * 1000.0, lon) } else { a.clock };
@@ -726,16 +742,31 @@ impl Scene {
         let clouds = clouds::Clouds::new(&weather, cloud_center, deck, a.clouds * cloud_scale, cloud_under, !a.aero3_look, |x, z| ground.ground_at(x, z));
         eprintln!("aero-rs: weather {} ({:?}), {} cloud puffs", weather.name, weather.layout, clouds.len());
         // main.ts loadBuildings: the place's pack if it has one, uncapped (?caps is off by default).
+        // For US cities in default `aero-rs` look, prefers the height-prioritized 3D downtown skyline pack (`buildings_usa/`).
+        let bldg_path = {
+            let usa_b = dirs.usa_buildings.join(format!("{}.geojson", a.place));
+            if is_usa && usa_b.exists() {
+                usa_b
+            } else {
+                dirs.buildings.join(format!("{}.geojson", a.place))
+            }
+        };
         let buildings = a
             .buildings
-            .then(|| buildings::read(&dirs.buildings.join(format!("{}.geojson", a.place))))
+            .then(|| buildings::read(&bldg_path))
             .flatten()
-            .map(|f| buildings::build(&f, |lo, la| ground.project(lo, la), |x, z| ground.ground_at(x, z)));
+            .map(|f| {
+                if a.aero3_look {
+                    buildings::build(&f, |lo, la| ground.project(lo, la), |x, z| ground.ground_at(x, z))
+                } else {
+                    buildings::build_detailed(&f, |lo, la| ground.project(lo, la), |x, z| ground.ground_at(x, z))
+                }
+            });
         if let Some(b) = &buildings {
             eprintln!("aero-rs: {} buildings, {} vertices, {} lit windows, {} roof lights", b.count, b.vertices.len(), b.windows.len(), b.roof_lights.len());
         }
-        // trees.ts: low-poly trees where the imagery says vegetation.
-        let trees = if !a.aero3_look { trees::build(&ground) } else { vec![] };
+        // trees.ts: low-poly trees where the imagery says vegetation (sampling z15/z14 leaf-on NAIP around the downtown focus!).
+        let trees = if !a.aero3_look { trees::build(&ground, cloud_center) } else { vec![] };
         if !trees.is_empty() {
             eprintln!("aero-rs: {} trees", trees.len());
         }
@@ -789,8 +820,10 @@ impl Scene {
         let wing = a.wing.then(|| wing::load(&dirs.models.join("wing.glb"), &seat)).flatten();
         match &wing {
             Some((v, _)) => eprintln!("aero-rs: wing, {} seat, {} vertices", seat, v.len()),
-            // A wingless rustfull against a winged aero3ported would bench less than it claims: refuse.
-            None if a.wing => panic!("no wing: {} unreadable (MODELS_DIR, or --wing 0 to run without)", dirs.models.join("wing.glb").display()),
+            // A wingless rustfull against a winged aero3ported would bench less than it claims: refuse in aero-3 bench look,
+            // but degrade gracefully with a clear warning in field appliance mode so a missing wing.glb never crash-loops systemd.
+            None if a.wing && a.aero3_look => panic!("no wing: {} unreadable (MODELS_DIR, or --wing 0 to run without)", dirs.models.join("wing.glb").display()),
+            None if a.wing => eprintln!("aero-rs: warning: wing model {} not found; continuing wingless", dirs.models.join("wing.glb").display()),
             None => {}
         }
         Scene {
@@ -1235,6 +1268,7 @@ impl Scene {
             label: flight::label(&self.place),
             origin: [[0.0; 4]; 4],
             close: self.ground.close_bounds,
+            detail: self.ground.detail_bounds,
             qr: qr_meta,
             grade: [self.exposure as f32, self.contrast as f32, self.saturation as f32, self.warmth as f32],
             fx: [filter_id(&self.filter), self.clarity as f32, self.vignette as f32, self.under_deck_gain(y) as f32],
@@ -1840,18 +1874,24 @@ impl Renderer {
         let tri = wgpu::PrimitiveTopology::TriangleList;
         let sky = pipeline(&sky_layout, "sky_vs", "sky_fs", &[], false, wgpu::CompareFunction::Always, None, tri);
         // Reversed Z: cleared to 0, nearer is greater.
-        // The ground alone takes a third group: the sharper imagery (a 1 px stand-in without it).
-        let close_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: None, entries: &[tex_entry(0)] });
+        // The ground & buildings take group 2: close (z14 metro) and detail (z15 USGS NAIP downtown; 1 px stand-in without it).
+        let close_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: None, entries: &[tex_entry(0), tex_entry(1)] });
+        let dummy_1px = image::RgbaImage::new(1, 1);
+        let close_view = match &scene.ground.close {
+            Some((img, _)) => texture(&device, &queue, img, true, true),
+            None => texture(&device, &queue, &dummy_1px, true, false),
+        };
+        let detail_view = match &scene.ground.detail {
+            Some((img, _)) => texture(&device, &queue, img, true, true),
+            None => texture(&device, &queue, &dummy_1px, true, false),
+        };
         let close_bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: None,
             layout: &close_layout,
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: wgpu::BindingResource::TextureView(&match &scene.ground.close {
-                    Some((img, _)) => texture(&device, &queue, img, true, true),
-                    None => texture(&device, &queue, &image::RgbaImage::new(1, 1), true, false),
-                }),
-            }],
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&close_view) },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&detail_view) },
+            ],
         });
         let ground_layout3 = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: None, bind_group_layouts: &[Some(&frame_layout), Some(&patch_layout), Some(&close_layout)], ..Default::default() });
         let ground = pipeline(&ground_layout3, "ground_vs", "ground_fs", &[vertex], true, wgpu::CompareFunction::Greater, None, tri);
@@ -2913,8 +2953,9 @@ impl App {
             return;
         }
         // Prefer the already pre-warmed city in RAM when ready so Randomise swaps in 0.0 s!
-        let prewarmed = if self.prewarm.as_ref().is_some_and(|(pa, h)| pa.place != self.args.place && h.is_finished()) {
-            let (pa, h) = self.prewarm.take().unwrap();
+        let prewarmed = if self.prewarm.as_ref().is_some_and(|(pa, h)| pa.place != self.args.place && h.is_finished())
+            && let Some((pa, h)) = self.prewarm.take()
+        {
             r.place = pa.place;
             r.weather = pa.weather.unwrap_or(r.weather);
             Some(h)
@@ -3511,7 +3552,7 @@ impl App {
         if !ready || !dwell_ok {
             return;
         }
-        let (due, h) = self.next.take().unwrap();
+        let Some((due, h)) = self.next.take() else { return };
         self.wall_covering = false;
         let Ok(mut scene) = h.join() else {
             let end_target = if self.args.blind_mode { 1.0 } else { 0.0 };
@@ -4175,10 +4216,17 @@ fn report_unmet(w: &wall::Wall, origin: &str) {
 /// Send a systemd sd_notify datagram (e.g. `READY=1` or `WATCHDOG=1`) on Linux when `NOTIFY_SOCKET` is set.
 #[cfg(target_os = "linux")]
 fn notify_systemd(msg: &str) {
-    if let Ok(path) = std::env::var("NOTIFY_SOCKET") {
-        let addr = path.strip_prefix('@').map_or(path.as_str(), |s| s);
-        if let Ok(sock) = std::os::unix::net::UnixDatagram::unbound() {
-            let _ = sock.send_to(msg.as_bytes(), addr);
+    use std::os::linux::net::SocketAddrExt;
+    use std::os::unix::net::{SocketAddr, UnixDatagram};
+    if let Ok(path) = std::env::var("NOTIFY_SOCKET")
+        && let Ok(sock) = UnixDatagram::unbound()
+    {
+        if let Some(abstract_name) = path.strip_prefix('@') {
+            if let Ok(addr) = SocketAddr::from_abstract_name(abstract_name.as_bytes()) {
+                let _ = sock.send_to_addr(msg.as_bytes(), &addr);
+            }
+        } else {
+            let _ = sock.send_to(msg.as_bytes(), &path);
         }
     }
 }

@@ -154,7 +154,7 @@ PAMName=login
 TTYPath=/dev/tty1
 TTYReset=yes
 TTYVHangup=yes
-ExecStart=/usr/bin/xinit /bin/bash -c 'sleep infinity' -- :0 -nolisten tcp vt1 -nocursor
+ExecStart=/usr/bin/xinit /bin/bash -c 'xset s off -dpms s noblank 2>/dev/null || true; exec sleep infinity' -- :0 -s 0 -dpms -nolisten tcp vt1 -nocursor
 Restart=always
 RestartSec=4
 

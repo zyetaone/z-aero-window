@@ -27,19 +27,35 @@ pub fn place(id: &str) -> Option<(f64, f64, f64, f64)> {
     })
 }
 
-/// Scenic 3D building/skyline focal offset `(dx_m, dz_m)` from each place's raw airport/coordinate pin.
-/// Most notably, `denver`'s pin is out on Denver International Airport's eastern plains, while its
-/// 18,028 3D buildings sit centered at `(-7.5 km, -5.0 km)`! Centering the scenic corridor & z14 sharp
-/// mosaic here guarantees dense 3D buildings & razor-sharp streets in Denver and all 9 spaces.
+/// Whether `id` is one of the 5 United States destinations upgraded with USGS NAIP z15 aerial imagery
+/// and height-prioritized 3D downtown skyline packs.
+pub fn is_usa_place(id: &str) -> bool {
+    matches!(id, "denver" | "chicago_midway" | "dallas" | "phoenix" | "las_vegas")
+}
+
+/// Scenic downtown coordinates `[lat, lon, ground elevation m, orbit radius m]` used in default `aero-rs`
+/// mode (`!aero3_look`). Centers all 5 US experiences directly on their iconic downtown skylines
+/// (e.g. Mile-High Downtown Denver & the Rocky Mountain Front Range instead of rural DIA plains;
+/// Downtown Chicago Loop, Willis Tower & Lake Michigan instead of 14 km inland Midway; the Las Vegas Strip;
+/// Downtown/Uptown Dallas; and Downtown/Midtown Phoenix), while `--look aero3` keeps `place(id)` bit-identical.
+pub fn scenic_place(id: &str) -> Option<(f64, f64, f64, f64)> {
+    Some(match id {
+        "denver" => (39.7441, -104.9920, 1610.0, ORBIT_M),
+        "chicago_midway" => (41.8818, -87.6324, 182.0, ORBIT_M),
+        "dallas" => (32.7835, -96.7985, 135.0, ORBIT_M),
+        "las_vegas" => (36.1215, -115.1715, 620.0, ORBIT_M),
+        "phoenix" => (33.4520, -112.0680, 335.0, ORBIT_M),
+        _ => return place(id),
+    })
+}
+
+/// Scenic 3D building/skyline focal offset `(dx_m, dz_m)` from the active scene pin.
+/// US cities already center their scenic pin directly on their iconic downtown core via `scenic_place(id)`,
+/// so their concentric USGS z12/z14/z15 clipmaps & 3D skyline packs sit right at `(0, 0)`.
 pub fn scenic_focus_offset(id: &str) -> (f64, f64) {
     match id {
-        "denver" => (-5_000.0, -3_600.0),
-        "chicago_midway" => (4_800.0, 4_400.0),
-        "las_vegas" => (-2_000.0, -4_400.0),
         "dubai" => (2_100.0, -2_200.0),
         "mumbai" => (-2_800.0, -1_000.0),
-        "dallas" => (-800.0, 2_800.0),
-        "phoenix" => (300.0, 2_200.0),
         "hyderabad" => (-400.0, -400.0),
         _ => (0.0, 0.0),
     }
@@ -235,14 +251,14 @@ pub fn path_for(seed: f64, orbit_m: f64) -> Track {
     // in turns (zero stoppages!), and ultra-wide ~2 km radius turns that never pivot on one point!
     let scale_m = (orbit_m / ORBIT_M).clamp(1.0, 2.2);
     let half_steps = SCENIC_Q_STEPS * 2;
-    // Keep the entire rounded-rectangle corridor inside `±7.4 km × ±3.8 km` around `scenic_focus_offset`
-    // so 100% of every visit stays over the razor-sharp `z14` (`±15 km`) ground mosaic AND inside the
-    // `±12.8 km` 3D building pack (zero blurry `z12` edge falloff!), while serene aerial-cinema cruise
-    // speed (`28 m/s` straight -> `21.5 m/s` turn, zero stoppages) gives ~7.5-minute straightaways and
-    // ~80-second sweeping turns (`~1.30°/s` peak turn rate, >81% straight/normal level cabin view!).
-    let long_straight_m = 14_600.0 * scale_m;
-    let corner_len_m = 1_850.0 * scale_m;
-    let cross_straight_m = 6_000.0 * scale_m;
+    // Keep the rounded-rectangle airliner corridor inside `±13.4 km × ±6.4 km` around Downtown `(0, 0)`
+    // so 100% of every visit stays over the razor-sharp `z14` (`±15 km`) mosaic and sweeps right across the
+    // `z15` (`±7.5 km`, `3.7 m/px`) downtown skyline & 48k 3D buildings, while real low-cruise Boeing 737
+    // speed (`104 m/s` = ~375 km/h straight -> `75 m/s` in wide `R ≈ 2.1 km` turns, zero stoppages!)
+    // delivers unmistakable, lively forward glide with >81% straight/normal level cabin view!
+    let long_straight_m = 25_800.0 * scale_m;
+    let corner_len_m = 3_250.0 * scale_m;
+    let cross_straight_m = 9_600.0 * scale_m;
     let half_len_m = long_straight_m + corner_len_m + cross_straight_m + corner_len_m;
     let ds = half_len_m / half_steps as f64;
 
@@ -258,8 +274,8 @@ pub fn path_for(seed: f64, orbit_m: f64) -> Track {
             1.0
         }
     };
-    let weave_s0 = 6_750.0 * scale_m;
-    let weave_len = 1_060.0 * scale_m;
+    let weave_s0 = 11_900.0 * scale_m;
+    let weave_len = 1_850.0 * scale_m;
     let weave_s1 = weave_s0 + weave_len;
 
     let c1_start = long_straight_m;
@@ -292,7 +308,7 @@ pub fn path_for(seed: f64, orbit_m: f64) -> Track {
     let corner_w_sum: f64 = corner_w.iter().sum::<f64>().max(1e-9);
     let weave_nz = weave_w.iter().filter(|&&w| w != 0.0).count().max(1) as f64;
     let weave_mean = weave_w.iter().sum::<f64>() / weave_nz;
-    let weave_target_rad = 11.2 * RAD;
+    let weave_target_rad = 8.4 * RAD;
     let mut dtheta_half = vec![0.0f64; half_steps];
     let mut kappa_corner_max = 0.0f64;
     for idx in 0..half_steps {
@@ -306,8 +322,8 @@ pub fn path_for(seed: f64, orbit_m: f64) -> Track {
         kappa_corner_max = kappa_corner_max.max((dth_c / ds).abs());
     }
 
-    let v_straight = 28.0 * scale_m.sqrt();
-    let v_min_turn = 21.5 * scale_m.sqrt();
+    let v_straight = 104.0 * scale_m.sqrt();
+    let v_min_turn = 75.0 * scale_m.sqrt();
     let mut raw_pts = Vec::with_capacity(SCENIC_LOOP_STEPS + 1);
     let mut cum_t = Vec::with_capacity(SCENIC_LOOP_STEPS + 1);
     let (mut x, mut z, mut heading, mut t_acc) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
@@ -441,14 +457,14 @@ impl Track {
     ///   * Turning INWARD toward the window (`window_side * bank > 0`): wing dips down -> window sees MORE GROUND!
     ///   * Turning AWAY from the window (`window_side * bank < 0`): wing rises up -> window sees MORE SKY!
     pub fn pose_scenic(&self, sec: f64, ride_on: bool) -> Pose {
-        let dt = 3.8;
+        let dt = 3.6;
         let ((x0, z0), (x, z), (x1, z1)) = (self.at_scenic(sec - dt, ride_on), self.at_scenic(sec, ride_on), self.at_scenic(sec + dt, ride_on));
         let (h0, h1) = ((x - x0).atan2(z - z0), (x1 - x).atan2(z1 - z));
         let turn_rate = (h1 - h0).sin().atan2((h1 - h0).cos()) / dt;
-        let local_speed = ((x1 - x0).hypot(z1 - z0) / (2.0 * dt)).max(18.0);
-        let max_bank = 11.4 * RAD;
+        let local_speed = ((x1 - x0).hypot(z1 - z0) / (2.0 * dt)).max(55.0);
+        let max_bank = 11.6 * RAD;
         let bank = if ride_on {
-            ((local_speed * turn_rate / 9.81).atan() * 3.55).clamp(-max_bank, max_bank)
+            ((local_speed * turn_rate / 9.81).atan() * 0.58).clamp(-max_bank, max_bank)
         } else {
             0.0
         };
@@ -660,8 +676,8 @@ mod tests {
         assert!(normal_ratio >= 0.80, "at least 80% of flight must be straight/normal level view, got {:.1}%", normal_ratio * 100.0);
         assert!(max_inward > 9.0 * RAD, "must bank inward toward city (>9°): {:.1}°", max_inward.to_degrees());
         assert!(min_outward < -5.5 * RAD, "must also bank gently outward toward sky (<-5.5°): {:.1}°", min_outward.to_degrees());
-        assert!(max_turn_deg_s < 1.6, "turn rate must stay calm & ultra-wide (<1.6°/s), got {max_turn_deg_s:.2}°/s");
-        assert!(min_speed > 18.0, "zero stoppages allowed: min speed dropped to {min_speed:.1} m/s");
+        assert!(max_turn_deg_s < 2.75, "turn rate must stay calm & wide (<2.75°/s), got {max_turn_deg_s:.2}°/s");
+        assert!(min_speed > 65.0, "plane must maintain brisk forward speed with zero stoppages: min speed dropped to {min_speed:.1} m/s");
         let avg = |v: &[f64]| v.iter().sum::<f64>() / v.len().max(1) as f64;
         assert!(
             !turn_speeds.is_empty() && !straight_speeds.is_empty() && avg(&turn_speeds) < avg(&straight_speeds) * 0.92,

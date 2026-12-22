@@ -26,16 +26,41 @@ pub struct Tree {
     pub color: [f32; 4],
 }
 
-/// Green dominant and not bright: canopy and lawns, not fields of dry grass or roofs.
-/// Greener than blue by a margin: shallow teal sea (Dubai's coast) passes a looser test.
+/// Green dominant and not overly bright: summer NAIP park canopies, boulevard trees, golf courses,
+/// and desert oasis palms, while rejecting bright roofs, dry sand, and shallow teal coastal water.
 fn vegetation(r: u8, g: u8, b: u8) -> bool {
     let (r, g, b) = (r as f64, g as f64, b as f64);
-    g > r * 1.04 && g > b * 1.2 && r + g + b < 330.0
+    g > 28.0 && g > r * 1.02 && g > b * 1.13 && r + g + b < 375.0
 }
 
-/// Sample the near imagery at scene metres `(x, z)` (near patch is centred on scene origin `(0, 0)`,
-/// with `+x` east -> `+u` and `+z` north -> `-v`).
-fn sample_at(img: &RgbaImage, near_size_m: f64, x: f64, z: f64) -> Option<[u8; 3]> {
+fn sample_bounds(img: &RgbaImage, bounds: [f32; 4], x: f64, z: f64) -> Option<[u8; 3]> {
+    if bounds[3] < 0.5 || bounds[2] <= 0.0 {
+        return None;
+    }
+    let u = (x - bounds[0] as f64) * bounds[2] as f64;
+    let v = (-z - bounds[1] as f64) * bounds[2] as f64;
+    if !(0.02..=0.98).contains(&u) || !(0.02..=0.98).contains(&v) {
+        return None;
+    }
+    let px = (u * img.width() as f64).floor() as u32;
+    let py = (v * img.height() as f64).floor() as u32;
+    let p = img.get_pixel(px.min(img.width() - 1), py.min(img.height() - 1)).0;
+    Some([p[0], p[1], p[2]])
+}
+
+/// Sample the sharpest available imagery (`detail` z15 -> `close` z14 -> `near` z12) at scene metres `(x, z)`.
+fn sample_best(ground: &Ground, near_size_m: f64, x: f64, z: f64) -> Option<[u8; 3]> {
+    if let Some((d_img, d_b)) = &ground.detail
+        && let Some(rgb) = sample_bounds(d_img, *d_b, x, z)
+    {
+        return Some(rgb);
+    }
+    if let Some((c_img, c_b)) = &ground.close
+        && let Some(rgb) = sample_bounds(c_img, *c_b, x, z)
+    {
+        return Some(rgb);
+    }
+    let img = &ground.near.imagery;
     let half = near_size_m / 2.0;
     let u = (x + half) / near_size_m;
     let v = (-z + half) / near_size_m;
@@ -48,11 +73,9 @@ fn sample_at(img: &RgbaImage, near_size_m: f64, x: f64, z: f64) -> Option<[u8; 3
     Some([p[0], p[1], p[2]])
 }
 
-/// Build trees around the pin, returning instances and count.
-pub fn build(ground: &Ground) -> Vec<Tree> {
-    let img = &ground.near.imagery;
+/// Build trees around `center` (scene metres), sampling high-res NAIP/Sentinel foliage where present.
+pub fn build(ground: &Ground, center: (f64, f64)) -> Vec<Tree> {
     let near_size_m = ground.near_size_m();
-    let pin = ground.pin;
 
     // Green pixels first, then a hashed keep-rate that fits the budget evenly.
     let mut green: Vec<(f64, f64, [u8; 3])> = Vec::new();
@@ -61,8 +84,8 @@ pub fn build(ground: &Ground) -> Vec<Tree> {
         let mut dx = -RADIUS_M;
         while dx < RADIUS_M {
             if dx * dx + dz * dz <= RADIUS_M * RADIUS_M {
-                let (x, z) = (pin.0 + dx, pin.1 + dz);
-                if let Some(rgb) = sample_at(img, near_size_m, x, z)
+                let (x, z) = (center.0 + dx, center.1 + dz);
+                if let Some(rgb) = sample_best(ground, near_size_m, x, z)
                     && vegetation(rgb[0], rgb[1], rgb[2])
                 {
                     green.push((x, z, rgb));

@@ -20,6 +20,7 @@ struct Frame {
     label: array<vec4<f32>, 4>, // the place's name for the blind: 16 letter codes, 0 a space
     origin: array<vec4<f32>, 4>, // where the wall is leaving, while it changes; all 0 otherwise
     close: vec4<f32>,    // the sharper imagery's square: x west edge m, y north edge (-z) m, z 1 / side m, w 1 when present
+    detail: vec4<f32>,   // inner z15 (~3.7 m/px) USGS NAIP downtown ring: x west m, y north (-z) m, z 1 / side m, w 1 when present
     qr: array<vec4<u32>, 8>, // 29x29 ISO QR code for /admin (rows 0..28 in [r/4][r%4]; [7].y = 1 when shown)
     grade: vec4<f32>,    // x exposure (1.0), y contrast (1.0), z saturation (1.0), w warmth (-1..+1)
     fx: vec4<f32>,       // x filter_id (0..7), y clarity (1.0), z vignette (1.0), w under_deck_gain
@@ -31,7 +32,8 @@ struct Frame {
 @group(1) @binding(1) var lights: texture_2d<f32>;
 @group(1) @binding(2) var water: texture_2d<f32>;
 @group(1) @binding(3) var samp: sampler;
-@group(2) @binding(0) var close_img: texture_2d<f32>; // the ground only: zoom-13 imagery around the pin
+@group(2) @binding(0) var close_img: texture_2d<f32>; // zoom-14 metro imagery (~7.5-9.1 m/px)
+@group(2) @binding(1) var detail_img: texture_2d<f32>; // zoom-15 USGS NAIP downtown imagery (~3.7 m/px)
 @group(1) @binding(4) var aniso: sampler; // imagery only, as aero-3: Babylon's default 4×; lights and water 1×
 
 fn sky(dir: vec3<f32>) -> vec3<f32> {
@@ -351,6 +353,15 @@ fn ground_fs(in: GroundOut) -> @location(0) vec4<f32> {
     if ck > 0.0 {
         albedo = mix(albedo, textureSampleGrad(close_img, aniso, cu, cdx, cdy).rgb, ck);
     }
+    // Inner z15 (~3.7 m/px) leaf-on USGS NAIP downtown aerial ring for US cities:
+    let du = (vec2(in.world.x, -in.world.z) - f.detail.xy) * f.detail.z;
+    let ddx = dpdx(du);
+    let ddy = dpdy(du);
+    let d_rim = min(min(du.x, 1.0 - du.x), min(du.y, 1.0 - du.y));
+    let dk = smoothstep(0.0, 0.07, d_rim) * f.detail.w;
+    if dk > 0.0 {
+        albedo = mix(albedo, textureSampleGrad(detail_img, aniso, du, ddx, ddy).rgb, dk);
+    }
     // aero-3's detail map (maps.ts groundDetail, terrain.ts diffuseBlendLevel 0.12): grain a few
     // imagery pixels across, so the 37 m texels do not read as smooth smears. Its tile is 350 m
     // with its coarsest lattice 8 cells across, so cells of 44 m, then 22 m; its albedo byte swings
@@ -368,7 +379,9 @@ fn ground_fs(in: GroundOut) -> @location(0) vec4<f32> {
     let grain = (vnoise(grain_uv) - 0.5) * (1.0 - smoothstep(0.25, 0.5, grain_px))
         + (vnoise(grain_uv * 2.0 + 7.0) - 0.5) * 0.5 * (1.0 - smoothstep(0.125, 0.25, grain_px))
         + fine_grain;
-    albedo = albedo * (1.0 + grain * 0.13);
+    // Attenuate synthetic procedural grain inside native z15 (3.7 m/px) NAIP orthoimagery so real
+    // rooftops, baseball diamonds, highway lanes, and courtyard gardens stay razor-sharp!
+    albedo = albedo * (1.0 + grain * mix(0.13, 0.045, dk));
     // One fetch: r NASA's radiance, a the road mask (terrain.rs road_alpha; 0 where no road runs).
     let night_px = textureSample(lights, samp, in.uv);
     let lamp = night_px.r;
@@ -597,17 +610,58 @@ fn building_fs(in: BuildingOut) -> @location(0) vec4<f32> {
     // plot: the roof takes it as is, the walls take it half mixed with their own colour.
     // Level 1 (38 m a texel): one colour a roof, and no shimmer from the image's fine grain.
     let cu = (vec2(in.world.x, -in.world.z) - f.close.xy) * f.close.z;
-    if f.eye.w > 0.5 && f.close.w > 0.5 && all(cu > vec2(0.0)) && all(cu < vec2(1.0)) {
+    let du = (vec2(in.world.x, -in.world.z) - f.detail.xy) * f.detail.z;
+    let is_wall = abs(n0.y) < 0.5;
+    let h_m = select(12.0, in.uv2.x * 250.0, f.look.w > 0.5);
+    let glass_tower = smoothstep(34.0, 72.0, h_m) * f.look.w;
+    if f.eye.w > 0.5 && f.detail.w > 0.5 && all(du > vec2(0.0)) && all(du < vec2(1.0)) {
+        let raw_seen = textureSampleLevel(detail_img, wrap_samp, du, 2.0).rgb;
+        let seen_l = dot(raw_seen, vec3(0.2126, 0.7152, 0.0722));
+        let seen = mix(raw_seen, vec3(seen_l, seen_l, seen_l * 1.03), 0.45);
+        albedo = mix(mix(albedo * 1.06, seen * 1.08, 0.22), mix(albedo, seen, 0.12 * (1.0 - glass_tower * 0.7)), f32(is_wall));
+    } else if f.eye.w > 0.5 && f.close.w > 0.5 && all(cu > vec2(0.0)) && all(cu < vec2(1.0)) {
         let raw_seen = textureSampleLevel(close_img, wrap_samp, cu, 1.0).rgb;
         let seen_l = dot(raw_seen, vec3(0.2126, 0.7152, 0.0722));
-        // Neutralise yellow soil tint and blend lightly (26% roof, 16% wall) so architectural 3D roofs
+        // Neutralise yellow soil tint and blend lightly (24% roof, 14% wall) so architectural 3D roofs
         // and sunlit facades stand out crisply from the street grid instead of camouflaging into the ground!
         let seen = mix(raw_seen, vec3(seen_l * 1.0, seen_l * 1.0, seen_l * 1.03), 0.48);
-        albedo = mix(mix(albedo * 1.06, seen * 1.08, 0.26), mix(albedo, seen, 0.16), f32(abs(n0.y) < 0.5));
+        albedo = mix(mix(albedo * 1.06, seen * 1.08, 0.24), mix(albedo, seen, 0.14 * (1.0 - glass_tower * 0.7)), f32(is_wall));
+    }
+    // Architectural curtain-wall glass palette, floor-spandrel grid & Fresnel sky reflection on tall towers (>= 34 m):
+    if glass_tower > 0.01 && is_wall {
+        let pick = fract(in.color.r * 97.0);
+        var glass_col = vec3(0.38, 0.52, 0.68); // Sapphire-steel curtain wall
+        if pick < 0.28 {
+            glass_col = vec3(0.66, 0.72, 0.78); // Platinum-silver metallic glass
+        } else if pick < 0.52 {
+            glass_col = vec3(0.56, 0.54, 0.50); // Champagne-bronze architectural tower
+        } else if pick < 0.74 {
+            glass_col = vec3(0.30, 0.49, 0.56); // Emerald-cyan curtain wall
+        }
+        // Subtle 3.6 m floor spandrel bands + 4.5 m vertical structural mullions (faded cleanly with distance):
+        let band_fade = (1.0 - smoothstep(4500.0, 14500.0, dist)) * glass_tower;
+        let spandrel = smoothstep(0.72, 0.94, fract(in.world.y / 3.6));
+        let mullion = smoothstep(0.76, 0.95, fract((in.world.x + in.world.z) / 4.5));
+        let frame_mod = 1.0 - (0.16 * spandrel + 0.09 * mullion) * band_fade;
+        albedo = mix(albedo, glass_col * frame_mod, glass_tower * 0.72);
     }
     let sun_gain = select(1.5, 1.65, f.look.w > 0.5);
     let amb_gain = select(0.5, 0.42, f.look.w > 0.5);
     var c = albedo * (max(dot(n, sun), 0.0) * sun_color(sun) * sun_gain * f.air.x + vec3(0.32, 0.38, 0.48) * amb_gain * mix(0.8, 1.0, f.air.x)) * occl * (1.0 - night);
+    if glass_tower > 0.01 && is_wall {
+        let v_dir = to_eye / max(dist, 1.0);
+        let fres_g = (0.08 + 0.52 * pow(1.0 - max(dot(n, v_dir), 0.0), 3.0)) * glass_tower;
+        let refl_dir = reflect(-v_dir, n);
+        let sky_refl = sky(normalize(vec3(refl_dir.x, max(refl_dir.y, 0.06), refl_dir.z)));
+        let sun_spec = sun_color(sun) * pow(max(dot(reflect(-sun, n), v_dir), 0.0), 36.0) * 0.65 * f.air.x;
+        c += (sky_refl * 0.42 + sun_spec) * fres_g * (1.0 - night * 0.75);
+        // Illuminated architectural skyline crown band on iconic towers (>= 82 m) at dusk & night:
+        let crown_band = smoothstep(82.0, 130.0, h_m) * smoothstep(0.91, 0.985, in.uv2.y);
+        if crown_band > 0.01 {
+            let crown_tint = select(vec3(1.0, 0.84, 0.56), vec3(0.72, 0.88, 1.0), fract(in.color.r * 43.0) > 0.55);
+            c += crown_tint * crown_band * f.look.z * 1.65;
+        }
+    }
     c += textureSample(rooms, wrap_samp, in.uv).rgb * f.look.z * mix(1.0, 2.5, f.look.w);
     // Moonlight, the ground's share (up.w): aero-3's moon is one light on every mesh. The brighter
     // city (look.w 1) keeps unlit ground and walls darker, as aero-1's dark void.

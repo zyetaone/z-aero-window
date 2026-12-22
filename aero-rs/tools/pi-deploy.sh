@@ -32,9 +32,9 @@ while [[ $# -gt 0 ]]; do
 		--build-only) BUILD_ONLY=1; shift ;;
 		--sync-data) SYNC_DATA=1; shift ;;
 		--harden) HARDEN=1; shift ;;
-		--role) ROLE="$2"; shift 2 ;;
-		--args) CUSTOM_ARGS="$2"; shift 2 ;;
-		--update-url) UPDATE_URL="$2"; shift 2 ;;
+		--role) ROLE="$2"; EXPLICIT_CFG=1; shift 2 ;;
+		--args) CUSTOM_ARGS="$2"; EXPLICIT_CFG=1; shift 2 ;;
+		--update-url) UPDATE_URL="$2"; EXPLICIT_CFG=1; shift 2 ;;
 		-h|--help)
 			sed -n '2,18p' "$0"
 			exit 0
@@ -122,16 +122,37 @@ if [[ "$SYNC_DATA" -eq 1 ]]; then
 	rsync -a --info=progress2 "$DATA_ROOT/aero-2/data/tiles/terrarium" "$DATA_ROOT/aero-2/data/tiles/viirs" "$TARGET:/opt/aero-window/aero-2/data/tiles/"
 	rsync -a --info=progress2 "$DATA_ROOT/aero-2/static/models" "$TARGET:/opt/aero-window/aero-2/static/"
 	rsync -a --info=progress2 "$DATA_ROOT/aero-3/data/buildings" "$TARGET:/opt/aero-window/aero-3/data/"
+	for us_src in "../data/tiles/usgs_naip" "../../z-aero-window/data/tiles/usgs_naip"; do
+		if [[ -d "$us_src" ]]; then
+			echo "==> Syncing USGS NAIP z11-z15 US aerial imagery ($us_src)..."
+			rsync -a --info=progress2 "$us_src" "$TARGET:/opt/aero-window/data/tiles/"
+			break
+		fi
+	done
+	for ub_src in "../data/buildings_usa" "../../z-aero-window/data/buildings_usa"; do
+		if [[ -d "$ub_src" ]]; then
+			echo "==> Syncing US 3D downtown skyline packs ($ub_src)..."
+			rsync -a --info=progress2 "$ub_src" "$TARGET:/opt/aero-window/data/"
+			break
+		fi
+	done
+	for ur_src in "../data/roads_usa" "../../z-aero-window/data/roads_usa"; do
+		if [[ -d "$ur_src" ]]; then
+			rsync -a --info=progress2 "$ur_src" "$TARGET:/opt/aero-window/data/"
+			break
+		fi
+	done
 fi
 
 echo "==> Installing systemd kiosk + OTA/USB updater on $TARGET ..."
-ssh -t "$TARGET" bash -s -- "$PI_USER" "$AERO_ARGS" "$UPDATE_URL" "$REV" "$HARDEN" <<'EOF'
+ssh -t "$TARGET" bash -s -- "$PI_USER" "$AERO_ARGS" "$UPDATE_URL" "$REV" "$HARDEN" "${EXPLICIT_CFG:-0}" <<'EOF'
 set -euo pipefail
 PI_USER="$1"
 AERO_ARGS="$2"
 UPDATE_URL="$3"
 REV="$4"
 HARDEN="$5"
+EXPLICIT_CFG="$6"
 
 # Check required Vulkan, X11, and Audio/Video player runtime packages
 MISSING=()
@@ -150,9 +171,46 @@ sudo install -m 0755 "$HOME/aero-rs-deploy/aero-rs" /usr/local/bin/aero-rs
 sudo install -m 0755 "$HOME/aero-rs-deploy/aero-rs-updater.sh" /usr/local/bin/aero-rs-updater.sh
 sudo install -m 0755 "$HOME/aero-rs-deploy/aero-rs-usb-update.sh" /usr/local/bin/aero-rs-usb-update.sh
 sudo install -m 0755 "$HOME/aero-rs-deploy/harden-pi5.sh" /usr/local/bin/aero-rs-harden.sh
-sudo mkdir -p /var/lib/aero-rs/media /media/aero
-sudo chown -R "${PI_USER}:${PI_USER}" /var/lib/aero-rs
+sudo mkdir -p /var/lib/aero-rs/media /media/aero /opt/aero-window/aero-3
+sudo chown -R "${PI_USER}:${PI_USER}" /var/lib/aero-rs /opt/aero-window
 echo "$REV" | sudo tee /var/lib/aero-rs/version >/dev/null
+
+# Ensure bare X11 display server (`aero-xserver.service`) exists with DPMS & screen-blanking disabled (-s 0 -dpms)
+# so TVs/projectors never blank after 10 minutes on fresh Raspberry Pi OS Lite installations!
+if [[ ! -f /etc/systemd/system/aero-xserver.service ]]; then
+	command -v xinit >/dev/null 2>&1 || sudo apt-get install -y --no-install-recommends xserver-xorg xserver-xorg-legacy x11-xserver-utils xinit
+	sudo usermod -aG video,render,input,tty,audio "${PI_USER}" || true
+	sudo mkdir -p /etc/X11
+	sudo tee /etc/X11/Xwrapper.config >/dev/null <<XWRAP
+allowed_users=anybody
+needs_root_rights=yes
+XWRAP
+	sudo tee /etc/systemd/system/aero-xserver.service >/dev/null <<XUNIT
+[Unit]
+Description=Aero Window Bare X11 Display Server
+After=systemd-user-sessions.service getty@tty1.service
+Before=aero-rs.service
+Conflicts=getty@tty1.service
+
+[Service]
+Type=simple
+User=${PI_USER}
+PAMName=login
+TTYPath=/dev/tty1
+TTYReset=yes
+TTYVHangup=yes
+ExecStart=/usr/bin/xinit /bin/bash -c 'xset s off -dpms s noblank 2>/dev/null || true; exec sleep infinity' -- :0 -s 0 -dpms -nolisten tcp vt1 -nocursor
+Restart=always
+RestartSec=4
+
+[Install]
+WantedBy=multi-user.target
+XUNIT
+	sudo systemctl disable getty@tty1.service 2>/dev/null || true
+	sudo systemctl enable --now aero-xserver.service || true
+elif grep -q "sleep infinity' -- :0 -nolisten" /etc/systemd/system/aero-xserver.service 2>/dev/null; then
+	sudo sed -i "s|sleep infinity' -- :0 -nolisten|xset s off -dpms s noblank 2>/dev/null || true; exec sleep infinity' -- :0 -s 0 -dpms -nolisten|" /etc/systemd/system/aero-xserver.service
+fi
 
 # Scoped passwordless sudoers so `/admin` OTA, firmware upload, rollback, clock-sync & reboot work cleanly
 sudo tee /etc/sudoers.d/aero-rs >/dev/null <<SUDO
@@ -175,14 +233,14 @@ sed \
 sudo install -m 0644 "$HOME/aero-rs-deploy/aero-rs-updater.service" /etc/systemd/system/aero-rs-updater.service
 sudo install -m 0644 "$HOME/aero-rs-deploy/aero-rs-updater.timer" /etc/systemd/system/aero-rs-updater.timer
 
-if [[ ! -f /etc/default/aero-rs ]]; then
+if [[ ! -f /etc/default/aero-rs || "$EXPLICIT_CFG" -eq 1 ]]; then
 	sudo tee /etc/default/aero-rs >/dev/null <<ENV
 # Flags passed to /usr/local/bin/aero-rs
 AERO_ARGS="${AERO_ARGS}"
 # Optional OTA manifest URL (JSON: {"version","url","sha256"})
 AERO_UPDATE_URL="${UPDATE_URL}"
 ENV
-	echo "==> Wrote /etc/default/aero-rs"
+	echo "==> Wrote /etc/default/aero-rs (AERO_ARGS='${AERO_ARGS}')"
 else
 	echo "==> Keeping existing /etc/default/aero-rs"
 fi
