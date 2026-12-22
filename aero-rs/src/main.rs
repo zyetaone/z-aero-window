@@ -290,6 +290,11 @@ struct Scene {
     bloom: bool,
     scale: f64,
     speed: f64,
+    /// Fixed 10-minute slot start this scene was built for, so `flight_sec` never jumps mid-flight.
+    slot_origin: f64,
+    /// Damped aircraft altitude (metres in scene space) for seamless ridge & manual altitude transitions.
+    smooth_y: std::cell::Cell<Option<f64>>,
+    last_sec: std::cell::Cell<Option<f64>>,
     facades: bool,
     place: String,
     lat_deg: f64,
@@ -309,12 +314,22 @@ impl Scene {
         let clock = if a.live { ephemeris::solar_hour(a.sec * 1000.0, lon) } else { a.clock };
         let (sun, night) = sun_at(a.sec * 1000.0, lat, lon, clock);
         // plan.ts: today's weather is keyed on the visit's slot start.
-        let slot_ms = (a.sec / flight::DWELL_SEC).floor() * flight::DWELL_SEC * 1000.0;
+        let slot_origin = (a.sec / flight::DWELL_SEC).floor() * flight::DWELL_SEC;
+        let slot_ms = slot_origin * 1000.0;
         let weather = weather::weather_for(&a.place, slot_ms, a.weather.as_deref());
         let deck = ground_m + weather.deck_m;
         // Past aero-3: 1.6x the puffs, so the deck reads as a deck under the wing (--look aero3: aero-3's count).
         let track = flight::track_at(a.sec, ground_m, orbit_m);
-        let default_cruise = if a.aero3_look { track.cruise_m } else { track.cruise_m * 0.44 };
+        // Over cities, fly lower (~1.6-2.9 km AGL) so 40k 3D buildings & lit streets read clearly;
+        // over the Himalayas (8,849 m peaks above a 5,000 m base), fly high (~5.2-6.8 km AGL = 10-11.8 km ASL)!
+        let is_mountain = a.place == "himalayas";
+        let default_cruise = if a.aero3_look {
+            track.cruise_m
+        } else if is_mountain {
+            track.cruise_m.max(5_400.0)
+        } else {
+            track.cruise_m * 0.44
+        };
         let cruise = ground_m + a.alt.unwrap_or(default_cruise);
         let clouds = clouds::Clouds::new(&weather, ground.pin, deck, a.clouds * if a.aero3_look { 1.0 } else { 1.6 }, (!a.aero3_look).then_some(cruise), |x, z| ground.ground_at(x, z));
         eprintln!("aero-rs: weather {} ({:?}), {} cloud puffs", weather.name, weather.layout, clouds.len());
@@ -357,7 +372,23 @@ impl Scene {
             (Some("left"), true) | (Some("right"), false) => Some("behind"),
             _ => None,
         };
-        let seat = a.seat.clone().or(by_role.map(String::from)).unwrap_or_else(|| wing::seat_for(flight::hash(slot * 0x9e3779b1u32 as f64 + 7.0)).into());
+        let seat = a
+            .seat
+            .clone()
+            .or(by_role.map(String::from))
+            .unwrap_or_else(|| {
+                let u = flight::hash(slot * 0x9e3779b1u32 as f64 + 7.0);
+                // Under --look aero3 keep aero-3's exact seat_for (including "ahead", where the wing sits
+                // behind the camera). In default aero-rs look on a lone pane, always pick a real wing-view
+                // row ("over" or "behind") so the 737 wing is never hidden behind the window!
+                if a.aero3_look {
+                    wing::seat_for(u).into()
+                } else if u < 0.55 {
+                    "over".into()
+                } else {
+                    "behind".into()
+                }
+            });
         let wing = a.wing.then(|| wing::load(&dirs.models.join("wing.glb"), &seat)).flatten();
         match &wing {
             Some((v, _)) => eprintln!("aero-rs: wing, {} seat, {} vertices", seat, v.len()),
@@ -397,6 +428,9 @@ impl Scene {
             bloom: a.bloom && !a.aero3_look,
             scale: if a.aero3_look { 1.0 } else { a.scale.clamp(1.0, 3.0) },
             speed: if a.aero3_look { 1.0 } else { a.speed.clamp(0.4, 4.0) },
+            slot_origin,
+            smooth_y: std::cell::Cell::new(None),
+            last_sec: std::cell::Cell::new(None),
             facades: a.facades && !a.aero3_look,
             place: a.place.clone(),
             lat_deg: lat,
@@ -446,13 +480,13 @@ impl Scene {
         (self.sun, self.night) = sun_at(self.day_ms, self.lat_deg, self.lon_deg, self.clock);
     }
 
-    /// Scale time within the current 10-minute slot so all 3 wall panels move faster in lockstep.
+    /// Continuous flight clock anchored to `self.slot_origin` so crossing a 10-minute wall boundary
+    /// never teleports the aircraft or clouds, while all 3 wall panels stay locked in sync.
     fn flight_sec(&self, sec: f64) -> f64 {
         if (self.speed - 1.0).abs() < 1e-4 {
             sec
         } else {
-            let slot_start = (sec / flight::DWELL_SEC).floor() * flight::DWELL_SEC;
-            slot_start + (sec - slot_start) * self.speed
+            self.slot_origin + (sec - self.slot_origin) * self.speed
         }
     }
 
@@ -490,17 +524,34 @@ impl Scene {
         let fsec = self.flight_sec(sec);
         let p = self.track.pose(fsec);
         let (x, z) = (self.ground.pin.0 + p.x, self.ground.pin.1 + p.z);
-        let min_agl = if self.aero3_look { 2000.0 } else { 750.0 };
-        let floor = self.ground.ground_at(x, z) + min_agl;
-        // Past aero-3: lower scenic altitude so the 40k 3D buildings & lit streets read clearly below the wing.
+        let is_mountain = self.place == "himalayas";
         let fly = self.ride && !self.aero3_look;
         let m = if fly { flight::manoeuvre(self.weather.seed, fsec) } else { flight::Manoeuvre { bank: 0.0, pitch: 0.0, climb_m: 0.0 } };
-        let auto_agl = if self.aero3_look {
-            self.track.cruise_m + p.climb_m
+        let y = if self.aero3_look {
+            let floor = self.ground.ground_at(x, z) + 2000.0;
+            (self.ground_m + self.alt.unwrap_or(self.track.cruise_m + p.climb_m)).max(floor)
         } else {
-            self.track.cruise_m * 0.44 + (p.climb_m + m.climb_m) * 0.45
+            // Wide bilinear terrain radar envelope: 2.8 km lookahead & 1,850 m peak clearance over
+            // Himalayas so the plane never flies too close to 8,800 m ridges; 800 m over flat cities.
+            let (radar_r, min_agl) = if is_mountain { (2_800.0, 1_850.0) } else { (900.0, 800.0) };
+            let floor = self.ground.safe_ground_around(x, z, radar_r) + min_agl;
+            // Smooth cosine altitude wander (no 600s `rem_euclid` step wrap discontinuity!).
+            let gentle_climb = 280.0 * (2.0 * std::f64::consts::PI * fsec / (2.0 * flight::DWELL_SEC)).sin();
+            let auto_agl = if is_mountain {
+                self.track.cruise_m.max(5_400.0) + gentle_climb + m.climb_m * 0.35
+            } else {
+                self.track.cruise_m * 0.44 + gentle_climb * 0.5 + m.climb_m * 0.40
+            };
+            let target_y = (self.ground_m + self.alt.unwrap_or(auto_agl)).max(floor);
+            // Smooth vertical-speed damper so terrain ridges and manual ↑/↓ steps glide seamlessly.
+            let dt = self.last_sec.replace(Some(sec)).map_or(0.0, |prev| (sec - prev).clamp(0.0, 0.25));
+            let y_now = match self.smooth_y.get() {
+                Some(prev_y) if dt > 0.0 => prev_y + (target_y - prev_y) * (1.0 - (-dt * 1.4).exp()),
+                _ => target_y,
+            };
+            self.smooth_y.set(Some(y_now));
+            y_now
         };
-        let y = (self.ground_m + self.alt.unwrap_or(auto_agl)).max(floor);
         // motion.ts: the air under the airframe, on the wall clock like the path (three panes, one bump).
         let ride = if self.ride { flight::ride_at(self.weather.seed, sec, self.weather.turbulence, y - self.ground_m) } else { flight::Ride { pitch: 0.0, roll: 0.0, heave_m: 0.0 } };
         let y = y + ride.heave_m;
@@ -1391,6 +1442,11 @@ struct Touch {
     /// Recent tap timestamps for triple-click / triple-tap reset, and when manual clock override began.
     taps: Vec<Instant>,
     manual_clock_at: Option<Instant>,
+    /// Counts manual departures so consecutive fly-bys walk cleanly through all 9 destinations
+    /// and alternate wing rows ("over" / "behind") without ever getting stuck or repeating.
+    flyby_index: usize,
+    /// Timestamp when the blind first reached full close (for a calm 0.35s changeover dwell).
+    blind_closed_at: Option<Instant>,
 }
 
 /// What a touch event does, given the finger already down. One finger drives the glass: a second
@@ -1430,8 +1486,9 @@ fn route(finger: &mut Option<(u64, f64)>, id: u64, phase: winit::event::TouchPha
     }
 }
 
-/// After a departure the blind ignores another for this long: a wall is not a slot machine.
-const DEPART_COOLDOWN_SEC: f64 = 30.0;
+/// Brief anti-bounce guard after a blind-drag departure so consecutive fly-bys work right away
+/// without accidental double-triggers while lifting a finger.
+const DEPART_COOLDOWN_SEC: f64 = 1.5;
 /// A hold stops running the day after this long: something leaning on the glass, not a finger.
 const HOLD_MAX_SEC: f64 = 45.0;
 /// Three clicks/taps within this window reset the window to live solar time & natural flight.
@@ -1492,21 +1549,29 @@ impl App {
         (self.touch.target, self.touch.departing) = (1.0, true);
     }
 
-    /// Trigger a lone-pane departure to another city (used by blind drag and `N` key).
+    /// Trigger a lone-pane departure to the next city in rotation (used by blind drag and `N` key).
     fn depart_next(&mut self) {
         if self.wall.is_some() || self.touch.departing {
             return;
         }
         self.touch.departed = Some(Instant::now());
-        let ids: Vec<&str> = flight::PLACE_IDS.iter().copied().filter(|p| *p != self.args.place).collect();
-        let place = ids[((flight::hash(unix_now() * 1000.0) * ids.len() as f64) as usize).min(ids.len() - 1)];
+        self.touch.flyby_index = self.touch.flyby_index.wrapping_add(1);
+        let cur_idx = flight::PLACE_IDS.iter().position(|&p| p == self.args.place).unwrap_or(0);
+        // Step through all 9 destinations in order (skipping current) so every fly-by is a fresh place.
+        let place = flight::PLACE_IDS[(cur_idx + 1) % flight::PLACE_IDS.len()];
         let mut a = self.args.clone();
         a.place = place.into();
+        a.weather = None;
+        a.alt = None;
         a.sec = unix_now();
+        // Alternate wing-view seats ("over" <-> "behind") across fly-bys unless user pinned --seat.
+        if a.seat.is_none() && !a.aero3_look {
+            a.seat = Some(if self.touch.flyby_index.is_multiple_of(2) { "over".into() } else { "behind".into() });
+        }
         a.clock = self.scene.as_ref().map_or(a.clock, |s| s.clock);
         a.live = self.scene.as_ref().is_some_and(|s| s.live);
         eprintln!("aero-rs: blind down, departing for {place}");
-        self.args = a.clone();
+        self.args.place = a.place.clone();
         self.next_place = Some(a.place.clone());
         self.next = Some((0.0, std::thread::spawn(move || Scene::load(&a))));
         (self.touch.target, self.touch.departing) = (1.0, true);
@@ -1550,7 +1615,15 @@ impl App {
         let dt = self.touch.last.replace(now).map_or(0.0, |t| (now - t).as_secs_f32());
         let t = &mut self.touch;
         if !t.dragging {
-            t.blind += (t.target - t.blind).clamp(-1.5 * dt, 1.5 * dt);
+            // Smooth critically-cushioned blind travel with soft ease-out near open/closed stops.
+            let diff = t.target - t.blind;
+            let step = (diff * (6.0 * dt).min(1.0)).clamp(-1.8 * dt, 1.8 * dt);
+            t.blind = (t.blind + if diff.abs() < 0.002 { diff } else { step }).clamp(0.0, 1.0);
+        }
+        if t.blind > 0.995 {
+            t.blind_closed_at.get_or_insert(now);
+        } else {
+            t.blind_closed_at = None;
         }
         // A finger held still for 0.6 s runs the sun at two hours a second, with the clock up.
         let held = t.press.is_some_and(|(t0, _)| !t.dragging && (0.6..HOLD_MAX_SEC).contains(&t0.elapsed().as_secs_f64()));
@@ -1638,7 +1711,11 @@ impl App {
             self.touch.target = if covering { 1.0 } else { 0.0 };
         }
         let (Some(r), Some(cfg)) = (self.renderer.as_ref(), self.config.as_ref()) else { return };
-        if !ready {
+        // On a lone-pane departure, hold the closed blind for 0.35s so the city transition feels
+        // calm and seamless rather than snapping open on the very frame it closes.
+        let dwell_ok = !self.touch.departing
+            || self.touch.blind_closed_at.is_some_and(|t| t.elapsed().as_secs_f64() >= 0.35);
+        if !ready || !dwell_ok {
             return;
         }
         let (due, h) = self.next.take().unwrap();
@@ -1647,7 +1724,11 @@ impl App {
             (self.touch.target, self.touch.departing, self.next_place) = (0.0, false, None);
             return eprintln!("aero-rs: the next scene failed to load; staying put");
         };
-        eprintln!("aero-rs: changed over {:+.2}s from the wall's second", self.wall_now() - due);
+        if due > 0.0 {
+            eprintln!("aero-rs: changed over {:+.2}s from the wall's second", self.wall_now() - due);
+        } else {
+            eprintln!("aero-rs: arrived at {}", scene.place);
+        }
         self.renderer = Some(Renderer::new(r.device.clone(), r.queue.clone(), cfg.format, self.args.msaa, &scene, cfg.width, cfg.height));
         scene.release_uploaded();
         self.scene = Some(scene);
@@ -1789,7 +1870,7 @@ impl ApplicationHandler for App {
                     "1" => self.depart_preset("City Lights", "hyderabad", "scattered", 21.5, 1800.0),
                     "2" => self.depart_preset("Golden Hour", "dubai", "fair", 17.65, 1600.0),
                     "3" => self.depart_preset("Monsoon Storm", "mumbai", "storm", 15.5, 2200.0),
-                    "4" => self.depart_preset("Alpine Dawn", "himalayas", "clear", 6.4, 3800.0),
+                    "4" => self.depart_preset("Alpine Dawn", "himalayas", "clear", 6.4, 5200.0),
                     "5" => self.depart_preset("Neon Midnight", "las_vegas", "clear", 23.0, 1700.0),
                     "6" => self.depart_preset("Lakefront Clouds", "chicago_midway", "towering", 16.5, 1900.0),
                     _ => {}

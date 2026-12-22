@@ -313,7 +313,7 @@ const PRESETS = [
   { name: "City Lights", sub: "Hyderabad · 21:30 · 1.8 km", p: { place:"hyderabad", weather:"scattered", clock:21.5, alt:1800, mode:null } },
   { name: "Golden Hour", sub: "Dubai · 17:40 · 1.6 km", p: { place:"dubai", weather:"fair", clock:17.65, alt:1600, mode:null } },
   { name: "Monsoon Storm", sub: "Mumbai · Lightning & Rain", p: { place:"mumbai", weather:"storm", clock:15.5, alt:2200, mode:null } },
-  { name: "Alpine Dawn", sub: "Himalayas · 06:25 · 3.8 km", p: { place:"himalayas", weather:"clear", clock:6.4, alt:3800, mode:null } },
+  { name: "Alpine Dawn", sub: "Himalayas · 06:25 · 5.2 km", p: { place:"himalayas", weather:"clear", clock:6.4, alt:5200, mode:null } },
   { name: "Neon Midnight", sub: "Las Vegas · 23:00 · 1.7 km", p: { place:"las_vegas", weather:"clear", clock:23.0, alt:1700, mode:null } },
   { name: "Lakefront Clouds", sub: "Chicago · Towering · 1.9 km", p: { place:"chicago_midway", weather:"towering", clock:16.5, alt:1900, mode:null } }
 ];

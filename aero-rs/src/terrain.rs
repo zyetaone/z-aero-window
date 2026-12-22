@@ -141,6 +141,23 @@ impl Heights {
     fn at(&self, mx: f64, my: f64) -> f64 {
         self.raw(mx, my).max(0.0)
     }
+
+    /// Bilinear height sample (metres ASL) so terrain clearance never stair-steps on steep ridges.
+    fn bilinear_at(&self, mx: f64, my: f64) -> f64 {
+        let w = self.img.width() as i64;
+        let s = 2f64.powi(self.g.z as i32);
+        let u = (mx * s - self.g.x0 as f64) * TILE as f64;
+        let v = (my * s - self.g.y0 as f64) * TILE as f64;
+        let (x0, y0) = (u.floor() as i64, v.floor() as i64);
+        let (tx, ty) = (u - x0 as f64, v - y0 as f64);
+        let sample = |x: i64, y: i64| {
+            let p = self.img.get_pixel(x.clamp(0, w - 1) as u32, y.clamp(0, w - 1) as u32).0;
+            (p[0] as f64 * 256.0 + p[1] as f64 + p[2] as f64 / 256.0 - 32_768.0).max(0.0)
+        };
+        let top = sample(x0, y0) * (1.0 - tx) + sample(x0 + 1, y0) * tx;
+        let bot = sample(x0, y0 + 1) * (1.0 - tx) + sample(x0 + 1, y0 + 1) * tx;
+        top * (1.0 - ty) + bot * ty
+    }
     /// The height with the sea floor kept (terrain.ts `.raw`): under -2 m is sea, not a coastal flat.
     fn raw(&self, mx: f64, my: f64) -> f64 {
         let w = self.img.width() as i64;
@@ -451,6 +468,30 @@ impl Ground {
     /// Ground in scene metres under (x, z), curvature included.
     pub fn ground_at(&self, x: f64, z: f64) -> f64 {
         self.height_merc(self.mx0 + x / self.m_per_merc, self.my0 - z / self.m_per_merc) - drop(x, z)
+    }
+
+    /// Smooth bilinear ground height across a wide safety footprint (`radius_m`) around `(x, z)`
+    /// so the aircraft clears nearby mountain ridges off its wingtips without stair-step kinks.
+    pub fn safe_ground_around(&self, x: f64, z: f64, radius_m: f64) -> f64 {
+        let at = |px: f64, pz: f64| {
+            let (mx, my) = (self.mx0 + px / self.m_per_merc, self.my0 - pz / self.m_per_merc);
+            let h = if self.on_near(mx, my) { self.near_h.bilinear_at(mx, my) } else { self.far_h.bilinear_at(mx, my) };
+            h - drop(px, pz)
+        };
+        let d = radius_m * std::f64::consts::FRAC_1_SQRT_2;
+        [
+            at(x, z),
+            at(x + radius_m, z),
+            at(x - radius_m, z),
+            at(x, z + radius_m),
+            at(x, z - radius_m),
+            at(x + d, z + d),
+            at(x - d, z + d),
+            at(x + d, z - d),
+            at(x - d, z - d),
+        ]
+        .into_iter()
+        .fold(f64::NEG_INFINITY, f64::max)
     }
 
     fn patch(&self, g: Grid, sub: u32, sink: bool, imagery: RgbaImage, lights: RgbaImage) -> Patch {
