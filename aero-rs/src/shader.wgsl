@@ -330,11 +330,20 @@ struct GroundOut {
     @location(0) world: vec3<f32>,
     @location(1) normal: vec3<f32>,
     @location(2) uv: vec2<f32>,
+    @location(3) fog_col: vec3<f32>,
 };
 
 @vertex
 fn ground_vs(@location(0) pos: vec3<f32>, @location(1) normal: vec3<f32>, @location(2) uv: vec2<f32>) -> GroundOut {
-    return GroundOut(f.view_proj * vec4(pos, 1.0), pos, normal, uv);
+    let to_eye = f.eye.xyz - pos;
+    let dist = max(length(to_eye), 1.0);
+    let v = to_eye / dist;
+    var fcol = sky(-v);
+    if f.look.w > 0.5 {
+        let ray_horizon = normalize(vec3(-v.x, max(-v.y, 0.055), -v.z));
+        fcol = mix(sky(ray_horizon), fcol, smoothstep(26000.0, 72000.0, dist));
+    }
+    return GroundOut(f.view_proj * vec4(pos, 1.0), pos, normal, uv, fcol);
 }
 
 @fragment
@@ -374,18 +383,21 @@ fn ground_fs(in: GroundOut) -> @location(0) vec4<f32> {
     // read crisp from cabin altitude instead of slightly soft satellite texels.
     let grain_uv = in.world.xz * (8.0 / 350.0);
     let grain_px = max(fwidth(grain_uv).x, fwidth(grain_uv).y);
-    let fine_grain = ((vnoise(grain_uv * 4.5 + 19.0) - 0.5) * 0.38 * (1.0 - smoothstep(0.055, 0.11, grain_px))
-        + (vnoise(grain_uv * 9.5 + 31.0) - 0.5) * 0.24 * (1.0 - smoothstep(0.025, 0.055, grain_px))) * f.look.w;
-    let grain = (vnoise(grain_uv) - 0.5) * (1.0 - smoothstep(0.25, 0.5, grain_px))
-        + (vnoise(grain_uv * 2.0 + 7.0) - 0.5) * 0.5 * (1.0 - smoothstep(0.125, 0.25, grain_px))
-        + fine_grain;
-    // Attenuate synthetic procedural grain inside native z15 (3.7 m/px) NAIP orthoimagery so real
-    // rooftops, baseball diamonds, highway lanes, and courtyard gardens stay razor-sharp!
-    albedo = albedo * (1.0 + grain * mix(0.13, 0.045, dk));
-    // One fetch: r NASA's radiance, a the road mask (terrain.rs road_alpha; 0 where no road runs).
-    let night_px = textureSample(lights, samp, in.uv);
-    let lamp = night_px.r;
-    let road = night_px.a;
+    if grain_px < 0.5 {
+        var grain = (vnoise(grain_uv) - 0.5) * (1.0 - smoothstep(0.25, 0.5, grain_px));
+        if grain_px < 0.25 {
+            grain += (vnoise(grain_uv * 2.0 + 7.0) - 0.5) * 0.5 * (1.0 - smoothstep(0.125, 0.25, grain_px));
+        }
+        if f.look.w > 0.5 && grain_px < 0.11 && dk < 0.85 {
+            grain += (vnoise(grain_uv * 4.5 + 19.0) - 0.5) * 0.38 * (1.0 - smoothstep(0.055, 0.11, grain_px));
+            if grain_px < 0.055 {
+                grain += (vnoise(grain_uv * 9.5 + 31.0) - 0.5) * 0.24 * (1.0 - smoothstep(0.025, 0.055, grain_px));
+            }
+        }
+        // Attenuate synthetic procedural grain inside native z15 (3.7 m/px) NAIP orthoimagery so real
+        // rooftops, baseball diamonds, highway lanes, and courtyard gardens stay razor-sharp!
+        albedo = albedo * (1.0 + grain * mix(0.13, 0.045, dk));
+    }
     var wet = textureSample(water, samp, in.uv).b;
     if f.look.w > 0.5 {
         // Keep open & shallow coastal sea smooth across bilinear texels while sharpening only the immediate beach line inside `ck`.
@@ -432,74 +444,70 @@ fn ground_fs(in: GroundOut) -> @location(0) vec4<f32> {
         // weather.ts sun: an overcast day's sunlight is 0.6 of a clear one's, and its shade greyer.
         c = albedo * (ndl * sun_col * 1.5 * f.air.x + vec3(0.32, 0.38, 0.48) * 0.5 * mix(0.8, 1.0, f.air.x)) * (1.0 - night);
     }
-    var n_wat = n;
-    var wave_sparkle = 1.0;
-    if f.look.w > 0.5 && wet > 0.01 {
-        let w_fade = (1.0 - smoothstep(6000.0, 48000.0, dist)) * wet;
-        let w_uv1 = in.world.xz * 0.018 + vec2(f.extra.y * 0.075, f.extra.y * 0.028);
-        let w_uv2 = in.world.xz * 0.052 - vec2(f.extra.y * 0.11, f.extra.y * 0.048);
-        let n1 = vnoise(w_uv1);
-        let n2 = vnoise(w_uv2);
-        let wx = (n1 - 0.5) * 0.075 + (n2 - 0.5) * 0.048;
-        let wz = (vnoise(w_uv1 + vec2(5.3, 2.7)) - 0.5) * 0.075 + (vnoise(w_uv2 + vec2(1.9, 8.1)) - 0.5) * 0.048;
-        n_wat = normalize(n + vec3(wx, 0.0, wz) * w_fade);
-        wave_sparkle = mix(1.0, 0.35 + 1.15 * smoothstep(0.36, 0.80, 0.55 * n1 + 0.45 * n2), w_fade);
+    if wet > 0.008 {
+        var n_wat = n;
+        var wave_sparkle = 1.0;
+        if f.look.w > 0.5 && dist < 48000.0 {
+            let w_fade = (1.0 - smoothstep(6000.0, 48000.0, dist)) * wet;
+            let w_uv1 = in.world.xz * 0.018 + vec2(f.extra.y * 0.075, f.extra.y * 0.028);
+            let w_uv2 = in.world.xz * 0.052 - vec2(f.extra.y * 0.11, f.extra.y * 0.048);
+            let n1 = vnoise(w_uv1);
+            let n2 = vnoise(w_uv2);
+            let wx = (n1 - 0.5) * 0.075 + (n2 - 0.5) * 0.048;
+            let wz = (vnoise(w_uv1 + vec2(5.3, 2.7)) - 0.5) * 0.075 + (vnoise(w_uv2 + vec2(1.9, 8.1)) - 0.5) * 0.048;
+            n_wat = normalize(n + vec3(wx, 0.0, wz) * w_fade);
+            wave_sparkle = mix(1.0, 0.35 + 1.15 * smoothstep(0.36, 0.80, 0.55 * n1 + 0.45 * n2), w_fade);
+        }
+        let refl_sun = max(dot(reflect(-sun, n_wat), v), 0.0);
+        c += sun_col * pow(refl_sun, 120.0) * wet * 2.0 * (1.0 - night);
+        // Past aero-3: water takes the sky at a glance (Schlick, F0 0.02) and a wide wind-roughened glint.
+        if f.look.w > 0.5 {
+            let fres = (0.02 + 0.98 * pow(1.0 - max(dot(n_wat, v), 0.0), 5.0)) * wet;
+            c = mix(c, sky(reflect(-v, n_wat)), fres * 0.8);
+            c += sun_col * pow(refl_sun, 18.0) * wet * 0.35 * (1.0 - night);
+            // Moonlight water reflection ("moon road" / mangata):
+            if f.moon.w > 0.01 && f.moon.y > 0.005 {
+                let m_dir = normalize(f.moon.xyz);
+                let r_moon = max(dot(reflect(-m_dir, n_wat), v), 0.0);
+                let glitter_core = pow(r_moon, 420.0) * 0.78 * wave_sparkle;
+                let glitter_path = pow(r_moon, 78.0) * 0.105 * (0.55 + 0.45 * wave_sparkle) + pow(r_moon, 22.0) * 0.016;
+                let moon_vis = wet * f.moon.w * (0.15 + 0.85 * night) * (1.0 - 0.85 * f.air.z);
+                c += vec3(0.84, 0.91, 1.05) * (glitter_core + glitter_path) * moon_vis;
+            }
+        }
     }
-    c += sun_col * pow(max(dot(reflect(-sun, n_wat), v), 0.0), 120.0) * wet * 2.0 * (1.0 - night);
-    // Past aero-3: water takes the sky at a glance (Schlick, F0 0.02) and a wide wind-roughened glint.
-    let fres = (0.02 + 0.98 * pow(1.0 - max(dot(n_wat, v), 0.0), 5.0)) * wet * f.look.w;
-    c = mix(c, sky(reflect(-v, n_wat)), fres * 0.8);
-    c += sun_col * pow(max(dot(reflect(-sun, n_wat), v), 0.0), 18.0) * wet * 0.35 * (1.0 - night) * f.look.w;
-    // Moonlight water reflection ("moon road" / mangata): slender shimmering silver-blue glitter path
-    // directly beneath the moon while keeping the surrounding night ocean deep dark midnight water!
-    if f.look.w > 0.5 && wet > 0.01 && f.moon.w > 0.01 && f.moon.y > 0.005 {
-        let m_dir = normalize(f.moon.xyz);
-        let r_moon = max(dot(reflect(-m_dir, n_wat), v), 0.0);
-        let glitter_core = pow(r_moon, 420.0) * 0.78 * wave_sparkle;
-        let glitter_path = pow(r_moon, 78.0) * 0.105 * (0.55 + 0.45 * wave_sparkle) + pow(r_moon, 22.0) * 0.016;
-        let moon_vis = wet * f.moon.w * (0.15 + 0.85 * night) * (1.0 - 0.85 * f.air.z);
-        c += vec3(0.84, 0.91, 1.05) * (glitter_core + glitter_path) * moon_vis;
+    // Night: aero-3's nightGround (maps.ts), skipped cleanly by day when both `look.z` and `night` are 0!
+    if f.look.z > 0.001 || night > 0.001 {
+        let night_px = textureSample(lights, samp, in.uv);
+        let lamp = night_px.r;
+        let road = night_px.a;
+        if f.look.z > 0.001 {
+            let k = smoothstep(0.35, 0.75, lamp) * (0.25 + 0.6 * lamp * lamp) * 0.12;
+            let lit = smoothstep(0.3, 0.8, lamp) * 0.3;
+            var r = 0.0;
+            if road > 0.005 && lamp > 0.3 {
+                let road_noise = smoothstep(0.3, 0.65, vnoise(in.world.xz / 430.0));
+                r = road * smoothstep(0.3, 0.6, lamp) * road_noise * 0.35;
+            }
+            let alb_srgb = pow(max(albedo, vec3(0.0)), vec3(1.0 / 2.2));
+            let disp = vec3(1.0, 150.0 / 255.0, 60.0 / 255.0) * k + vec3(1.0, 165.0 / 255.0, 70.0 / 255.0) * r + alb_srgb * vec3(1.0, 0.8, 0.6) * lit;
+            c += pow(min(disp, vec3(1.0)), vec3(2.2)) * f.look.z * mix(1.0, 0.06, f.look.w);
+            if f.look.w > 0.5 && night_px.g > 0.05 {
+                let district = smoothstep(0.05, 0.9, night_px.g);
+                let spill = alb_srgb * vec3(1.0, 0.84, 0.66) * district * (DISTRICT_REVEAL * 0.86) + vec3(1.0, 0.68, 0.38) * district * (DISTRICT_WASH * 0.82);
+                c += pow(min(spill, vec3(1.0)), vec3(2.2)) * f.look.z;
+            }
+        }
+        c += albedo * vec3(0.05, 0.06, 0.09) * f.up.w * night * mix(1.0, 0.08, f.look.w);
     }
-    // Night: aero-3's nightGround (maps.ts), in the shader instead of baked at boot. Raw VIIRS
-    // over a city is mid-bright almost everywhere, so the knee sits at 0.35..0.75: a faint
-    // amber carpet (GLOW 0.12) and the real ground showing warm where a district is lit (REVEAL 0.3).
-    // nightGround sums canvas bytes (display space) and Babylon decodes the emissive texture from
-    // sRGB, so the sum is built in display space and decoded here; linear, it lit every field.
-    let k = smoothstep(0.35, 0.75, lamp) * (0.25 + 0.6 * lamp * lamp) * 0.12;
-    let lit = smoothstep(0.3, 0.8, lamp) * 0.3;
-    // Road glow (maps.ts ROAD_GLOW 0.35): sodium on the asphalt of a lit district's streets,
-    // broken by noise in cells of 12 lights pixels (about 430 m) so the streets glow in patches,
-    // the way sodium pools do. ponytail: the shader's noise, not maps.ts noise2: the patches differ.
-    let road_noise = smoothstep(0.3, 0.65, vnoise(in.world.xz / 430.0));
-    let r = road * smoothstep(0.3, 0.6, lamp) * road_noise * 0.35;
-    let disp = vec3(1.0, 150.0 / 255.0, 60.0 / 255.0) * k + vec3(1.0, 165.0 / 255.0, 70.0 / 255.0) * r + pow(albedo, vec3(1.0 / 2.2)) * vec3(1.0, 0.8, 0.6) * lit;
-    // The brighter city (look.w 1) keeps 0.12 of it: VIIRS is ~600 m a pixel and reads 0.9+ over
-    // the whole near patch, fields too, so no knee can find the districts; the lamps and lit rooms
-    // carry the city instead (aero-1's lesson: soft VIIRS lit whole districts as one amber soak).
-    c += pow(min(disp, vec3(1.0)), vec3(2.2)) * f.look.z * mix(1.0, 0.06, f.look.w);
-    // Past aero-3 (off under --look aero3): lamplight on the ground of a lit district. Green is the
-    // street density (terrain.rs road_alpha): the real ground shows warm where streets are dense,
-    // over a faint sodium wash, so a city reads as lit neighbourhoods and not as wire on black.
-    let district = smoothstep(0.05, 0.9, night_px.g);
-    let spill = pow(albedo, vec3(1.0 / 2.2)) * vec3(1.0, 0.84, 0.66) * district * (DISTRICT_REVEAL * 0.86) + vec3(1.0, 0.68, 0.38) * district * (DISTRICT_WASH * 0.82);
-    c += pow(min(spill, vec3(1.0)), vec3(2.2)) * f.look.z * f.look.w;
-    // Moonlight (lighting.ts moonlightAt, in up.w): a clear night's skyglow with no moon (0.25, the
-    // constant this was), up to four times that under a full, high moon.
-    // ponytail: a flat fill, not a light from the moon's side: no moonlit slopes.
-    // The brighter city (look.w 1) keeps a little of it: night is the lamps, not a dusk-lit ground.
-    c += albedo * vec3(0.05, 0.06, 0.09) * f.up.w * night * mix(1.0, 0.08, f.look.w);
 
     let fid_g = i32(round(f.fx.x));
     let pol_boost = select(1.0, 1.28, f.look.w > 0.5 && fid_g == 1);
     let clarity = select(1.0, clamp(f.fx.y, 0.35, 2.0) * pol_boost, f.look.w > 0.5);
     let fog_scale = f.look.y * mix(1.0, 2.15 * clarity, f.look.w);
     let fog = 1.0 - exp(-dist / fog_scale);
-    // Keep near & mid ground (< 22 km) crisp and naturally coloured (avoiding milky horizon scatter over nearby terrain),
-    // then transition smoothly into true Rayleigh aerial perspective toward the distant horizon!
     let near_clear = select(1.0, mix(0.22, 1.0, smoothstep(9000.0, 44000.0, dist)), f.look.w > 0.5);
-    let ray_horizon = normalize(vec3(-v.x, max(-v.y, 0.055), -v.z));
-    let fog_col = select(sky(-v), mix(sky(ray_horizon), sky(-v), smoothstep(26000.0, 72000.0, dist)), f.look.w > 0.5);
-    c = mix(c, fog_col, fog * 0.88 * near_clear);
+    c = mix(c, in.fog_col, fog * 0.88 * near_clear);
     return vec4(tone(c), 1.0);
 }
 
@@ -519,28 +527,34 @@ fn cloud_vs(@builtin(vertex_index) i: u32, @location(0) pos: vec3<f32>, @locatio
     let k = cos(angle);
     let off = vec2(c.x * k - c.y * s, c.x * s + c.y * k);
     let world = pos + f.right.xyz * off.x + f.up.xyz * off.y;
-    // Past aero-3 (look.w): the air between the eye and the card, so a far card sinks into the sky
-    // it stands against and no longer reads as a grey smudge; and which way is up on the rolled card.
     let to = pos - f.eye.xyz;
-    let d = length(to);
-    let air = vec4(sky(to / d), (1.0 - exp(-d / 140000.0)) * 0.6 * f.look.w);
-    return CloudOut(f.view_proj * vec4(world, 1.0), vec2(u.x + corner.x * u.y, mix(0.99, 0.01, corner.y)), color, air, off.y / max(size.y, 1.0) + 0.5);
+    let d = max(length(to), 1.0);
+    // Pre-linearize & grade per-card colour and aerial perspective in the vertex shader (4 vertices
+    // instead of ~160M overdrawn pixels on Pi 5 V3D!).
+    var lin_col = pow(max(color.rgb, vec3(0.0)), vec3(2.2));
+    var air_rgb = sky(to / d);
+    let air_a = (1.0 - exp(-d / 140000.0)) * 0.6 * f.look.w;
+    if f.look.w > 0.5 {
+        let day = 1.0 - f.sun.w;
+        let exp_gain = clamp(f.grade.x, 0.45, 2.0);
+        lin_col = apply_optical_grade(clamp(lin_col * exp_gain, vec3(0.0), vec3(1.5)), day);
+        air_rgb = apply_optical_grade(clamp(air_rgb * exp_gain, vec3(0.0), vec3(1.5)), day);
+    }
+    return CloudOut(f.view_proj * vec4(world, 1.0), vec2(u.x + corner.x * u.y, mix(0.99, 0.01, corner.y)), vec4(lin_col, color.a), vec4(air_rgb, air_a), off.y / max(size.y, 1.0) + 0.5);
 }
 
 @fragment
 fn cloud_fs(in: CloudOut) -> @location(0) vec4<f32> {
     let t = textureSample(sheet, sheet_samp, in.uv);
-    // Babylon's sprite colours are display values; the surface is sRGB, so take them to linear.
-    var c = pow(in.color.rgb * t.rgb, vec3(2.2));
-    // A lit crown over a shaded, bluer base, where the puff is thick (its alpha).
+    let a = in.color.a * t.a;
+    if a < 0.015 { discard; }
+    // Fast sRGB->linear (`x * x * (0.76 + 0.24 * x)`) on smooth greyscale sprite texels avoids 3x per-pixel `pow()`!
+    let t_lin = t.rgb * t.rgb * (0.76 + 0.24 * t.rgb);
+    var c = in.color.rgb * t_lin;
     let body = mix(vec3(0.72, 0.76, 0.86), vec3(1.14), smoothstep(0.14, 0.84, in.up));
     c *= mix(vec3(1.0), body, t.a * f.look.w);
     c = mix(c, in.air.rgb, in.air.a);
-    if f.look.w > 0.5 {
-        let exp_gain = clamp(f.grade.x, 0.45, 2.0);
-        c = apply_optical_grade(clamp(c * exp_gain, vec3(0.0), vec3(1.0)), 1.0 - f.sun.w);
-    }
-    return vec4(c, in.color.a * t.a);
+    return vec4(c, a);
 }
 
 // Buildings: aero-3's white model city (buildings.ts). Babylon draws them with a PBR material;
@@ -710,43 +724,46 @@ fn lamp_fs(in: LampOut) -> @location(0) vec4<f32> {
 struct TreeOut {
     @builtin(position) pos: vec4<f32>,
     @location(0) color: vec3<f32>,
-    @location(1) world: vec3<f32>,
 };
 
 @vertex
 fn tree_vs(@builtin(vertex_index) i: u32, @location(0) pos: vec3<f32>, @location(1) size: vec2<f32>,
            @location(2) color: vec4<f32>) -> TreeOut {
-    // Billboard quad: four corners as a strip, faced to the camera along its right and up.
+    let to_tree = pos - f.eye.xyz;
+    let dist = max(length(to_tree), 1.0);
+    // Cull sub-pixel distant trees (> 11.5 km) before rasterization.
+    if dist > 11500.0 {
+        return TreeOut(vec4(2.0, 2.0, 0.0, 1.0), vec3(0.0));
+    }
     let corner = vec2(f32(i & 1u), f32(i >> 1u));
     let off = (corner - vec2(0.5, 0.0)) * size;
     let world = pos + f.right.xyz * off.x + f.up.xyz * off.y;
-    return TreeOut(f.view_proj * vec4(world, 1.0), color.rgb, world);
-}
-
-@fragment
-fn tree_fs(in: TreeOut) -> @location(0) vec4<f32> {
+    let clip = f.view_proj * vec4(world, 1.0);
+    if clip.w <= 0.0 {
+        return TreeOut(vec4(2.0, 2.0, 0.0, 1.0), vec3(0.0));
+    }
+    // Pre-shade, fog, and tone-map each tiny tree billboard once per vertex instead of per pixel!
     let sun = f.sun.xyz;
     let night = f.sun.w;
-    // Simple lambert-ish lighting: half-lit by the sky in shade, the crown takes the sun.
     let sky_light = vec3(0.32, 0.38, 0.48) * 0.5;
-    var c = in.color * (sun_color(sun) * max(sun.y, 0.0) * 0.6 * f.air.x + sky_light * mix(0.8, 1.0, f.air.x)) * (1.0 - night);
-    // At night, trees are dark shapes against the city's glow.
-    c += in.color * vec3(0.02, 0.025, 0.03) * 0.3 * night;
-    // Fog toward the horizon.
-    let v = normalize(in.world - f.eye.xyz);
-    let dist = length(in.world - f.eye.xyz);
+    var c = color.rgb * (sun_color(sun) * max(sun.y, 0.0) * 0.6 * f.air.x + sky_light * mix(0.8, 1.0, f.air.x)) * (1.0 - night);
+    c += color.rgb * vec3(0.02, 0.025, 0.03) * 0.3 * night;
+    let v = to_tree / dist;
     let fid_g = i32(round(f.fx.x));
     let pol_boost = select(1.0, 1.28, f.look.w > 0.5 && fid_g == 1);
     let clarity = select(1.0, clamp(f.fx.y, 0.35, 2.0) * pol_boost, f.look.w > 0.5);
     let fog_scale = f.look.y * mix(1.0, 2.15 * clarity, f.look.w);
     let fog = 1.0 - exp(-dist / fog_scale);
-    // Keep near & mid ground (< 22 km) crisp and naturally coloured (avoiding milky horizon scatter over nearby terrain),
-    // then transition smoothly into true Rayleigh aerial perspective toward the distant horizon!
     let near_clear = select(1.0, mix(0.22, 1.0, smoothstep(9000.0, 44000.0, dist)), f.look.w > 0.5);
     let ray_horizon = normalize(vec3(-v.x, max(-v.y, 0.055), -v.z));
     let fog_col = select(sky(-v), mix(sky(ray_horizon), sky(-v), smoothstep(26000.0, 72000.0, dist)), f.look.w > 0.5);
     c = mix(c, fog_col, fog * 0.88 * near_clear);
-    return vec4(tone(c), 1.0);
+    return TreeOut(clip, tone(c));
+}
+
+@fragment
+fn tree_fs(in: TreeOut) -> @location(0) vec4<f32> {
+    return vec4(in.color, 1.0);
 }
 
 // ---- Stars: stars.ts updateParticle, equatorial to east/up/north by the hour angle, 800 km out ----

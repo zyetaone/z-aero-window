@@ -361,7 +361,11 @@ fn args() -> Args {
         sec: num("--sec").unwrap_or_else(|| if standalone_live { unix_now() } else { 2_983_333.0 * flight::DWELL_SEC }),
         vsync: !v.iter().any(|a| a == "--novsync"),
         windowed: v.iter().any(|a| a == "--windowed"),
-        msaa: if num("--aa") == Some(0.0) { 1 } else { 4 },
+        msaa: match num("--aa") {
+            Some(0.0) => 1,
+            Some(n) => (n as u32).max(1),
+            None => if get("--look").as_deref() == Some("aero3") || !cfg!(all(target_os = "linux", target_arch = "aarch64")) { 4 } else { 1 },
+        },
         seconds: num("--seconds"),
         csv: get("--csv"),
         shot: get("--shot"),
@@ -408,7 +412,9 @@ fn args() -> Args {
             || (get("--role").as_deref() == Some("center")
                 && wall_arg.as_ref().is_some_and(|w| w.contains("//localhost") || w.contains("//127.0.0.1"))),
         wall_locked: on_wall_mode,
-        scale: num("--scale").unwrap_or(1.0).clamp(1.0, 3.0),
+        scale: num("--scale")
+            .unwrap_or(if get("--look").as_deref() == Some("aero3") || !cfg!(all(target_os = "linux", target_arch = "aarch64")) { 1.0 } else { 1.25 })
+            .clamp(1.0, 3.0),
         speed: num("--speed").unwrap_or(DEFAULT_SPEED).clamp(0.2, 4.0),
         dir: get("--dir").filter(|s| matches!(s.as_str(), "left" | "right")),
         has_cli_override,
@@ -535,7 +541,11 @@ impl Args {
             tracks: w.audio.clone(),
             volume: w.volume.unwrap_or(if pushed { 0.65 } else { self.volume }),
             ambience: if pushed { w.ambience } else { w.ambience.or(self.ambience) },
-            scale: w.scale.unwrap_or(if pushed { 1.0 } else { self.scale }).clamp(1.0, 3.0),
+            scale: w.scale.unwrap_or(if pushed {
+                if cfg!(all(target_os = "linux", target_arch = "aarch64")) { 1.25 } else { 1.0 }
+            } else {
+                self.scale
+            }).clamp(1.0, 3.0),
             video: w.video.clone(),
             filter: w.filter.clone().unwrap_or_else(|| if pushed { "natural".into() } else { self.filter.clone() }),
             exposure: w.exposure.unwrap_or(if pushed { 1.0 } else { self.exposure }).clamp(0.45, 1.80),
@@ -1059,8 +1069,8 @@ impl Scene {
         }
     }
 
-    /// This frame's cloud cards, lit as aero-3 lights them, back to front.
-    fn cards(&mut self, sec: f64, eye: [f32; 4]) -> &[clouds::Card] {
+    /// This frame's cloud cards, lit as aero-3 lights them, back to front, with camera-cone culling.
+    fn cards(&mut self, sec: f64, frame: &FrameUniform) -> &[clouds::Card] {
         let fsec = self.flight_sec(sec);
         let (sun, dark) = (self.sun.as_dvec3(), self.night as f64);
         // ponytail: the ground shader's sun tint and a flat sky ambient stand in for the atmosphere's
@@ -1070,8 +1080,19 @@ impl Scene {
         // weather.ts sun: under an overcast or a storm the deck is lit at about half, so it goes grey and heavy.
         let dim = self.weather.sun;
         let sun_color = [1.0, 0.96 + (0.58 - 0.96) * warm, 0.91 + (0.34 - 0.91) * warm].map(|c| c * (1.0 - dark) * dim * dim);
+        let eye = frame.eye;
         let eye_y = eye[1] as f64;
         let under_gain = self.under_deck_gain(eye_y);
+        let cull_cone = if self.aero3_look {
+            None
+        } else {
+            let right = Vec3::new(frame.right[0], frame.right[1], frame.right[2]);
+            let up = Vec3::new(frame.up[0], frame.up[1], frame.up[2]);
+            let fwd = right.cross(up).normalize_or_zero();
+            // Wide cone (-0.18 -> ~100° half-angle) for 3-window triptych/wall, tight safe cone (0.35 -> ~69° half-angle) for single window.
+            let min_cos = if self.triptych || self.on_wall_role { -0.18 } else { 0.35 };
+            (fwd.length_squared() > 0.5).then_some(([fwd.x as f64, fwd.y as f64, fwd.z as f64], min_cos))
+        };
         let light = clouds::Light {
             sec: fsec,
             eye: [eye[0] as f64, eye_y, eye[2] as f64],
@@ -1087,6 +1108,7 @@ impl Scene {
             under_deck_gain: under_gain,
             under_deck_y_max: (eye_y - 520.0).max(self.ground_m + 550.0),
             cloud_density: if self.aero3_look { 1.0 } else { self.cloud_density },
+            cull_cone,
         };
         self.clouds.cards(&light, &mut self.cards);
         &self.cards
@@ -1811,11 +1833,12 @@ impl Renderer {
         // the adapter lacks ANISOTROPIC_FILTERING; the RUN line says which.
         // 16x anisotropic filtering in `aero-rs` scenic look (4x in `--look aero3` benchmark parity)
         // keeps oblique aerial streets, coastlines, and urban blocks razor-sharp out to the horizon!
+        let aniso_level = if scene.aero3_look || cfg!(all(target_os = "linux", target_arch = "aarch64")) { 4 } else { 16 };
         let aniso = device.create_sampler(&wgpu::SamplerDescriptor {
             mag_filter: wgpu::FilterMode::Linear,
             min_filter: wgpu::FilterMode::Linear,
             mipmap_filter: wgpu::MipmapFilterMode::Linear,
-            anisotropy_clamp: if scene.aero3_look { 4 } else { 16 },
+            anisotropy_clamp: aniso_level,
             ..Default::default()
         });
         let patches = [&scene.ground.near, &scene.ground.far]
@@ -1873,7 +1896,9 @@ impl Renderer {
             attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32x2],
         };
         let tri = wgpu::PrimitiveTopology::TriangleList;
-        let sky = pipeline(&sky_layout, "sky_vs", "sky_fs", &[], false, wgpu::CompareFunction::Always, None, tri);
+        // Sky drawn AFTER opaque geometry with `CompareFunction::Equal` against cleared Reverse-Z `0.0`
+        // so Early-Z skips `sky_fs` on the ~65% of pixels covered by the 737 wing, 3D buildings, and ground!
+        let sky = pipeline(&sky_layout, "sky_vs", "sky_fs", &[], false, wgpu::CompareFunction::Equal, None, tri);
         // Reversed Z: cleared to 0, nearer is greater.
         // The ground & buildings take group 2: close (z14 metro) and detail (z15 USGS NAIP downtown; 1 px stand-in without it).
         let close_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: None, entries: &[tex_entry(0), tex_entry(1)] });
@@ -2404,13 +2429,26 @@ impl Renderer {
                 ..Default::default()
             });
             pass.set_bind_group(0, &self.frame_bind, &[]);
-            pass.set_pipeline(&self.sky);
-            pass.draw(0..3, 0..1);
+            // Early-Z front-to-back opaque order (737 wing -> 3D buildings -> trees -> ground -> sky at z == 0.0):
+            // skips expensive ground_fs under every 3D building & wing pixel, and skips sky_fs on ~65% of the screen!
             if let Some((vb, ib, n)) = self.wing.as_ref().filter(|_| (frame.qr[7][3] & 1) == 0) {
                 pass.set_pipeline(&self.wing_pipe);
                 pass.set_vertex_buffer(0, vb.slice(..));
                 pass.set_index_buffer(ib.slice(..), wgpu::IndexFormat::Uint32);
                 pass.draw_indexed(0..*n, 0, 0..1);
+            }
+            if let Some(c) = &self.city {
+                pass.set_pipeline(&self.building);
+                pass.set_bind_group(1, &c.bind, &[]);
+                pass.set_bind_group(2, &self.close_bind, &[]);
+                pass.set_vertex_buffer(0, c.vb.slice(..));
+                pass.set_index_buffer(c.ib.slice(..), wgpu::IndexFormat::Uint32);
+                pass.draw_indexed(0..c.count, 0, 0..1);
+            }
+            if let Some((buf, n)) = self.trees.as_ref() {
+                pass.set_pipeline(&self.tree);
+                pass.set_vertex_buffer(0, buf.slice(..));
+                pass.draw(0..4, 0..*n);
             }
             pass.set_pipeline(&self.ground);
             pass.set_bind_group(2, &self.close_bind, &[]);
@@ -2420,20 +2458,8 @@ impl Renderer {
                 pass.set_index_buffer(p.ib.slice(..), wgpu::IndexFormat::Uint32);
                 pass.draw_indexed(0..p.count, 0, 0..1);
             }
-            if let Some(c) = &self.city {
-                pass.set_pipeline(&self.building);
-                pass.set_bind_group(1, &c.bind, &[]);
-                pass.set_bind_group(2, &self.close_bind, &[]); // the roofs' colours, from the sharper imagery
-                pass.set_vertex_buffer(0, c.vb.slice(..));
-                pass.set_index_buffer(c.ib.slice(..), wgpu::IndexFormat::Uint32);
-                pass.draw_indexed(0..c.count, 0, 0..1);
-            }
-            // Trees: billboard quads where the imagery says vegetation.
-            if let Some((buf, n)) = self.trees.as_ref() {
-                pass.set_pipeline(&self.tree);
-                pass.set_vertex_buffer(0, buf.slice(..));
-                pass.draw(0..4, 0..*n);
-            }
+            pass.set_pipeline(&self.sky);
+            pass.draw(0..3, 0..1);
             // stars.ts: the mesh is disabled while its gain is at or under 0.01.
             if frame.sky[2] > 0.01 {
                 pass.set_pipeline(&self.star);
@@ -2574,7 +2600,7 @@ fn shot(a: &Args, path: &str) {
         if video_ready {
             r.draw_triptych_video(&out_view, w, h, &[f_l, f_c, f_r]);
         } else {
-            let cards = scene.cards(sec, f_c.eye).to_vec();
+            let cards = scene.cards(sec, &f_c).to_vec();
             let flybys = scene.flybys(sec, &f_c);
             r.draw_triptych(&out_view, w, h, &[f_l, f_c, f_r], &cards, flybys, true);
         }
@@ -2583,7 +2609,7 @@ fn shot(a: &Args, path: &str) {
         if video_ready {
             r.draw_video(&out_view, &f);
         } else {
-            let cards = scene.cards(sec, f.eye).to_vec();
+            let cards = scene.cards(sec, &f).to_vec();
             let flybys = scene.flybys(sec, &f);
             r.draw(&out_view, &f, &cards, flybys, true);
         }
@@ -3657,7 +3683,7 @@ impl ApplicationHandler for App {
         surface.configure(&device, &config);
         let info = adapter.get_info();
         let aniso = if adapter.get_downlevel_capabilities().flags.contains(wgpu::DownlevelFlags::ANISOTROPIC_FILTERING) {
-            if self.args.aero3_look { 4 } else { 16 }
+            if self.args.aero3_look || cfg!(all(target_os = "linux", target_arch = "aarch64")) { 4 } else { 16 }
         } else {
             1
         };
@@ -4082,7 +4108,7 @@ impl ApplicationHandler for App {
                     if video_live {
                         r.draw_triptych_video(&out_view, cfg.width, cfg.height, &[f_l, f_c, f_r]);
                     } else {
-                        let cards = scene.cards(sec, f_c.eye).to_vec();
+                        let cards = scene.cards(sec, &f_c).to_vec();
                         let flybys = scene.flybys(sec, &f_c);
                         r.draw_triptych(&out_view, cfg.width, cfg.height, &[f_l, f_c, f_r], &cards, flybys, allow_bloom);
                     }
@@ -4091,7 +4117,7 @@ impl ApplicationHandler for App {
                     if video_live {
                         r.draw_video(&out_view, &f);
                     } else {
-                        let cards = scene.cards(sec, f.eye).to_vec();
+                        let cards = scene.cards(sec, &f).to_vec();
                         let flybys = scene.flybys(sec, &f);
                         r.draw(&out_view, &f, &cards, flybys, allow_bloom);
                     }

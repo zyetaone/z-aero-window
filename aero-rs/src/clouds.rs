@@ -100,6 +100,8 @@ pub struct Light {
     pub under_deck_y_max: f64,
     /// Live operator cloud density multiplier (0..1.8, default 1.0).
     pub cloud_density: f64,
+    /// Optional camera forward unit vector and minimum `cos(half_angle)` for fast CPU cone culling.
+    pub cull_cone: Option<([f64; 3], f64)>,
 }
 
 pub struct Clouds {
@@ -201,7 +203,7 @@ impl Clouds {
         // `Always Below` in Settings) always reveals a lush cloud blanket drifting underneath the 737 wing!
         if under_sea && cover > 0.01 {
             let mut urng = Rng::new(w.seed + 9_973.0);
-            let under_clusters: usize = 165;
+            let under_clusters: usize = if cfg!(all(target_os = "linux", target_arch = "aarch64")) { 88 } else { 165 };
             let under_wrap = 62_000.0;
             let tone_base = 1.0 - w.grey * 0.16;
             // Anchor multi-layer vertical stratification around the aircraft's cruise reference `ref_y`
@@ -265,7 +267,7 @@ impl Clouds {
             //    Flight-Level Clouds to fly right THROUGH (`+100..+1,250 m` around cruise band):
             //    gives natural 3D depth with clouds ABOVE when low, mist wisps sweeping right past
             //    the 737 wingtip when climbing/descending THROUGH the cloud layer, and clouds BELOW when high!
-            let canopy_clusters: usize = 54;
+            let canopy_clusters: usize = if cfg!(all(target_os = "linux", target_arch = "aarch64")) { 32 } else { 54 };
             for c_idx in 0..canopy_clusters {
                 let frac = (c_idx as f64 + 0.5) / canopy_clusters as f64;
                 let a = c_idx as f64 * 2.399_963_229_728_653 + 1.7 + (urng.next() - 0.5) * 0.5;
@@ -381,6 +383,15 @@ impl Clouds {
             // so flying RIGHT THROUGH a cloud produces silky enveloping cloud mist past the 737 wingtip
             // without any hard 10 m near-plane quad pop!
             let dist_3d = ((pos[0] - l.eye[0]).powi(2) + (pos[1] - l.eye[1]).powi(2) + (pos[2] - l.eye[2]).powi(2)).sqrt();
+            if let Some((fwd, min_cos)) = l.cull_cone {
+                let radius = p.w.max(p.h) * 0.88;
+                if dist_3d > radius + 80.0 {
+                    let proj = (pos[0] - l.eye[0]) * fwd[0] + (pos[1] - l.eye[1]) * fwd[1] + (pos[2] - l.eye[2]) * fwd[2];
+                    if (proj + radius) < min_cos * dist_3d {
+                        continue;
+                    }
+                }
+            }
             let near_feather = if p.through_wisp || self.under {
                 smoothstep(45.0, 360.0, dist_3d)
             } else {
@@ -504,6 +515,7 @@ mod tests {
             under_deck_gain: gain,
             under_deck_y_max: eye_y - 550.0,
             cloud_density: 1.0,
+            cull_cone: None,
         };
         c.cards(&base_light(0.0, 2_200.0), &mut low_cards);
         c.cards(&base_light(1.0, 5_600.0), &mut high_cards);
