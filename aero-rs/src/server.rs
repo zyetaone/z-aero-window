@@ -156,6 +156,8 @@ pub fn start(preferred_port: u16) -> Option<u16> {
         "clock": null,
         "alt": null,
         "scale": null,
+        "yawDeg": null,
+        "seatSpread": null,
         "gains": { "street": null, "building": null, "far": null, "haze": null, "glow": null, "volume": null },
         "media": { "audio": [], "video": null },
         "mode": null
@@ -547,6 +549,25 @@ const ADMIN_HTML: &str = r#"<!doctype html>
 </section>
 
 <section>
+  <h2>3-Window Cabin Parallax &amp; Alignment (Left · Center · Right)</h2>
+  <div class="chips" style="margin-bottom:10px">
+    <button onclick="setParallax(8,1.0)">✈ Natural Cabin Rows (8° · 1.0×)</button>
+    <button onclick="setParallax(0,1.15)">Parallel Fuselage (0° · 1.15×)</button>
+    <button onclick="setParallax(24,1.0)">Wide Panorama (24° · 1.0×)</button>
+  </div>
+  <div class="row">
+    <label>Outer Yaw</label>
+    <input type="range" id="yaw-deg" min="0" max="36" step="1" value="10" oninput="onParallaxSlide()">
+    <span id="yaw-v">10°</span>
+  </div>
+  <div class="row">
+    <label>Row Spacing</label>
+    <input type="range" id="seat-sp" min="0" max="2.2" step="0.05" value="1.0" oninput="onParallaxSlide()">
+    <span id="seat-v">1.00×</span>
+  </div>
+</section>
+
+<section>
   <h2>Connected Panels on WiFi/LAN</h2>
   <div class="panes" id="panes">Listening for panel heartbeats…</div>
 </section>
@@ -574,7 +595,7 @@ const PRESETS = [
 const PLACES = [[null,"Auto Rotate"],["hyderabad","Hyderabad"],["dubai","Dubai"],["mumbai","Mumbai"],["chicago_midway","Chicago"],["las_vegas","Las Vegas"],["dallas","Dallas"],["phoenix","Phoenix"],["denver","Denver"],["himalayas","Himalayas"]];
 const WEATHERS = [[null,"Live Weather"],["clear","Clear"],["fair","Fair"],["scattered","Scattered"],["towering","Towering"],["cirrus","Cirrus"],["hazy","Hazy"],["overcast","Overcast"],["storm","Storm ⚡"]];
 
-let state = { place:null, weather:null, clock:null, alt:null, scale:null, mode:null, gains:{street:null,building:null,far:null,haze:null,glow:null,volume:null}, media:{audio:[],video:null} };
+let state = { place:null, weather:null, clock:null, alt:null, scale:null, yawDeg:null, seatSpread:null, mode:null, gains:{street:null,building:null,far:null,haze:null,glow:null,volume:null}, media:{audio:[],video:null} };
 let mediaLib = [];
 
 function toast(msg) {
@@ -650,8 +671,24 @@ function pushGains() {
   document.getElementById("volume-v").textContent = Math.round(vol*100) + "%";
   state.gains.volume = vol; push("Volume " + Math.round(vol*100) + "%");
 }
+function setParallax(y, s) {
+  state.yawDeg = y; state.seatSpread = s;
+  document.getElementById("yaw-deg").value = y;
+  document.getElementById("seat-sp").value = s;
+  document.getElementById("yaw-v").textContent = y + "°";
+  document.getElementById("seat-v").textContent = s.toFixed(2) + "×";
+  push("Parallax " + y + "° · " + s.toFixed(2) + "×");
+}
+function onParallaxSlide() {
+  const y = parseFloat(document.getElementById("yaw-deg").value);
+  const s = parseFloat(document.getElementById("seat-sp").value);
+  state.yawDeg = y; state.seatSpread = s;
+  document.getElementById("yaw-v").textContent = y + "°";
+  document.getElementById("seat-v").textContent = s.toFixed(2) + "×";
+  clearTimeout(window._pt); window._pt = setTimeout(() => push("Updated 3-window parallax"), 200);
+}
 function resetAll() {
-  state = { place:null, weather:null, clock:null, alt:null, scale:null, mode:null, gains:{street:null,building:null,far:null,haze:null,glow:null,volume:null}, media:{audio:[],video:null} };
+  state = { place:null, weather:null, clock:null, alt:null, scale:null, yawDeg:null, seatSpread:null, mode:null, gains:{street:null,building:null,far:null,haze:null,glow:null,volume:null}, media:{audio:[],video:null} };
   push("Reset to live flight");
 }
 

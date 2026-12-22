@@ -61,8 +61,11 @@ struct Args {
     weather: Option<String>,
     clouds: f64,
     buildings: bool,
-    /// The pane's yaw off the centre, rad (plan.ts paneYaw).
+    /// The pane's yaw off the centre, rad (plan.ts paneYaw), and 3-window parallax tuning.
     yaw: f64,
+    yaw_deg: f64,
+    seat_spread: f64,
+    triptych: bool,
     wall: Option<String>,
     /// The Lights mix (main.ts `mix`): street, building and far lamp groups, and the haze sheet's gain.
     groups: [f64; 3],
@@ -123,6 +126,8 @@ fn args() -> Args {
     let on_wall_mode = get("--wall").is_some() || get("--role").is_some() || num("--serve").is_some();
     let wall_arg = get("--wall").or_else(|| serve.map(|p| format!("http://127.0.0.1:{p}")));
     let standalone_live = !on_wall_mode && get("--clock").is_none() && get("--shot").is_none() && num("--seconds").is_none();
+    let triptych = v.iter().any(|a| a == "--triptych");
+    let yaw_deg = num("--yaw").unwrap_or(if triptych { 8.0 } else { 24.0 });
     Args {
         place: get("--place").unwrap_or_else(|| "hyderabad".into()),
         clock: num("--clock").unwrap_or(12.0),
@@ -140,12 +145,15 @@ fn args() -> Args {
         weather: get("--weather"),
         clouds: num("--clouds").unwrap_or(1.0),
         buildings: num("--buildings") != Some(0.0),
-        // plan.ts ROLE_YAW: the outer two panes look 24° off the centre; ?yaw= sets it exactly.
-        yaw: num("--yaw").unwrap_or(match get("--role").as_deref() {
-            Some("left") => -24.0,
-            Some("right") => 24.0,
-            _ => 0.0,
+        // plan.ts ROLE_YAW: the outer two panes look ±yaw_deg off the centre.
+        yaw: (match get("--role").as_deref() {
+            Some("left") => -yaw_deg.abs(),
+            Some("right") => yaw_deg.abs(),
+            _ => num("--yaw").unwrap_or(0.0),
         }) * flight::RAD,
+        yaw_deg: yaw_deg.abs(),
+        seat_spread: num("--seat-spread").unwrap_or(1.0).clamp(0.0, 2.5),
+        triptych,
         wall: wall_arg.clone(),
         groups: [1.0; 3],
         haze_mix: 0.12,
@@ -186,11 +194,20 @@ impl Args {
     /// always carry a value, so the wall wins where it says something (a wall pane passes none).
     /// Gains replace the mix, never multiply it (main.ts).
     fn with(&self, w: &wall::Wall) -> Args {
+        let yaw_deg = w.yaw_deg.unwrap_or(self.yaw_deg);
+        let yaw = match self.role.as_deref() {
+            Some("left") => -yaw_deg * flight::RAD,
+            Some("right") => yaw_deg * flight::RAD,
+            _ => self.yaw,
+        };
         Args {
             place: w.place.clone().unwrap_or_else(|| self.place.clone()),
             weather: w.weather.clone().or_else(|| self.weather.clone()),
             clock: w.clock.unwrap_or(self.clock),
             alt: w.alt.or(self.alt),
+            yaw,
+            yaw_deg,
+            seat_spread: w.seat_spread.unwrap_or(self.seat_spread).clamp(0.0, 2.5),
             groups: [w.street.unwrap_or(1.0), w.building.unwrap_or(1.0), w.far.unwrap_or(1.0)],
             haze_mix: w.haze.unwrap_or(0.12),
             glow: w.glow.unwrap_or(GLOW),
@@ -280,6 +297,11 @@ struct Scene {
     stars: Vec<stars::Star>,
     haze: (image::RgbaImage, Vec<haze::Vertex>, Vec<u32>),
     yaw: f64,
+    yaw_deg: f64,
+    seat_spread: f64,
+    role_sign: i32,
+    baked_seat_z: f64,
+    triptych: bool,
     groups: [f64; 3],
     haze_mix: f64,
     glow: f64,
@@ -381,23 +403,29 @@ impl Scene {
             (Some("left"), true) | (Some("right"), false) => Some("behind"),
             _ => None,
         };
-        let seat = a
-            .seat
-            .clone()
-            .or(by_role.map(String::from))
-            .unwrap_or_else(|| {
-                let u = flight::hash(slot * 0x9e3779b1u32 as f64 + 7.0);
-                // Under --look aero3 keep aero-3's exact seat_for (including "ahead", where the wing sits
-                // behind the camera). In default aero-rs look on a lone pane, always pick a real wing-view
-                // row ("over" or "behind") so the 737 wing is never hidden behind the window!
-                if a.aero3_look {
-                    wing::seat_for(u).into()
-                } else if u < 0.55 {
-                    "over".into()
-                } else {
-                    "behind".into()
-                }
-            });
+        let seat = if a.triptych {
+            "over".to_string()
+        } else {
+            a.seat
+                .clone()
+                .or(by_role.map(String::from))
+                .unwrap_or_else(|| {
+                    let u = flight::hash(slot * 0x9e3779b1u32 as f64 + 7.0);
+                    if a.aero3_look {
+                        wing::seat_for(u).into()
+                    } else if u < 0.55 {
+                        "over".into()
+                    } else {
+                        "behind".into()
+                    }
+                })
+        };
+        let baked_seat_z = wing::seat_z(&seat);
+        let role_sign = match a.role.as_deref() {
+            Some("left") => -1,
+            Some("right") => 1,
+            _ => 0,
+        };
         let wing = a.wing.then(|| wing::load(&dirs.models.join("wing.glb"), &seat)).flatten();
         match &wing {
             Some((v, _)) => eprintln!("aero-rs: wing, {} seat, {} vertices", seat, v.len()),
@@ -424,6 +452,11 @@ impl Scene {
             stars: stars::build(),
             haze,
             yaw: a.yaw,
+            yaw_deg: a.yaw_deg,
+            seat_spread: a.seat_spread,
+            role_sign,
+            baked_seat_z,
+            triptych: a.triptych,
             groups: a.groups,
             haze_mix: a.haze_mix,
             glow: a.glow,
@@ -578,8 +611,13 @@ impl Scene {
         &self.cards
     }
 
-    /// The camera at a wall second: path.ts pose, aircraft then seat, as main.ts composes them.
+    /// The camera at a wall second for a single pane (`pane`: `None` uses `self.role_sign` & `self.yaw`;
+    /// `Some(-1|0|1)` renders Left / Center / Right in `--triptych` side-by-side mode).
     fn frame(&self, sec: f64, w: u32, h: u32) -> FrameUniform {
+        self.frame_pane(sec, w, h, None)
+    }
+
+    fn frame_pane(&self, sec: f64, w: u32, h: u32, triptych_pane: Option<i32>) -> FrameUniform {
         let aspect = w as f32 / h as f32;
         let fsec = self.flight_sec(sec);
         let p = self.track.pose(fsec);
@@ -591,11 +629,8 @@ impl Scene {
             let floor = self.ground.ground_at(x, z) + 2000.0;
             (self.ground_m + self.alt.unwrap_or(self.track.cruise_m + p.climb_m)).max(floor)
         } else {
-            // Wide bilinear terrain radar envelope: 2.8 km lookahead & 1,850 m peak clearance over
-            // Himalayas so the plane never flies too close to 8,800 m ridges; 800 m over flat cities.
             let (radar_r, min_agl) = if is_mountain { (2_800.0, 1_850.0) } else { (900.0, 800.0) };
             let floor = self.ground.safe_ground_around(x, z, radar_r) + min_agl;
-            // Smooth cosine altitude wander (no 600s `rem_euclid` step wrap discontinuity!).
             let gentle_climb = 280.0 * (2.0 * std::f64::consts::PI * fsec / (2.0 * flight::DWELL_SEC)).sin();
             let auto_agl = if is_mountain {
                 self.track.cruise_m.max(5_400.0) + gentle_climb + m.climb_m * 0.35
@@ -603,34 +638,61 @@ impl Scene {
                 self.track.cruise_m * 0.44 + gentle_climb * 0.5 + m.climb_m * 0.40
             };
             let target_y = (self.ground_m + self.alt.unwrap_or(auto_agl)).max(floor);
-            // Smooth vertical-speed damper so terrain ridges and manual ↑/↓ steps glide seamlessly.
-            let dt = self.last_sec.replace(Some(sec)).map_or(0.0, |prev| (sec - prev).clamp(0.0, 0.25));
+            // Update damper only on the primary/first pane per frame.
+            let dt = if triptych_pane.is_none_or(|idx| idx == -1) {
+                self.last_sec.replace(Some(sec)).map_or(0.0, |prev| (sec - prev).clamp(0.0, 0.25))
+            } else {
+                0.0
+            };
             let y_now = match self.smooth_y.get() {
                 Some(prev_y) if dt > 0.0 => prev_y + (target_y - prev_y) * (1.0 - (-dt * 1.4).exp()),
+                Some(prev_y) if triptych_pane.is_some() => prev_y,
                 _ => target_y,
             };
             self.smooth_y.set(Some(y_now));
             y_now
         };
-        // motion.ts: the air under the airframe, on the wall clock like the path (three panes, one bump).
         let ride = if self.ride { flight::ride_at(self.weather.seed, sec, self.weather.turbulence, y - self.ground_m) } else { flight::Ride { pitch: 0.0, roll: 0.0, heave_m: 0.0 } };
         let y = y + ride.heave_m;
         let level = if self.alt.is_some() { 0.0 } else { m.pitch };
         let aircraft = flight::aircraft(p.heading, p.bank + m.bank, ride.pitch + level, ride.roll);
-        // Past aero-3: lift the passenger's gaze slightly toward the horizon (especially at dusk/night
-        // and over mountains) so 40-45% of the window shows open sky for stars, moon, clouds, and sun.
         let gaze_pitch = if self.aero3_look {
             self.pitch
         } else {
             let lift = (3.4 + 2.6 * self.dark() + if is_mountain { 3.5 } else { 0.0 }) * flight::RAD;
             (self.pitch - lift).max(1.2 * flight::RAD)
         };
-        let q = aircraft * DQuat::from_rotation_y(p.look + self.yaw) * DQuat::from_rotation_x(gaze_pitch);
-        let (fwd, up) = ((q * DVec3::Z).as_vec3(), (q * DVec3::Y).as_vec3());
-        let eye = Vec3::new(x as f32, y as f32, z as f32);
-        // wing.ts: the side of the aircraft the window is on, from the gaze alone (not the pane's yaw).
         let side = if p.look.sin() < 0.0 { -1.0 } else { 1.0 };
-        let wing = wing::mount(DVec3::new(x, y, z), aircraft, side).as_mat4();
+        let (pane_yaw, extra_seat_m) = match triptych_pane {
+            Some(idx) => {
+                let pyaw = idx as f64 * self.yaw_deg * flight::RAD;
+                // Out of a right window (side > 0), the left pane (idx -1) is toward the aircraft nose (+1);
+                // out of a left window (side < 0), the right pane (idx +1) is toward the nose.
+                let nose_row = if side > 0.0 { -idx } else { idx };
+                let target_z = match nose_row {
+                    1 => 1.5 + 7.5 * self.seat_spread,
+                    -1 => 1.5 - 7.0 * self.seat_spread,
+                    _ => 1.5,
+                };
+                (pyaw, target_z - self.baked_seat_z)
+            }
+            None if self.role_sign != 0 && !self.aero3_look => {
+                let nose_row = if side > 0.0 { -self.role_sign } else { self.role_sign };
+                let target_z = match nose_row {
+                    1 => 1.5 + 7.5 * self.seat_spread,
+                    -1 => 1.5 - 7.0 * self.seat_spread,
+                    _ => 1.5,
+                };
+                (self.yaw, target_z - self.baked_seat_z)
+            }
+            None => (self.yaw, 0.0),
+        };
+        let q = aircraft * DQuat::from_rotation_y(p.look + pane_yaw) * DQuat::from_rotation_x(gaze_pitch);
+        let (fwd, up) = ((q * DVec3::Z).as_vec3(), (q * DVec3::Y).as_vec3());
+        // Shift the passenger eye longitudinally along the fuselage nose (`aircraft * +Z`) for true parallax.
+        let eye_world = DVec3::new(x, y, z) + (aircraft * DVec3::Z) * extra_seat_m;
+        let eye = eye_world.as_vec3();
+        let wing = wing::mount_shifted(eye_world, aircraft, side, extra_seat_m).as_mat4();
         let right = up.cross(fwd).normalize();
         let cam_up = fwd.cross(right);
         let vp = proj_reverse_lh(FOV_Y, aspect, 10.0) * view_lh(eye, fwd, up);
@@ -765,6 +827,54 @@ struct Renderer {
     post: Option<Post>,
     bloom: bool,
     scale: f64,
+    /// Optional 3-window side-by-side compositor (`--triptych`).
+    triptych: Option<TriptychGpu>,
+}
+
+struct TriptychGpu {
+    layout: wgpu::BindGroupLayout,
+    sampler: wgpu::Sampler,
+    blit: wgpu::RenderPipeline,
+    pane_view: wgpu::TextureView,
+    bind: wgpu::BindGroup,
+    pane_w: u32,
+    pane_h: u32,
+}
+
+/// Compute `(pane_w, pane_h, pad, gap)` for 3 side-by-side aircraft cabin windows inside `(total_w, total_h)`.
+fn triptych_metrics(total_w: u32, total_h: u32) -> (u32, u32, u32, u32) {
+    let pad = (total_w / 95).clamp(12, 28);
+    let gap = (total_w / 80).clamp(14, 34);
+    let pane_w = ((total_w.saturating_sub(pad * 2 + gap * 2)) / 3).max(64);
+    let pane_h = total_h.saturating_sub(pad * 2).max(64);
+    (pane_w, pane_h, pad, gap)
+}
+
+fn triptych_targets(device: &wgpu::Device, format: wgpu::TextureFormat, layout: &wgpu::BindGroupLayout, sampler: &wgpu::Sampler, pane_w: u32, pane_h: u32) -> (wgpu::TextureView, wgpu::BindGroup) {
+    let view = device
+        .create_texture(&wgpu::TextureDescriptor {
+            label: None,
+            size: wgpu::Extent3d { width: pane_w.max(1), height: pane_h.max(1), depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        })
+        .create_view(&Default::default());
+    let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: None,
+        layout,
+        entries: &[
+            wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&view) },
+            wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&view) },
+            wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&view) },
+            wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::Sampler(sampler) },
+            wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::Sampler(sampler) },
+        ],
+    });
+    (view, bind)
 }
 
 /// The post pass: at night (or when `scale > 1.0`) the 3D scene renders into `scene`, optionally
@@ -1081,31 +1191,47 @@ impl Renderer {
             usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        let (rw, rh) = scaled_size(w, h, scene.scale);
+        let (base_w, base_h) = if scene.triptych {
+            let (pw, ph, _, _) = triptych_metrics(w, h);
+            (pw, ph)
+        } else {
+            (w, h)
+        };
+        let (rw, rh) = scaled_size(base_w, base_h, scene.scale);
         let (color, depth) = targets(&device, format, msaa, rw, rh);
-        let post = (scene.bloom || scene.scale > 1.01).then(|| {
-            // One triangle, no depth, one sample: these draw to plain textures and the output.
-            let pipe = |layout: &wgpu::PipelineLayout, fs: &str, blend: Option<wgpu::BlendState>| {
-                device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                    label: None,
-                    layout: Some(layout),
-                    vertex: wgpu::VertexState { module: &shader, entry_point: Some("sky_vs"), buffers: &[], compilation_options: Default::default() },
-                    fragment: Some(wgpu::FragmentState { module: &shader, entry_point: Some(fs), targets: &[Some(wgpu::ColorTargetState { format, blend, write_mask: wgpu::ColorWrites::ALL })], compilation_options: Default::default() }),
-                    primitive: Default::default(),
-                    depth_stencil: None,
-                    multisample: Default::default(),
-                    multiview_mask: None,
-                    cache: None,
-                })
-            };
-            Post {
-                bright: pipe(&ground_layout, "bright_fs", None),
-                blur_h: pipe(&ground_layout, "blur_h_fs", None),
-                blur_v: pipe(&ground_layout, "blur_v_fs", None),
-                compose: pipe(&ground_layout, "compose_fs", None),
-                blit: pipe(&ground_layout, "blit_fs", None),
-                cabin: pipe(&sky_layout, "cabin_fs", Some(wgpu::BlendState::ALPHA_BLENDING)),
-                t: post_targets(&device, format, &patch_layout, &sampler, rw, rh),
+        // Helper for full-screen post/blit pipelines (no depth, 1 sample).
+        let fs_pipe = |layout: &wgpu::PipelineLayout, fs: &str, blend: Option<wgpu::BlendState>| {
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: None,
+                layout: Some(layout),
+                vertex: wgpu::VertexState { module: &shader, entry_point: Some("sky_vs"), buffers: &[], compilation_options: Default::default() },
+                fragment: Some(wgpu::FragmentState { module: &shader, entry_point: Some(fs), targets: &[Some(wgpu::ColorTargetState { format, blend, write_mask: wgpu::ColorWrites::ALL })], compilation_options: Default::default() }),
+                primitive: Default::default(),
+                depth_stencil: None,
+                multisample: Default::default(),
+                multiview_mask: None,
+                cache: None,
+            })
+        };
+        let post = (scene.bloom || scene.scale > 1.01).then(|| Post {
+            bright: fs_pipe(&ground_layout, "bright_fs", None),
+            blur_h: fs_pipe(&ground_layout, "blur_h_fs", None),
+            blur_v: fs_pipe(&ground_layout, "blur_v_fs", None),
+            compose: fs_pipe(&ground_layout, "compose_fs", None),
+            blit: fs_pipe(&ground_layout, "blit_fs", None),
+            cabin: fs_pipe(&sky_layout, "cabin_fs", Some(wgpu::BlendState::ALPHA_BLENDING)),
+            t: post_targets(&device, format, &patch_layout, &sampler, rw, rh),
+            layout: patch_layout.clone(),
+            sampler: sampler.clone(),
+        });
+        let triptych = scene.triptych.then(|| {
+            let (pane_view, bind) = triptych_targets(&device, format, &patch_layout, &sampler, base_w, base_h);
+            TriptychGpu {
+                blit: fs_pipe(&ground_layout, "blit_fs", None),
+                pane_view,
+                bind,
+                pane_w: base_w,
+                pane_h: base_h,
                 layout: patch_layout.clone(),
                 sampler: sampler.clone(),
             }
@@ -1248,14 +1374,70 @@ impl Renderer {
         });
         // The cabin: the blind and the tap clock, one triangle over everything, drawn only while either shows.
         let cabin = pipeline(&lamp_pl, "sky_vs", "cabin_fs", &[], false, wgpu::CompareFunction::Always, Some(wgpu::BlendState::ALPHA_BLENDING), tri);
-        Renderer { device, queue, format, msaa, uniform, frame_bind, sky, ground, patches, cloud, cloud_bind, building, city, lamp, lamps, star, stars, tree, trees, haze_pipe, haze, cabin, wing_pipe, wing, cards, color, depth, post, bloom: scene.bloom, scale: scene.scale, close_bind }
+        Renderer { device, queue, format, msaa, uniform, frame_bind, sky, ground, patches, cloud, cloud_bind, building, city, lamp, lamps, star, stars, tree, trees, haze_pipe, haze, cabin, wing_pipe, wing, cards, color, depth, post, bloom: scene.bloom, scale: scene.scale, close_bind, triptych }
     }
 
     fn resize(&mut self, w: u32, h: u32) {
-        let (rw, rh) = scaled_size(w, h, self.scale);
+        let (base_w, base_h) = if let Some(t) = self.triptych.as_mut() {
+            let (pw, ph, _, _) = triptych_metrics(w, h);
+            (t.pane_view, t.bind) = triptych_targets(&self.device, self.format, &t.layout, &t.sampler, pw, ph);
+            (t.pane_w, t.pane_h) = (pw, ph);
+            (pw, ph)
+        } else {
+            (w, h)
+        };
+        let (rw, rh) = scaled_size(base_w, base_h, self.scale);
         (self.color, self.depth) = targets(&self.device, self.format, self.msaa, rw, rh);
         if let Some(p) = self.post.as_mut() {
             p.t = post_targets(&self.device, self.format, &p.layout, &p.sampler, rw, rh);
+        }
+    }
+
+    fn pane_dims(&self, total_w: u32, total_h: u32) -> (u32, u32) {
+        self.triptych.as_ref().map_or((total_w, total_h), |t| (t.pane_w, t.pane_h))
+    }
+
+    /// Render all 3 cabin windows (`Left | Center | Right`) side-by-side onto `out` separated by dark cabin mullions.
+    fn draw_triptych(&self, out: &wgpu::TextureView, total_w: u32, total_h: u32, frames: &[FrameUniform; 3], cards: &[clouds::Card], allow_bloom: bool) {
+        let Some(t) = self.triptych.as_ref() else { return };
+        let (pw, ph, pad, gap) = triptych_metrics(total_w, total_h);
+        // Clear the cabin bulkhead background once.
+        {
+            let mut enc = self.device.create_command_encoder(&Default::default());
+            let _pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: None,
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: out,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color { r: 0.004, g: 0.005, b: 0.008, a: 1.0 }), store: wgpu::StoreOp::Store },
+                })],
+                ..Default::default()
+            });
+            drop(_pass);
+            self.queue.submit([enc.finish()]);
+        }
+        for (idx, frame) in frames.iter().enumerate() {
+            self.draw(&t.pane_view, frame, cards, allow_bloom);
+            let mut enc = self.device.create_command_encoder(&Default::default());
+            let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: None,
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: out,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
+                })],
+                ..Default::default()
+            });
+            let x = pad + (idx as u32) * (pw + gap);
+            pass.set_viewport(x as f32, pad as f32, pw as f32, ph as f32, 0.0, 1.0);
+            pass.set_bind_group(0, &self.frame_bind, &[]);
+            pass.set_bind_group(1, &t.bind, &[]);
+            pass.set_pipeline(&t.blit);
+            pass.draw(0..3, 0..1);
+            drop(pass);
+            self.queue.submit([enc.finish()]);
         }
     }
 
@@ -1425,7 +1607,7 @@ fn shot(a: &Args, path: &str) {
     let mut scene = Scene::load(a);
     let inst = instance(None);
     let (_adapter, device, queue) = pollster::block_on(adapter_device(&inst, None));
-    let (w, h) = (2560u32, 1080u32);
+    let (w, h) = if a.triptych { (3200u32, 960u32) } else { (2560u32, 1080u32) };
     let format = wgpu::TextureFormat::Rgba8UnormSrgb;
     let r = Renderer::new(device, queue, format, a.msaa, &scene, w, h);
     let out = r.device.create_texture(&wgpu::TextureDescriptor {
@@ -1440,22 +1622,33 @@ fn shot(a: &Args, path: &str) {
     });
     // AERO_SHOT_STRIKE=1: the shot is taken at the storm's next strike, for checking the flash.
     let sec = if std::env::var("AERO_SHOT_STRIKE").is_ok() { (0..40_000).map(|i| a.sec + i as f64 * 0.02).find(|&t| scene.bolt(t).is_some_and(|b| b.0 > 0.9)).unwrap_or(a.sec) } else { a.sec };
-    let mut f = scene.frame(sec, w, h);
-    // AERO_SHOT_UI=blind,clock: the cabin overlay in a shot (the blind's fall, the clock up), for checking it.
-    if let Some(v) = std::env::var("AERO_SHOT_UI").ok().and_then(|v| v.split(',').map(|x| x.parse::<f32>().ok()).collect::<Option<Vec<_>>>()).filter(|v| v.len() == 2) {
-        f.ui = [v[0], f.ui[1], v[1], f.ui[3]];
+    let (pw, ph) = r.pane_dims(w, h);
+    let decorate = |mut f: FrameUniform, show_qr: bool| {
+        if let Some(v) = std::env::var("AERO_SHOT_UI").ok().and_then(|v| v.split(',').map(|x| x.parse::<f32>().ok()).collect::<Option<Vec<_>>>()).filter(|v| v.len() == 2) {
+            f.ui = [v[0], f.ui[1], v[1], f.ui[3]];
+        }
+        if let Ok(from) = std::env::var("AERO_SHOT_FROM") {
+            f.origin = flight::label(&from);
+        }
+        if show_qr
+            && let Ok(url) = std::env::var("AERO_SHOT_QR")
+            && let Some(q) = qr::encode_uniform(&url, true)
+        {
+            f.qr = q;
+        }
+        f
+    };
+    if a.triptych {
+        let f_l = decorate(scene.frame_pane(sec, pw, ph, Some(-1)), false);
+        let f_c = decorate(scene.frame_pane(sec, pw, ph, Some(0)), false);
+        let f_r = decorate(scene.frame_pane(sec, pw, ph, Some(1)), true);
+        let cards = scene.cards(sec, f_c.eye);
+        r.draw_triptych(&out.create_view(&Default::default()), w, h, &[f_l, f_c, f_r], cards, true);
+    } else {
+        let f = decorate(scene.frame(sec, w, h), true);
+        let cards = scene.cards(sec, f.eye);
+        r.draw(&out.create_view(&Default::default()), &f, cards, true);
     }
-    // AERO_SHOT_FROM=<place>: the blind as it reads mid-change, leaving that place for this one.
-    if let Ok(from) = std::env::var("AERO_SHOT_FROM") {
-        f.origin = flight::label(&from);
-    }
-    // AERO_SHOT_QR=<url>: render the on-glass QR card in a shot for verification.
-    if let Ok(url) = std::env::var("AERO_SHOT_QR")
-        && let Some(q) = qr::encode_uniform(&url, true)
-    {
-        f.qr = q;
-    }
-    r.draw(&out.create_view(&Default::default()), &f, scene.cards(sec, f.eye), true);
     let buf = r.device.create_buffer(&wgpu::BufferDescriptor { label: None, size: (w * h * 4) as u64, usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ, mapped_at_creation: false });
     let mut enc = r.device.create_command_encoder(&Default::default());
     // 2560 × 4 bytes is a multiple of 256, so rows need no padding.
@@ -1861,7 +2054,13 @@ impl ApplicationHandler for App {
         if self.window.is_some() {
             return;
         }
-        let mut attrs = Window::default_attributes().with_title("aero-rs");
+        let mut attrs = if self.args.triptych {
+            Window::default_attributes()
+                .with_title("aero-rs · 3-Window Cabin Wall (Left | Center | Right) — [ , / . ] Yaw · [ [ / ] ] Row Spacing")
+                .with_inner_size(winit::dpi::LogicalSize::new(1720.0, 560.0))
+        } else {
+            Window::default_attributes().with_title("aero-rs")
+        };
         if !self.args.windowed {
             // The Pi's X has no window manager (aero-xserver.service: xinit, sleep infinity), so
             // fullscreen is not honoured there: size the window to the monitor ourselves.
@@ -1990,6 +2189,48 @@ impl ApplicationHandler for App {
                             eprintln!("aero-rs: speed {:.2}x", s.speed);
                         }
                     }
+                    "," | "<" => {
+                        if let Some(s) = self.scene.as_mut() {
+                            s.yaw_deg = (s.yaw_deg - 2.0).clamp(0.0, 36.0);
+                            self.args.yaw_deg = s.yaw_deg;
+                            eprintln!("aero-rs: 3-window outer yaw {:.0}°", s.yaw_deg);
+                        }
+                    }
+                    "." | ">" => {
+                        if let Some(s) = self.scene.as_mut() {
+                            s.yaw_deg = (s.yaw_deg + 2.0).clamp(0.0, 36.0);
+                            self.args.yaw_deg = s.yaw_deg;
+                            eprintln!("aero-rs: 3-window outer yaw {:.0}°", s.yaw_deg);
+                        }
+                    }
+                    "[" | "{" => {
+                        if let Some(s) = self.scene.as_mut() {
+                            s.seat_spread = (s.seat_spread - 0.15).clamp(0.0, 2.4);
+                            self.args.seat_spread = s.seat_spread;
+                            eprintln!("aero-rs: 3-window row spacing {:.2}x", s.seat_spread);
+                        }
+                    }
+                    "]" | "}" => {
+                        if let Some(s) = self.scene.as_mut() {
+                            s.seat_spread = (s.seat_spread + 0.15).clamp(0.0, 2.4);
+                            self.args.seat_spread = s.seat_spread;
+                            eprintln!("aero-rs: 3-window row spacing {:.2}x", s.seat_spread);
+                        }
+                    }
+                    "0" => {
+                        if let Some(s) = self.scene.as_mut() {
+                            (s.yaw_deg, s.seat_spread) = (0.0, 1.15);
+                            (self.args.yaw_deg, self.args.seat_spread) = (0.0, 1.15);
+                            eprintln!("aero-rs: parallax -> Parallel Fuselage (0° yaw, 1.15x row spread)");
+                        }
+                    }
+                    "9" => {
+                        if let Some(s) = self.scene.as_mut() {
+                            (s.yaw_deg, s.seat_spread) = (24.0, 1.0);
+                            (self.args.yaw_deg, self.args.seat_spread) = (24.0, 1.0);
+                            eprintln!("aero-rs: parallax -> Wide Panorama (24° yaw, 1.00x row spread)");
+                        }
+                    }
                     "1" => self.depart_preset("City Lights", "hyderabad", "scattered", 21.5, 1800.0),
                     "2" => self.depart_preset("Golden Hour", "dubai", "fair", 17.65, 1600.0),
                     "3" => self.depart_preset("Monsoon Storm", "mumbai", "storm", 15.5, 2200.0),
@@ -2057,26 +2298,43 @@ impl ApplicationHandler for App {
                     scene.day_ms = real_sec * 1000.0 - (next_clock - scene.lon_deg / 15.0) * 3_600_000.0 + 43_200_000.0;
                     scene.set_clock(next_clock);
                 }
-                let mut f = scene.frame(sec, cfg.width, cfg.height);
-                f.ui = [ui[0], ui[1], ui[2], f.ui[3]];
-                if let Some(mut q) = self.qr_bits
-                    && self.qr_until.is_some_and(|u| Instant::now() < u)
+                let (pw, ph) = r.pane_dims(cfg.width, cfg.height);
+                let allow_bloom = self.args.aero3_look || self.thermal.allow_bloom();
+                let allow_haze = self.args.aero3_look || self.thermal.allow_haze();
+                if !self.args.aero3_look
+                    && let Some((lvl, temp)) = self.thermal.poll()
                 {
-                    q[7][1] = 1;
-                    f.qr = q;
+                    eprintln!("aero-rs: thermal {lvl:?} ({temp:.1}°C) — bloom={} haze={}", self.thermal.allow_bloom(), self.thermal.allow_haze());
                 }
-                if let Some(p) = self.next_place.as_ref().filter(|p| **p != scene.place) {
-                    (f.origin, f.label) = (f.label, flight::label(p));
-                }
-                if !self.args.aero3_look {
-                    if let Some((lvl, temp)) = self.thermal.poll() {
-                        eprintln!("aero-rs: thermal {lvl:?} ({temp:.1}°C) — bloom={} haze={}", self.thermal.allow_bloom(), self.thermal.allow_haze());
+                let apply_overlays = |mut f: FrameUniform, show_qr: bool| {
+                    f.ui = [ui[0], ui[1], ui[2], f.ui[3]];
+                    if show_qr
+                        && let Some(mut q) = self.qr_bits
+                        && self.qr_until.is_some_and(|u| Instant::now() < u)
+                    {
+                        q[7][1] = 1;
+                        f.qr = q;
                     }
-                    if !self.thermal.allow_haze() {
+                    if let Some(p) = self.next_place.as_ref().filter(|p| **p != scene.place) {
+                        (f.origin, f.label) = (f.label, flight::label(p));
+                    }
+                    if !allow_haze {
                         f.sky[3] = 0.0;
                     }
+                    f
+                };
+                let out_view = frame.texture.create_view(&Default::default());
+                if self.args.triptych {
+                    let f_l = apply_overlays(scene.frame_pane(sec, pw, ph, Some(-1)), false);
+                    let f_c = apply_overlays(scene.frame_pane(sec, pw, ph, Some(0)), false);
+                    let f_r = apply_overlays(scene.frame_pane(sec, pw, ph, Some(1)), true);
+                    let cards = scene.cards(sec, f_c.eye);
+                    r.draw_triptych(&out_view, cfg.width, cfg.height, &[f_l, f_c, f_r], cards, allow_bloom);
+                } else {
+                    let f = apply_overlays(scene.frame(sec, pw, ph), true);
+                    let cards = scene.cards(sec, f.eye);
+                    r.draw(&out_view, &f, cards, allow_bloom);
                 }
-                r.draw(&frame.texture.create_view(&Default::default()), &f, scene.cards(sec, f.eye), self.args.aero3_look || self.thermal.allow_bloom());
                 let cpu_ms = cpu.elapsed().as_secs_f64() * 1000.0;
                 window.pre_present_notify();
                 r.queue.present(frame);

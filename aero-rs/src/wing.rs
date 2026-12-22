@@ -38,14 +38,19 @@ pub fn seat_for(u: f64) -> &'static str {
     }
 }
 
-/// The root's transform (wing.ts): turned so the span runs out of the window, scaled, and placed so
-/// the seat's eye point lands on the mount's origin. Baked into the mesh.
-fn root(seat: &str) -> DMat4 {
-    let z = match seat {
+/// Fuselage longitudinal seat coordinate (model metres) baked by `root(seat)`.
+pub fn seat_z(seat: &str) -> f64 {
+    match seat {
         "over" => 1.5,
         "ahead" => 9.0,
         _ => -5.5,
-    };
+    }
+}
+
+/// The root's transform (wing.ts): turned so the span runs out of the window, scaled, and placed so
+/// the seat's eye point lands on the mount's origin. Baked into the mesh.
+fn root(seat: &str) -> DMat4 {
+    let z = seat_z(seat);
     DMat4::from_scale_rotation_translation(DVec3::splat(SCALE), DQuat::from_rotation_y(-FRAC_PI_2), DVec3::new(z * SCALE, -EYE_Y * SCALE, -EYE_X * SCALE))
 }
 
@@ -53,6 +58,12 @@ fn root(seat: &str) -> DMat4 {
 /// the left. `side` +1 a right window, -1 a left.
 pub fn mount(eye: DVec3, aircraft: DQuat, side: f64) -> DMat4 {
     DMat4::from_scale_rotation_translation(DVec3::new(side, 1.0, 1.0), aircraft * DQuat::from_rotation_y(side * FRAC_PI_2), eye)
+}
+
+/// Same as `mount`, shifted longitudinally along the fuselage by `extra_seat_m` (positive = seat closer to nose)
+/// so 3-window triptych & `/admin` parallax sliders adjust row spacing smoothly at 120 fps with one GPU mesh.
+pub fn mount_shifted(eye: DVec3, aircraft: DQuat, side: f64, extra_seat_m: f64) -> DMat4 {
+    mount(eye, aircraft, side) * DMat4::from_translation(DVec3::new(extra_seat_m * SCALE, 0.0, 0.0))
 }
 
 /// The tip lamps' colours: nav (rgb, display values) and the strobe (w 0 or 1) at wall second `sec`.
