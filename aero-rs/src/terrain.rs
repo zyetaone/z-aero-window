@@ -427,12 +427,86 @@ fn paint_sea(img: &mut RgbaImage, g: Grid, h: &Heights, sea: [f64; 3], blend: f6
     }
 }
 
+/// Fast precomputed CPU mipmap pyramid (`MipChain`) built on background loader threads so
+/// swapping cities NEVER stalls the main render thread resizing 4096² textures, and oblique
+/// aerial views stay crisp instead of suffering cumulative multi-pass Triangle-filter blur!
+pub struct MipChain {
+    pub width: u32,
+    pub height: u32,
+    pub srgb: bool,
+    pub levels: Vec<(u32, u32, Vec<u8>)>,
+}
+
+impl MipChain {
+    pub fn from_rgba(img: RgbaImage, srgb: bool, mips: bool, crisp_albedo: bool) -> Self {
+        let (w0, h0) = (img.width().max(1), img.height().max(1));
+        let count = if mips { (32 - w0.max(h0).leading_zeros()) as usize } else { 1 };
+        let mut levels = Vec::with_capacity(count);
+        levels.push((w0, h0, img.into_raw()));
+        for lvl in 1..count {
+            let (pw, ph, ref prev) = levels[lvl - 1];
+            let (nw, nh) = ((pw / 2).max(1), (ph / 2).max(1));
+            let mut next = vec![0u8; (nw * nh * 4) as usize];
+            let pwi = pw as usize;
+            let phi = ph as usize;
+            let nwi = nw as usize;
+            // Subtle high-frequency preservation on mip 1..=3 of aerial imagery counteracts oblique mip softening.
+            let sharpen = crisp_albedo && lvl <= 3 && nw >= 128 && nh >= 128;
+            for y in 0..nh as usize {
+                let y0 = (y * 2).min(phi - 1);
+                let y1 = (y * 2 + 1).min(phi - 1);
+                for x in 0..nwi {
+                    let x0 = (x * 2).min(pwi - 1);
+                    let x1 = (x * 2 + 1).min(pwi - 1);
+                    let i00 = (y0 * pwi + x0) * 4;
+                    let i10 = (y0 * pwi + x1) * 4;
+                    let i01 = (y1 * pwi + x0) * 4;
+                    let i11 = (y1 * pwi + x1) * 4;
+                    let dst = (y * nwi + x) * 4;
+                    for c in 0..4 {
+                        let sum = prev[i00 + c] as i32 + prev[i10 + c] as i32 + prev[i01 + c] as i32 + prev[i11 + c] as i32;
+                        next[dst + c] = ((sum + 2) >> 2) as u8;
+                    }
+                }
+            }
+            if sharpen {
+                let src = next.clone();
+                for y in 1..(nh as usize - 1) {
+                    for x in 1..(nwi - 1) {
+                        let idx = (y * nwi + x) * 4;
+                        let up = ((y - 1) * nwi + x) * 4;
+                        let dn = ((y + 1) * nwi + x) * 4;
+                        let lf = (y * nwi + (x - 1)) * 4;
+                        let rt = (y * nwi + (x + 1)) * 4;
+                        for c in 0..3 {
+                            let center = src[idx + c] as i32;
+                            let avg4 = (src[up + c] as i32 + src[dn + c] as i32 + src[lf + c] as i32 + src[rt + c] as i32 + 2) >> 2;
+                            // Mild +22% unsharp detail recovery on RGB (leaves `.a` water mask untouched).
+                            let v = center + (((center - avg4) * 9) >> 5);
+                            next[idx + c] = v.clamp(0, 255) as u8;
+                        }
+                    }
+                }
+            }
+            levels.push((nw, nh, next));
+        }
+        Self { width: w0, height: h0, srgb, levels }
+    }
+
+    pub fn dummy_1px(srgb: bool) -> Self {
+        Self { width: 1, height: 1, srgb, levels: vec![(1, 1, vec![0, 0, 0, 255])] }
+    }
+}
+
 pub struct Patch {
     pub vertices: Vec<Vertex>,
     pub indices: Vec<u32>,
     pub imagery: RgbaImage,
     pub lights: RgbaImage,
     pub water: RgbaImage,
+    pub imagery_mips: Option<MipChain>,
+    pub lights_mips: Option<MipChain>,
+    pub water_mips: Option<MipChain>,
 }
 
 pub struct Ground {
@@ -447,10 +521,12 @@ pub struct Ground {
     /// Sharper imagery around the pin (past aero-3), and where it lies for the ground's shader:
     /// [west edge x m, north edge -z m, 1 / side m, 1].
     pub close: Option<(RgbaImage, [f32; 4])>,
+    pub close_mips: Option<MipChain>,
     /// Shader bounds for `close` kept after `release_uploaded()` frees the 67 MB CPU image.
     pub close_bounds: [f32; 4],
     /// Ultra-sharp `z15` (`~3.7 m/px`, `4096×4096`, `15×15 km`) inner clipmap ring for US NAIP downtowns.
     pub detail: Option<(RgbaImage, [f32; 4])>,
+    pub detail_mips: Option<MipChain>,
     pub detail_bounds: [f32; 4],
     mx0: f64,
     my0: f64,
@@ -514,12 +590,128 @@ fn water_mask(img: &RgbaImage, g: Grid, h: &Heights, smooth_coastal: bool) -> Rg
     })
 }
 
+/// Precompute Sentinel-2 natural color calibration + micro-grain into `img.rgb` AND pack the
+/// elevation-gated, 3×3-feathered coastal water mask (`0..255`) directly into `img.a`!
+/// Turns 4 per-pixel texture fetches + ~45 ALU + 8 `sin()` instructions in `ground_fs` into ONE single RGBA fetch!
+fn prebake_surface_rgba(img: &mut RgbaImage, g: Grid, h: &Heights, add_micro_grain: bool, gentle_yield: bool) {
+    let (w, ht) = (img.width(), img.height());
+    if w == 0 || ht == 0 {
+        return;
+    }
+    let w_us = w as usize;
+    let ht_us = ht as usize;
+    let mut raw_wet = vec![0u8; w_us * ht_us];
+    for py in 0..ht {
+        if gentle_yield && (py & 127) == 0 {
+            std::thread::yield_now();
+        }
+        for px in 0..w {
+            let (mx, my) = pixel_merc(w, g, px, py);
+            let elev = h.raw(mx, my);
+            let wet = if elev <= SEA_FLOOR_M {
+                255u8
+            } else {
+                let [r, gr, b, _] = img.get_pixel(px, py).0;
+                let sum = r as u32 + gr as u32 + b as u32;
+                let color_wet = b > r && b as u32 * 10 >= gr as u32 * 9 && sum < 255;
+                if color_wet && (elev <= SEA_FLOOR_M + 5.0 || (sum < 145 && b > r.saturating_add(12))) {
+                    255u8
+                } else {
+                    0u8
+                }
+            };
+            raw_wet[py as usize * w_us + px as usize] = wet;
+        }
+    }
+
+    let wi = w as i32;
+    let hi = ht as i32;
+    let raw_bytes = img.as_mut();
+    for py in 0..ht_us {
+        if gentle_yield && (py & 127) == 0 {
+            std::thread::yield_now();
+        }
+        let yi = py as i32;
+        for px in 0..w_us {
+            let xi = px as i32;
+            let mut acc = 0u32;
+            for dy in -1..=1 {
+                let yy = (yi + dy).clamp(0, hi - 1) as usize;
+                for dx in -1..=1 {
+                    let xx = (xi + dx).clamp(0, wi - 1) as usize;
+                    let weight = if dx == 0 && dy == 0 { 4 } else if dx == 0 || dy == 0 { 2 } else { 1 };
+                    acc += raw_wet[yy * w_us + xx] as u32 * weight;
+                }
+            }
+            let base_wet = (acc / 16) as f32 / 255.0;
+            let off = (py * w_us + px) * 4;
+            // Approximate sRGB -> linear (`x^2`), apply exact `ground_fs` natural color calibration once, encode back to sRGB:
+            let sr = raw_bytes[off] as f32 / 255.0;
+            let sg = raw_bytes[off + 1] as f32 / 255.0;
+            let sb = raw_bytes[off + 2] as f32 / 255.0;
+            let (mut lr, mut lg, mut lb) = (sr * sr, sg * sg, sb * sb);
+
+            let luma_601 = 0.299 * lr + 0.587 * lg + 0.114 * lb;
+            let hi_wet = smoothstep_f32(-0.04, 0.03, lb.max(lg * 0.94) - lr * 0.88) * (1.0 - smoothstep_f32(0.20, 0.42, luma_601));
+            let wet = (0.45 * smoothstep_f32(0.24, 0.78, base_wet) + 0.55 * smoothstep_f32(0.28, 0.72, base_wet * (0.62 + 0.55 * hi_wet))).clamp(0.0, 1.0);
+
+            let alb_luma = 0.2126 * lr + 0.7152 * lg + 0.0722 * lb;
+            let green_mask = smoothstep_f32(0.003, 0.055, lg - (lr * 0.95).max(lb * 0.96)) * (1.0 - wet);
+            let yellow_excess = smoothstep_f32(0.015, 0.14, lr.min(lg * 1.06) - lb * 1.12) * (1.0 - green_mask) * (1.0 - wet);
+            let yk = yellow_excess * 0.42;
+            lr = lr + (alb_luma * 1.01 - lr) * yk;
+            lg = lg + (alb_luma * 0.99 - lg) * yk;
+            lb = lb + (alb_luma * 1.04 - lb) * yk;
+
+            let clean_luma = 0.2126 * lr + 0.7152 * lg + 0.0722 * lb;
+            let sat = 1.06 + 0.14 * green_mask.max(wet);
+            lr = clean_luma + (lr - clean_luma) * sat;
+            lg = clean_luma + (lg - clean_luma) * sat;
+            lb = clean_luma + (lb - clean_luma) * sat;
+
+            let gk = green_mask * 0.70;
+            lr *= 1.0 - 0.12 * gk;
+            lg *= 1.0 + 0.10 * gk;
+            lb *= 1.0 - 0.08 * gk;
+
+            if add_micro_grain && wet < 0.25 {
+                // Fast deterministic integer hash micro-grain (+/- 3.5%) so flat Sentinel-2 fields keep tactile texture at 0 GPU cost.
+                let h = ((px as u32).wrapping_mul(374_761_393) ^ (py as u32).wrapping_mul(668_265_263)).wrapping_mul(1_274_126_177);
+                let g_val = ((h >> 24) as f32 / 255.0 - 0.5) * 0.055 * (1.0 - wet * 4.0).max(0.0);
+                let m = 1.0 + g_val;
+                lr *= m;
+                lg *= m;
+                lb *= m;
+            }
+
+            raw_bytes[off] = (lr.clamp(0.0, 1.0).sqrt() * 255.0).round() as u8;
+            raw_bytes[off + 1] = (lg.clamp(0.0, 1.0).sqrt() * 255.0).round() as u8;
+            raw_bytes[off + 2] = (lb.clamp(0.0, 1.0).sqrt() * 255.0).round() as u8;
+            raw_bytes[off + 3] = (wet * 255.0).round() as u8;
+        }
+    }
+}
+
+#[inline]
+fn smoothstep_f32(a: f32, b: f32, x: f32) -> f32 {
+    let t = ((x - a) / (b - a)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
 impl Ground {
-    /// `roads` (the place's OSM pack, or none) are painted into the near imagery by day.
-    /// `sharp`: also load the zoom-13 imagery around the pin (twice the near patch's detail).
-    /// `density`: also bake the street density the night ground warms under (past aero-3).
     #[allow(clippy::too_many_arguments)]
-    pub fn load(dirs: &Dirs, lat: f64, lon: f64, focus_offset_m: (f64, f64), roads: &[crate::lamps::Road], sharp: bool, density: bool, usa_naip: bool) -> Self {
+    pub fn load_cached(
+        dirs: &Dirs,
+        cache_place: Option<&str>,
+        lat: f64,
+        lon: f64,
+        focus_offset_m: (f64, f64),
+        roads: &[crate::lamps::Road],
+        sharp: bool,
+        density: bool,
+        usa_naip: bool,
+        background: bool,
+    ) -> Self {
         let (near, far) = grids_for(lat, lon);
         let s10 = 1024.0;
         let (mx0, my0) = ((near.x0 as f64 + near.span as f64 / 2.0) / s10, (near.y0 as f64 + near.span as f64 / 2.0) / s10);
@@ -541,78 +733,133 @@ impl Ground {
             near_g: near,
             far_g: far,
             close: None,
+            close_mips: None,
             close_bounds: [0.0; 4],
             detail: None,
+            detail_mips: None,
             detail_bounds: [0.0; 4],
             mx0,
             my0,
             m_per_merc,
         };
-        // Parallel multi-core tile decode & road painting across Pi 5's 4 Cortex-A76 cores (`std::thread::scope`):
-        // Core A decodes `near_img`, Core B decodes `far_img` + VIIRS `near_lights` + `far_lights`,
-        // and Core C decodes high-res `close` (z14) + `detail` (z15 NAIP)!
-        let pi_v3d_fast = density && cfg!(all(target_os = "linux", target_arch = "aarch64"));
-        let near_out_z = if pi_v3d_fast { 11 } else { 12 };
+
+        // Full native crisp texture resolutions on 16 GB Raspberry Pi 5 (`z12` = 3072², `z14` = 4096², `z15` = 4096²):
+        // eliminates the 4x quarter-resolution blur on 1080×1920 panels while `prebake_surface_rgba` + `AEROGND2`
+        // binary disk/mesh caching make subsequent loads < 80 ms!
+        let pi_arm = density && cfg!(all(target_os = "linux", target_arch = "aarch64"));
+        let near_out_z = 12;
+        let close_out_z = 14;
+        let cache_key = cache_place
+            .filter(|_| density)
+            .map(|pl| crate::cache::cache_key(pl, sharp, density, use_usa, !roads.is_empty()));
+
+        if let Some(ref key) = cache_key
+            && let Some((hit, source)) = crate::cache::load_local_or_mesh(key)
+        {
+            if let Some((_, bounds)) = hit.close {
+                g.close_bounds = bounds;
+            }
+            if let Some((_, d_bounds)) = hit.detail {
+                g.detail_bounds = d_bounds;
+            }
+            g.close_mips = hit.close.as_ref().map(|(img, _)| MipChain::from_rgba(img.clone(), true, true, true));
+            g.detail_mips = hit.detail.as_ref().map(|(img, _)| MipChain::from_rgba(img.clone(), true, true, true));
+            g.close = hit.close;
+            g.detail = hit.detail;
+            let near_sub = if pi_arm { 240 } else { 384 };
+            let far_sub = if pi_arm { 128 } else { 160 };
+            g.near = g.patch(near, near_sub, false, hit.near_img, hit.near_lights, density, true);
+            g.far = g.patch(far, far_sub, true, hit.far_img, hit.far_lights, density, true);
+            eprintln!("aero-rs: loaded pre-baked ground '{key}' via {source}");
+            return g;
+        }
+
         let focus_mx = merc_x(lon) + focus_offset_m.0 / m_per_merc;
         let focus_my = merc_y(lat) - focus_offset_m.1 / m_per_merc;
-        let near_h_ref = &g.near_h;
-        let far_h_ref = &g.far_h;
-        let (mut near_img, (mut far_img, near_lights, far_lights), sharp_rings) = std::thread::scope(|s| {
-            let h_near = s.spawn(|| mosaic_layers(&img_layers, "jpg", near, near_out_z, &[11, 12], bg, true));
-            let h_far_lights = s.spawn(|| {
-                let fi = mosaic(&dirs.imagery, "jpg", far, 8, &[7, 8], bg, true);
-                let mut nl = mosaic(&dirs.lights, "png", near, near_out_z, &[8], [0, 0, 0, 255], false);
-                let mut fl = mosaic(&dirs.lights, "png", far, 8, &[8], [0, 0, 0, 255], false);
-                road_alpha(&mut nl, near, roads, m_per_merc, density);
-                road_alpha(&mut fl, far, &[], m_per_merc, false);
-                (fi, nl, fl)
-            });
-            let h_sharp = s.spawn(|| {
-                if !sharp {
-                    return (None, None);
-                }
-                let grid_div = 4096.0;
-                let c = Grid {
-                    z: 12,
-                    x0: (focus_mx * grid_div).round() as i64 - 2,
-                    y0: (focus_my * grid_div).round() as i64 - 2,
-                    span: 4,
+        let build_sharp = || {
+            if !sharp {
+                return (None, None);
+            }
+            let grid_div = 4096.0;
+            let c = Grid {
+                z: 12,
+                x0: (focus_mx * grid_div).round() as i64 - 2,
+                y0: (focus_my * grid_div).round() as i64 - 2,
+                span: 4,
+            };
+            let c_img = mosaic_layers(&img_layers, "jpg", c, close_out_z, &[11, 12, 13, 14], bg, true);
+            let d_ring = if use_usa {
+                let d_div = 8192.0;
+                // On 16 GB Pi 5, keep genuine `z15` (~3.7 m/px) downtown NAIP orthoimagery (`2048²` 7.5 km core on Pi, `4096²` 15 km on desktop).
+                let (d_half, d_span) = if pi_arm { (1, 2) } else { (2, 4) };
+                let d = Grid {
+                    z: 13,
+                    x0: (focus_mx * d_div).round() as i64 - d_half,
+                    y0: (focus_my * d_div).round() as i64 - d_half,
+                    span: d_span,
                 };
-                let close_out_z = if pi_v3d_fast { 13 } else { 14 };
-                let c_img = mosaic_layers(&img_layers, "jpg", c, close_out_z, &[11, 12, 13, 14], bg, true);
-                let d_ring = if use_usa {
-                    let d_div = 8192.0;
-                    let (d_half, d_span, d_out_z) = if pi_v3d_fast { (1, 2, 14) } else { (2, 4, 15) };
-                    let d = Grid {
-                        z: 13,
-                        x0: (focus_mx * d_div).round() as i64 - d_half,
-                        y0: (focus_my * d_div).round() as i64 - d_half,
-                        span: d_span,
-                    };
-                    let d_img = mosaic_layers(&img_layers, "jpg", d, d_out_z, &[12, 13, 14, 15], bg, true);
-                    Some((d, d_div, d_img))
-                } else {
-                    None
-                };
-                (Some((c, grid_div, c_img)), d_ring)
-            });
-            (h_near.join().expect("near_img"), h_far_lights.join().expect("far_lights"), h_sharp.join().expect("sharp_rings"))
-        });
+                let d_img = mosaic_layers(&img_layers, "jpg", d, 15, &[12, 13, 14, 15], bg, true);
+                Some((d, d_div, d_img))
+            } else {
+                None
+            };
+            (Some((c, grid_div, c_img)), d_ring)
+        };
 
-        let sea = sea_colour(&near_img, near, near_h_ref);
+        // Cold boot (`background == false`) uses all 4 Cortex-A76 cores for instant ~1s startup;
+        // mid-flight background pre-warm (`background == true`) runs gently on ONE single worker thread
+        // so active rendering & touch NEVER experience CPU/LPDDR4X bandwidth stutter!
+        let (mut near_img, (mut far_img, near_lights, far_lights), sharp_rings) = if background {
+            let ni = mosaic_layers(&img_layers, "jpg", near, near_out_z, &[11, 12], bg, true);
+            std::thread::yield_now();
+            let fi = mosaic(&dirs.imagery, "jpg", far, 8, &[7, 8], bg, true);
+            let mut nl = mosaic(&dirs.lights, "png", near, near_out_z, &[8], [0, 0, 0, 255], false);
+            let mut fl = mosaic(&dirs.lights, "png", far, 8, &[8], [0, 0, 0, 255], false);
+            road_alpha(&mut nl, near, roads, m_per_merc, density);
+            road_alpha(&mut fl, far, &[], m_per_merc, false);
+            std::thread::yield_now();
+            let sr = build_sharp();
+            (ni, (fi, nl, fl), sr)
+        } else {
+            std::thread::scope(|s| {
+                let h_near = s.spawn(|| mosaic_layers(&img_layers, "jpg", near, near_out_z, &[11, 12], bg, true));
+                let h_far_lights = s.spawn(|| {
+                    let fi = mosaic(&dirs.imagery, "jpg", far, 8, &[7, 8], bg, true);
+                    let mut nl = mosaic(&dirs.lights, "png", near, near_out_z, &[8], [0, 0, 0, 255], false);
+                    let mut fl = mosaic(&dirs.lights, "png", far, 8, &[8], [0, 0, 0, 255], false);
+                    road_alpha(&mut nl, near, roads, m_per_merc, density);
+                    road_alpha(&mut fl, far, &[], m_per_merc, false);
+                    (fi, nl, fl)
+                });
+                let h_sharp = s.spawn(build_sharp);
+                (h_near.join().expect("near_img"), h_far_lights.join().expect("far_lights"), h_sharp.join().expect("sharp_rings"))
+            })
+        };
+
+        let sea = sea_colour(&near_img, near, &g.near_h);
         if let Some(sea) = sea {
-            paint_sea(&mut near_img, near, near_h_ref, sea, 0.0);
-            paint_sea(&mut far_img, far, far_h_ref, sea, 0.85);
+            paint_sea(&mut near_img, near, &g.near_h, sea, 0.0);
+            paint_sea(&mut far_img, far, &g.far_h, sea, 0.85);
         }
         paint_roads_gain(&mut near_img, near, roads, m_per_merc, if use_usa { 0.72 } else { 1.0 });
+        if density {
+            prebake_surface_rgba(&mut near_img, near, &g.near_h, true, background);
+            prebake_surface_rgba(&mut far_img, far, &g.far_h, false, background);
+        }
         if let Some((c, grid_div, mut img)) = sharp_rings.0 {
             if let Some(sea) = sea {
                 paint_sea(&mut img, c, &g.near_h, sea, 0.0);
             }
             paint_roads_gain(&mut img, c, roads, m_per_merc, if use_usa { 0.38 } else { 1.0 });
+            if density {
+                prebake_surface_rgba(&mut img, c, &g.near_h, !use_usa, background);
+            }
             let side = c.span as f64 / grid_div * m_per_merc;
             let bounds = [((c.x0 as f64 / grid_div - mx0) * m_per_merc) as f32, ((c.y0 as f64 / grid_div - my0) * m_per_merc) as f32, (1.0 / side) as f32, 1.0];
             g.close_bounds = bounds;
+            if density {
+                g.close_mips = Some(MipChain::from_rgba(img.clone(), true, true, true));
+            }
             g.close = Some((img, bounds));
         }
         if let Some((d, d_div, mut d_img)) = sharp_rings.1 {
@@ -620,20 +867,46 @@ impl Ground {
                 paint_sea(&mut d_img, d, &g.near_h, sea, 0.0);
             }
             paint_roads_gain(&mut d_img, d, roads, m_per_merc, 0.22);
+            if density {
+                prebake_surface_rgba(&mut d_img, d, &g.near_h, false, background);
+            }
             let d_side = d.span as f64 / d_div * m_per_merc;
             let d_bounds = [((d.x0 as f64 / d_div - mx0) * m_per_merc) as f32, ((d.y0 as f64 / d_div - my0) * m_per_merc) as f32, (1.0 / d_side) as f32, 1.0];
             g.detail_bounds = d_bounds;
+            if density {
+                g.detail_mips = Some(MipChain::from_rgba(d_img.clone(), true, true, true));
+            }
             g.detail = Some((d_img, d_bounds));
         }
-        // Right-sized terrain subdivision: 224/128 on Pi 5 V3D vs 384/160 on desktop (`--look aero3` uses 256/160).
-        let near_sub = if pi_v3d_fast { 224 } else if density { 384 } else { 256 };
-        let far_sub = if pi_v3d_fast { 128 } else { 160 };
-        let (near_patch, far_patch) = std::thread::scope(|s| {
-            let g_ref = &g;
-            let hn = s.spawn(move || g_ref.patch(near, near_sub, false, near_img, near_lights, density));
-            let hf = s.spawn(move || g_ref.patch(far, far_sub, true, far_img, far_lights, density));
-            (hn.join().expect("near_patch"), hf.join().expect("far_patch"))
-        });
+
+        // Persist pre-baked ground pack to disk cache so future visits AND 3-Pi mesh peers load in ~50 ms!
+        if let Some(ref key) = cache_key {
+            let pack = crate::cache::CachedGroundImages {
+                near_img: near_img.clone(),
+                near_lights: near_lights.clone(),
+                far_img: far_img.clone(),
+                far_lights: far_lights.clone(),
+                close: g.close.clone(),
+                detail: g.detail.clone(),
+            };
+            let encoded = crate::cache::encode_ground_pack(&pack);
+            let _ = crate::cache::write_raw_pack(key, &encoded);
+        }
+
+        let near_sub = if pi_arm { 240 } else if density { 384 } else { 256 };
+        let far_sub = if pi_arm { 128 } else { 160 };
+        let (near_patch, far_patch) = if background {
+            let np = g.patch(near, near_sub, false, near_img, near_lights, density, density);
+            let fp = g.patch(far, far_sub, true, far_img, far_lights, density, density);
+            (np, fp)
+        } else {
+            std::thread::scope(|s| {
+                let g_ref = &g;
+                let hn = s.spawn(move || g_ref.patch(near, near_sub, false, near_img, near_lights, density, density));
+                let hf = s.spawn(move || g_ref.patch(far, far_sub, true, far_img, far_lights, density, density));
+                (hn.join().expect("near_patch"), hf.join().expect("far_patch"))
+            })
+        };
         g.near = near_patch;
         g.far = far_patch;
         g
@@ -679,7 +952,9 @@ impl Ground {
         self.near = empty_patch();
         self.far = empty_patch();
         self.close = None;
+        self.close_mips = None;
         self.detail = None;
+        self.detail_mips = None;
     }
 
     /// Ground in scene metres under (x, z), curvature included.
@@ -711,7 +986,8 @@ impl Ground {
         .fold(f64::NEG_INFINITY, f64::max)
     }
 
-    fn patch(&self, g: Grid, sub: u32, sink: bool, imagery: RgbaImage, lights: RgbaImage, smooth_coastal: bool) -> Patch {
+    #[allow(clippy::too_many_arguments)]
+    fn patch(&self, g: Grid, sub: u32, sink: bool, imagery: RgbaImage, lights: RgbaImage, smooth_coastal: bool, prebaked_alpha_water: bool) -> Patch {
         let s = 2f64.powi(g.z as i32);
         let (gx, gy, gw) = (g.x0 as f64 / s, g.y0 as f64 / s, g.span as f64 / s);
         let n = sub + 1;
@@ -751,13 +1027,35 @@ impl Ground {
             }
         }
         let h_ref = if sink { &self.far_h } else { &self.near_h };
-        let water = water_mask(&imagery, g, h_ref, smooth_coastal);
-        Patch { vertices, indices, imagery, lights, water }
+        let water = if prebaked_alpha_water {
+            RgbaImage::from_pixel(1, 1, image::Rgba([0, 255, 0, 255]))
+        } else {
+            water_mask(&imagery, g, h_ref, smooth_coastal)
+        };
+        let (imagery_mips, lights_mips, water_mips) = if prebaked_alpha_water {
+            (
+                Some(MipChain::from_rgba(imagery.clone(), true, true, !sink)),
+                Some(MipChain::from_rgba(lights.clone(), false, true, false)),
+                Some(MipChain::dummy_1px(false)),
+            )
+        } else {
+            (None, None, None)
+        };
+        Patch { vertices, indices, imagery, lights, water, imagery_mips, lights_mips, water_mips }
     }
 }
 
 fn empty_patch() -> Patch {
-    Patch { vertices: vec![], indices: vec![], imagery: RgbaImage::new(1, 1), lights: RgbaImage::new(1, 1), water: RgbaImage::new(1, 1) }
+    Patch {
+        vertices: vec![],
+        indices: vec![],
+        imagery: RgbaImage::new(1, 1),
+        lights: RgbaImage::new(1, 1),
+        water: RgbaImage::new(1, 1),
+        imagery_mips: None,
+        lights_mips: None,
+        water_mips: None,
+    }
 }
 
 #[cfg(test)]

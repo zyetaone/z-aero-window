@@ -105,8 +105,16 @@ fn telemetry() -> BoardTelemetry {
         let bg = Arc::clone(&state);
         std::thread::spawn(move || {
             let mut prev_gpu = v3d_gpu_ns().map(|ns| (Instant::now(), ns));
+            let mut cached_power = initial.power_w;
+            let mut tick: u32 = 0;
             loop {
                 std::thread::sleep(Duration::from_secs(1));
+                tick = tick.wrapping_add(1);
+                // Sample PMIC `vcgencmd` once every 15 s instead of every 1 s so `fork()`/`mmap_lock`
+                // never introduces a 1 Hz micro-stutter on the Vulkan render thread!
+                if tick.is_multiple_of(15) {
+                    cached_power = power_w();
+                }
                 let gpu_pct = v3d_gpu_ns().and_then(|ns| {
                     let now = Instant::now();
                     let pct = prev_gpu.and_then(|(t0, ns0)| {
@@ -116,7 +124,7 @@ fn telemetry() -> BoardTelemetry {
                     prev_gpu = Some((now, ns));
                     pct
                 });
-                let sample = BoardTelemetry { temp_c: temp_c(), fan_rpm: fan_rpm(), power_w: power_w(), gpu_pct, external_shed: external_thermal_shed() };
+                let sample = BoardTelemetry { temp_c: temp_c(), fan_rpm: fan_rpm(), power_w: cached_power, gpu_pct, external_shed: external_thermal_shed() };
                 if let Ok(mut guard) = bg.lock() {
                     *guard = sample;
                 }

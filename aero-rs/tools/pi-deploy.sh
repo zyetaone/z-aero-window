@@ -52,8 +52,8 @@ done
 case "$ROLE" in
 	solo)   DEFAULT_ARGS="--place hyderabad --clock live" ;;
 	center) DEFAULT_ARGS="--role center --serve 3000 --beacon" ;;
-	left)   DEFAULT_ARGS="--role left --wall auto --audio 0"; UPDATE_URL="${UPDATE_URL:-http://aero-center.local:3000/api/firmware/manifest.json}" ;;
-	right)  DEFAULT_ARGS="--role right --wall auto --audio 0"; UPDATE_URL="${UPDATE_URL:-http://aero-center.local:3000/api/firmware/manifest.json}" ;;
+	left)   DEFAULT_ARGS="--role left --wall auto --serve 3000 --audio 0"; UPDATE_URL="${UPDATE_URL:-http://aero-center.local:3000/api/firmware/manifest.json}" ;;
+	right)  DEFAULT_ARGS="--role right --wall auto --serve 3000 --audio 0"; UPDATE_URL="${UPDATE_URL:-http://aero-center.local:3000/api/firmware/manifest.json}" ;;
 	*) echo "invalid --role '$ROLE' (expected solo|left|center|right)" >&2; exit 1 ;;
 esac
 AERO_ARGS="${CUSTOM_ARGS:-$DEFAULT_ARGS}"

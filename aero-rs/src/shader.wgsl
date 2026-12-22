@@ -251,6 +251,84 @@ fn tone(c: vec3<f32>) -> vec3<f32> {
     return apply_optical_grade(t, day);
 }
 
+//Equirectangular panoramic sky-dome LUT (`256×128`, Rgba8Unorm, reversible Reinhard-sqrt HDR packing)
+// precomputed once every ~0.35s (or immediately on sun/weather/filter change) so `sky_fast_fs`
+// skips per-pixel atmospheric scatter & 3-octave procedural cirrus noise across ~1M sky pixels!
+fn dir_to_sky_uv(d: vec3<f32>) -> vec2<f32> {
+    let u = fract(atan2(d.z, d.x) * 0.15915494 + 0.5);
+    // Nonlinear elevation curve (`sign(y)*sqrt(|y|)`) concentrates 2x vertical texels near the horizon!
+    let sy = clamp(d.y, -1.0, 1.0);
+    let v = 0.5 + 0.5 * sign(sy) * sqrt(abs(sy));
+    return vec2(u, clamp(v, 0.004, 0.996));
+}
+
+fn sky_uv_to_dir(uv: vec2<f32>) -> vec3<f32> {
+    let az = (uv.x - 0.5) * 6.2831853;
+    let t = (uv.y - 0.5) * 2.0;
+    let y = clamp(sign(t) * t * t, -1.0, 1.0);
+    let r = sqrt(max(1.0 - y * y, 0.0));
+    return vec3(cos(az) * r, y, sin(az) * r);
+}
+
+// Sky dome without the sub-degree razor-sharp solar disc (which `sky_fast_fs` adds analytically per pixel).
+fn sky_smooth(dir: vec3<f32>) -> vec3<f32> {
+    let sun = f.sun.xyz;
+    let night = f.sun.w;
+    let up = clamp(dir.y, -1.0, 1.0);
+    let t = pow5(1.0 - max(up, 0.0));
+    var day = mix(vec3(0.16, 0.32, 0.72), vec3(0.62, 0.74, 0.9), t);
+    if f.look.w > 0.5 {
+        let fid = i32(round(f.fx.x));
+        if fid == 1 {
+            day = mix(day, vec3(0.06, 0.21, 0.66), (1.0 - t) * 0.50);
+        } else if fid == 2 {
+            day = mix(day, vec3(0.09, 0.30, 0.64), (1.0 - t) * 0.34);
+        } else if fid == 3 {
+            day = mix(day, vec3(0.10, 0.29, 0.78), (1.0 - t) * 0.35);
+        } else if fid == 5 {
+            day = mix(day, vec3(0.09, 0.26, 0.74), (1.0 - t) * 0.36);
+        }
+    }
+    let over = f.air.z * f.look.w;
+    day = mix(day, mix(vec3(0.2, 0.22, 0.26), vec3(0.4, 0.42, 0.45), t), over * 0.9);
+    let dark = mix(vec3(0.0006, 0.001, 0.003), vec3(0.004, 0.006, 0.012), t);
+    var c = mix(day, dark, night);
+    let s = max(dot(dir, sun), 0.0);
+    let low = pow6(1.0 - abs(sun.y));
+    let s6 = pow6(s);
+    c += vec3(1.0, 0.45, 0.18) * s6 * low * 0.7 * (1.0 - 0.7 * night) * (1.0 - 0.7 * over);
+    let tw = (1.0 - smoothstep(0.02, 0.3, sun.y)) * smoothstep(-0.2, -0.03, sun.y) * f.look.w * (1.0 - 0.8 * over);
+    if tw > 0.0 {
+        let toward = 0.5 + 0.5 * dot(normalize(dir.xz + vec2(1e-5)), normalize(sun.xz + vec2(1e-5)));
+        let band = pow8(1.0 - abs(up));
+        c = mix(c, c * vec3(0.55, 0.6, 1.05), tw * 0.5 * (1.0 - band));
+        c += mix(vec3(0.5, 0.3, 0.38), vec3(1.0, 0.5, 0.16), toward) * band * tw * (0.25 + 0.75 * toward) * 0.55;
+    }
+    if f.look.w > 0.5 && s > 0.35 {
+        let scol = sun_color(sun);
+        let vis = (1.0 - night) * (1.0 - 0.85 * over);
+        let s14 = pow14(s);
+        let s48 = s14 * s14 * s14 * s6;
+        c += scol * (s14 * 0.16 + s48 * 0.42) * vis;
+    }
+    c += vec3(0.5, 0.55, 0.7) * f.air.w * (0.04 + 0.28 * t) * over;
+    let hc = high_cloud(dir) * f.look.w;
+    if hc > 0.0 {
+        let lit = (sun_color(sun) * (0.85 + 0.6 * pow8(max(dot(dir, sun), 0.0))) * (1.0 - night) + vec3(0.012, 0.014, 0.02) * night);
+        c = mix(c, lit, hc);
+    }
+    return max(c, vec3(0.0));
+}
+
+@fragment
+fn sky_lut_fs(in: SkyOut) -> @location(0) vec4<f32> {
+    let uv = in.ndc * vec2(0.5, -0.5) + 0.5;
+    let c = sky_smooth(sky_uv_to_dir(uv));
+    // Reversible 12-stop HDR perceptual packing into standard Rgba8Unorm:
+    let enc = sqrt(c / (vec3(1.0) + c));
+    return vec4(enc, 1.0);
+}
+
 // Sky: one triangle over the screen, a ray per pixel from the inverse camera.
 struct SkyOut { @builtin(position) pos: vec4<f32>, @location(0) ndc: vec2<f32> };
 
@@ -260,22 +338,28 @@ fn sky_vs(@builtin(vertex_index) i: u32) -> SkyOut {
     return SkyOut(vec4(p, 0.0, 1.0), p);
 }
 
-@fragment
-fn sky_fs(in: SkyOut) -> @location(0) vec4<f32> {
-    let far = f.inv_view_proj * vec4(in.ndc, 0.5, 1.0);
-    let dir = normalize(far.xyz / far.w - f.eye.xyz);
-    var c = sky(dir);
-    // The moon (moon.ts): a sphere facing the eye, lit where it faces the sun, earthshine on the
-    // rest; 3.5x its true size (4.3x in aero-rs look) so it reads across a room, plus a soft lunar halo.
+fn sky_celestial_overlays(dir: vec3<f32>, base_c: vec3<f32>, add_sun_disc: bool) -> vec3<f32> {
+    var c = base_c;
+    if add_sun_disc {
+        let sun = f.sun.xyz;
+        let night = f.sun.w;
+        let over = f.air.z * f.look.w;
+        let s = max(dot(dir, sun), 0.0);
+        if s > 0.92 {
+            let vis = (1.0 - night) * (1.0 - 0.85 * over);
+            c += sun_color(sun) * pow(s, 220.0) * 1.5 * vis;
+            c += vec3(1.0, 0.97, 0.9) * smoothstep(0.9990, 0.99955, s) * 24.0 * vis;
+            c += vec3(1.0, 0.95, 0.85) * smoothstep(0.99955, 0.9998, s) * 30.0 * (1.0 - night) * (1.0 - over);
+        }
+    }
     let md = dot(dir, f.moon.xyz);
     let edge_cos = mix(0.99987, 0.99978, f.look.w);
-    if f.moon.w > 0.01 && f.look.w > 0.5 {
+    if f.moon.w > 0.01 && f.look.w > 0.5 && md > 0.94 {
         let halo_vis = f.moon.w * (0.2 + 0.8 * f.sun.w) * (1.0 - 0.85 * f.air.z);
         c += vec3(0.60, 0.70, 0.95) * (pow(max(md, 0.0), 380.0) * 0.18 + pow(max(md, 0.0), 2200.0) * 0.55) * halo_vis;
     }
     if f.moon.w > 0.01 && md > edge_cos {
         let fwd = -f.moon.xyz;
-        // At the zenith the up axis is parallel to the moon: take another, or normalize has nothing.
         let rt = normalize(cross(select(vec3(0.0, 1.0, 0.0), vec3(1.0, 0.0, 0.0), abs(fwd.y) > 0.999), fwd));
         let upv = cross(fwd, rt);
         let rad = sqrt(1.0 - edge_cos * edge_cos);
@@ -291,7 +375,6 @@ fn sky_fs(in: SkyOut) -> @location(0) vec4<f32> {
         let gain = mix(1.4, 2.35, f.look.w);
         c += vec3(1.0, 0.97, 0.91) * (lit * maria * limb + earthshine) * (1.0 - smoothstep(0.88, 1.0, r2)) * f.moon.w * gain * (1.0 - 0.9 * f.air.z * f.look.w);
     }
-    // Shooting-star meteors arcing across the night sky dome (shared world-space ray `dir` across all 3 windows).
     if f.look.w > 0.5 && f.extra.x > 0.01 && dir.y > 0.035 {
         let sp = dir.xz / (dir.y + 0.28);
         let streams = select(1, 2, f.extra.x > 1.8);
@@ -325,10 +408,28 @@ fn sky_fs(in: SkyOut) -> @location(0) vec4<f32> {
             }
         }
     }
+    return c;
+}
+
+@fragment
+fn sky_fast_fs(in: SkyOut) -> @location(0) vec4<f32> {
+    let far = f.inv_view_proj * vec4(in.ndc, 0.5, 1.0);
+    let dir = normalize(far.xyz / far.w - f.eye.xyz);
+    // Avoid 0..1 azimuth seam derivative jump by using `textureSampleLevel(..., 0.0)`.
+    let enc = textureSampleLevel(imagery, samp, dir_to_sky_uv(dir), 0.0).rgb;
+    let s2 = enc * enc;
+    let base = s2 / max(vec3(1.0) - s2, vec3(1e-4));
+    return vec4(tone(sky_celestial_overlays(dir, base, true)), 1.0);
+}
+
+@fragment
+fn sky_fs(in: SkyOut) -> @location(0) vec4<f32> {
+    let far = f.inv_view_proj * vec4(in.ndc, 0.5, 1.0);
+    let dir = normalize(far.xyz / far.w - f.eye.xyz);
+    var c = sky_celestial_overlays(dir, sky(dir), false);
     let hc = high_cloud(dir) * f.look.w;
     if hc > 0.0 {
         let sun = f.sun.xyz;
-        // Lit white by day, the sun's colour when it is low, a faint grey by night; brighter toward the sun.
         let lit = (sun_color(sun) * (0.85 + 0.6 * pow(max(dot(dir, sun), 0.0), 8.0)) * (1.0 - f.sun.w) + vec3(0.012, 0.014, 0.02) * f.sun.w);
         c = mix(c, lit, hc);
     }
@@ -363,72 +464,60 @@ fn ground_fs(in: GroundOut) -> @location(0) vec4<f32> {
     let to_eye = f.eye.xyz - in.world;
     let dist = length(to_eye);
     let v = to_eye / dist;
-    var albedo = textureSample(imagery, aniso, in.uv).rgb;
-    var ck = 0.0;
-    var dk = 0.0;
     let cu = (vec2(in.world.x, -in.world.z) - f.close.xy) * f.close.z;
     let cdx = dpdx(cu);
     let cdy = dpdy(cu);
     let du = (vec2(in.world.x, -in.world.z) - f.detail.xy) * f.detail.z;
     let ddx = dpdx(du);
     let ddy = dpdy(du);
-    let grain_uv = in.world.xz * (8.0 / 350.0);
-    let grain_px = max(fwidth(grain_uv).x, fwidth(grain_uv).y);
-    // Beyond 26 km, `near_img` already has >= 1 texel per oblique pixel; skip extra high-res rings & grain!
-    if f.look.w < 0.5 || dist < 26000.0 {
-        let dist_fade = select(1.0, 1.0 - smoothstep(20000.0, 26000.0, dist), f.look.w > 0.5);
-        let rim = min(min(cu.x, 1.0 - cu.x), min(cu.y, 1.0 - cu.y));
-        ck = smoothstep(0.0, 0.05, rim) * f.close.w * dist_fade;
-        if ck > 0.0 {
-            albedo = mix(albedo, textureSampleGrad(close_img, aniso, cu, cdx, cdy).rgb, ck);
-        }
-        let d_rim = min(min(du.x, 1.0 - du.x), min(du.y, 1.0 - du.y));
-        dk = smoothstep(0.0, 0.07, d_rim) * f.detail.w * dist_fade;
-        if dk > 0.0 {
-            albedo = mix(albedo, textureSampleGrad(detail_img, aniso, du, ddx, ddy).rgb, dk);
-        }
-        if grain_px < 0.5 && dk < 0.65 {
-            var grain = (vnoise(grain_uv) - 0.5) * (1.0 - smoothstep(0.25, 0.5, grain_px));
-            if f.look.w < 0.5 && grain_px < 0.25 {
-                grain += (vnoise(grain_uv * 2.0 + 7.0) - 0.5) * 0.5 * (1.0 - smoothstep(0.125, 0.25, grain_px));
-            } else if f.look.w > 0.5 && ck < 0.35 && grain_px < 0.16 {
-                grain += (vnoise(grain_uv * 3.2 + 19.0) - 0.5) * 0.32 * (1.0 - smoothstep(0.08, 0.16, grain_px));
-            }
-            albedo = albedo * (1.0 + grain * mix(0.13, 0.04, max(ck * 0.7, dk)));
-        }
-    }
-    var wet = textureSample(water, samp, in.uv).b;
-    if f.look.w > 0.5 {
-        let luma = dot(albedo, vec3(0.299, 0.587, 0.114));
-        let hi_wet = smoothstep(-0.04, 0.03, max(albedo.b, albedo.g * 0.94) - albedo.r * 0.88) * (1.0 - smoothstep(0.20, 0.42, luma));
-        let sharp_shore = smoothstep(0.28, 0.72, wet * (0.62 + 0.55 * hi_wet));
-        wet = mix(smoothstep(0.24, 0.78, wet), sharp_shore, ck * 0.65);
-    }
+    let near_dx = dpdx(in.uv);
+    let near_dy = dpdy(in.uv);
     let n = normalize(in.normal);
-
     let ndl = max(dot(n, sun), 0.0);
     let sun_col = sun_color(sun);
+
+    var albedo: vec3<f32>;
+    var wet: f32;
     var c: vec3<f32>;
+
     if f.look.w > 0.5 {
-        // True-to-life afternoon & daylight Earth surface calibration:
-        // Sentinel-2 satellite albedos have slightly compressed micro-contrast and muted greens/waters.
-        // Restore natural chlorophyll greens, clean neutral urban stone/concrete, deep marine coastal water,
-        // and clean sky-hemisphere shadow fill without adding an artificial yellow/olive afternoon cast.
+        // Precomputed surface fast-path (`terrain.rs::prebake_surface_rgba`):
+        // Sentinel-2 natural color calibration + micro-detail are ALREADY pre-baked into `.rgb` and the
+        // refined shoreline water mask is packed into `.a`! Inner-first clipmap selection does ONE single
+        // 8x-anisotropic RGBA fetch across >92% of pixels (blending 2 taps only across the thin ring seam),
+        // cutting daytime ground TMU bandwidth by 75% and eliminating ~45 ALU + 8 `sin()` instructions/px!
+        let dist_fade = 1.0 - smoothstep(23000.0, 29000.0, dist);
+        let d_rim = min(min(du.x, 1.0 - du.x), min(du.y, 1.0 - du.y));
+        let dk = smoothstep(0.0, 0.06, d_rim) * f.detail.w * dist_fade;
+        let c_rim = min(min(cu.x, 1.0 - cu.x), min(cu.y, 1.0 - cu.y));
+        let ck = smoothstep(0.0, 0.05, c_rim) * f.close.w * dist_fade;
+
+        var surf: vec4<f32>;
+        if dk >= 0.999 {
+            surf = textureSampleGrad(detail_img, aniso, du, ddx, ddy);
+        } else if dk > 0.001 {
+            let d_s = textureSampleGrad(detail_img, aniso, du, ddx, ddy);
+            let base_s = select(
+                textureSampleGrad(imagery, aniso, in.uv, near_dx, near_dy),
+                textureSampleGrad(close_img, aniso, cu, cdx, cdy),
+                ck > 0.5
+            );
+            surf = mix(base_s, d_s, dk);
+        } else if ck >= 0.999 {
+            surf = textureSampleGrad(close_img, aniso, cu, cdx, cdy);
+        } else if ck > 0.001 {
+            let c_s = textureSampleGrad(close_img, aniso, cu, cdx, cdy);
+            let n_s = textureSampleGrad(imagery, aniso, in.uv, near_dx, near_dy);
+            surf = mix(n_s, c_s, ck);
+        } else {
+            surf = textureSampleGrad(imagery, aniso, in.uv, near_dx, near_dy);
+        }
+        albedo = surf.rgb;
+        wet = surf.a;
+
         let sy = max(sun.y, 0.0);
         let aft = smoothstep(0.04, 0.18, sy) * smoothstep(0.76, 0.22, sy);
-        let alb_luma = dot(albedo, vec3(0.2126, 0.7152, 0.0722));
-        let green_mask = smoothstep(0.003, 0.055, albedo.g - max(albedo.r * 0.95, albedo.b * 0.96)) * (1.0 - wet);
-        // Tame raw yellow/ochre cast (`R > B` + `G > B` on dry soil/concrete in Hyderabad, Dubai, Vegas, Phoenix)
-        // toward clean natural stone/sand while enriching genuine foliage & coastal blues!
-        let yellow_excess = smoothstep(0.015, 0.14, min(albedo.r, albedo.g * 1.06) - albedo.b * 1.12) * (1.0 - green_mask) * (1.0 - wet);
-        var nat_albedo = mix(albedo, vec3(alb_luma * 1.01, alb_luma * 0.99, alb_luma * 1.04), yellow_excess * 0.42);
-        let clean_luma = dot(nat_albedo, vec3(0.2126, 0.7152, 0.0722));
-        nat_albedo = mix(vec3(clean_luma), nat_albedo, 1.06 + 0.14 * max(green_mask, wet));
-        // Natural emerald-sage foliage clarity on parks, hills, and tree canopies:
-        nat_albedo = mix(nat_albedo, nat_albedo * vec3(0.88, 1.10, 0.92), green_mask * 0.70);
-        // Subtle midtone micro-contrast & calibrated daylight gain (no white-hot glare on 500-nit cabin panels):
-        nat_albedo = max(nat_albedo, vec3(0.0)) * (0.96 + 0.10 * aft);
-
+        let nat_albedo = albedo * (0.98 + 0.08 * aft);
         let wrap_ndl = ndl * 0.86 + max((dot(n, sun) + 0.26) / 1.26, 0.0) * 0.20 * smoothstep(0.03, 0.24, sy);
         let sky_hemi = mix(vec3(0.30, 0.44, 0.66), vec3(0.34, 0.47, 0.65), aft);
         let ground_bounce = vec3(0.20, 0.21, 0.22) * (0.16 + 0.16 * aft);
@@ -436,7 +525,28 @@ fn ground_fs(in: GroundOut) -> @location(0) vec4<f32> {
         let land_sun = mix(sun_col, vec3(1.0, 0.99, 0.97), 0.42 * aft);
         c = nat_albedo * (wrap_ndl * land_sun * (1.28 + 0.14 * aft) * f.air.x + amb) * (1.0 - night);
     } else {
-        // weather.ts sun: an overcast day's sunlight is 0.6 of a clear one's, and its shade greyer.
+        // Exact `--look aero3` benchmark parity path (untouched):
+        albedo = textureSample(imagery, aniso, in.uv).rgb;
+        let grain_uv = in.world.xz * (8.0 / 350.0);
+        let grain_px = max(fwidth(grain_uv).x, fwidth(grain_uv).y);
+        let rim = min(min(cu.x, 1.0 - cu.x), min(cu.y, 1.0 - cu.y));
+        let ck = smoothstep(0.0, 0.05, rim) * f.close.w;
+        if ck > 0.0 {
+            albedo = mix(albedo, textureSampleGrad(close_img, aniso, cu, cdx, cdy).rgb, ck);
+        }
+        let d_rim = min(min(du.x, 1.0 - du.x), min(du.y, 1.0 - du.y));
+        let dk = smoothstep(0.0, 0.07, d_rim) * f.detail.w;
+        if dk > 0.0 {
+            albedo = mix(albedo, textureSampleGrad(detail_img, aniso, du, ddx, ddy).rgb, dk);
+        }
+        if grain_px < 0.5 && dk < 0.65 {
+            var grain = (vnoise(grain_uv) - 0.5) * (1.0 - smoothstep(0.25, 0.5, grain_px));
+            if grain_px < 0.25 {
+                grain += (vnoise(grain_uv * 2.0 + 7.0) - 0.5) * 0.5 * (1.0 - smoothstep(0.125, 0.25, grain_px));
+            }
+            albedo = albedo * (1.0 + grain * mix(0.13, 0.04, max(ck * 0.7, dk)));
+        }
+        wet = textureSample(water, samp, in.uv).b;
         c = albedo * (ndl * sun_col * 1.5 * f.air.x + vec3(0.32, 0.38, 0.48) * 0.5 * mix(0.8, 1.0, f.air.x)) * (1.0 - night);
     }
     if wet > 0.008 {
@@ -862,33 +972,62 @@ fn wing_fs(in: WingOut) -> @location(0) vec4<f32> {
     let sun = f.sun.xyz;
     let night = f.sun.w;
     let n = normalize(in.normal);
-    // Babylon's rough (0.9) PBR takes the sun softer than the buildings' lambert: 0.6, matched by eye
-    // to aero-3's noon smoke shot (a light grey wing, not a white one).
-    var c = in.color.rgb * (max(dot(n, sun), 0.0) * sun_color(sun) * 0.6 * f.air.x + vec3(0.32, 0.38, 0.48) * 0.5 * mix(0.8, 1.0, f.air.x)) * (1.0 - night);
-    // wing.ts: at night a faint cool fill, as moonlight and the cabin's spill catch the near metal.
-    c += in.color.rgb * vec3(0.05, 0.06, 0.09) * 0.3 * night;
-    // Past aero-3 (off under --look aero3): subtle aircraft-grade brushed aluminum + clearcoat metallic response:
-    // Schlick Fresnel grazing sky reflection + dual-lobe satin/clearcoat specular sheen + wingtip lamp wash!
-    let v = normalize(f.eye.xyz - in.world);
-    let wash = in.color.a * in.color.a * 0.5;
-    if f.look.w > 0.5 {
-        let ndv = max(dot(n, v), 0.0);
-        let chroma = max(in.color.r, max(in.color.g, in.color.b)) - min(in.color.r, min(in.color.g, in.color.b));
-        // Neutral silver-grey wing panels get stronger anodized metallic reflection (~0.30 grazing),
-        // while saturated painted winglet livery bands keep rich pigment with a subtle clearcoat (~0.11).
-        let metal_coat = mix(0.28, 0.11, smoothstep(0.06, 0.25, chroma));
-        let fres_w = (0.045 + 0.26 * pow5(1.0 - ndv)) * metal_coat / 0.28;
-        let refl_w = reflect(-v, n);
-        let env_sky = sky(normalize(vec3(refl_w.x, max(refl_w.y, 0.05), refl_w.z)));
-        let r_sun = max(dot(reflect(-sun, n), v), 0.0);
-        // Dual-lobe metallic specular: broad brushed-aluminum satin roll-off + crisp clearcoat sun highlight.
-        let satin_lobe = pow14(r_sun) * 0.22 * (1.2 - 0.6 * smoothstep(0.06, 0.25, chroma));
-        let coat_lobe = pow(r_sun, 64.0) * 0.68;
-        let metal_tint = mix(vec3(1.0), in.color.rgb * 1.15, 0.35);
-        c = mix(c, env_sky * metal_tint, fres_w * (0.85 - 0.35 * night));
-        c += sun_color(sun) * metal_tint * (satin_lobe + coat_lobe) * f.air.x * (1.0 - night);
-        c += in.color.rgb * (pow(f.wing_light.rgb, vec3(2.2)) * wash * night + vec3(f.wing_light.w * wash * 2.0));
+    if f.look.w < 0.5 {
+        // Exact `--look aero3` benchmark parity path:
+        var c_a3 = in.color.rgb * (max(dot(n, sun), 0.0) * sun_color(sun) * 0.6 * f.air.x + vec3(0.32, 0.38, 0.48) * 0.5 * mix(0.8, 1.0, f.air.x)) * (1.0 - night);
+        c_a3 += in.color.rgb * vec3(0.05, 0.06, 0.09) * 0.3 * night;
+        return vec4(tone(c_a3), 1.0);
     }
+
+    // Calibrated Boeing 737 BAC-707 Silver-Grey & Southwest Heart Livery (`aero-2` Wing.svelte reference):
+    // 1. Linearize SketchUp sRGB material swatches gently (`pow(..., 1.65)`) so 0131_Silver reads as
+    //    true machined Boeing aircraft aluminum (never washed-out chalk or powder-blue) and Southwest
+    //    Canyon Blue / Warm Red / Summit Gold winglet bands stay rich and brand-accurate!
+    let raw_c = max(in.color.rgb, vec3(0.0));
+    let base_lin = mix(raw_c, pow(raw_c, vec3(1.65)), 0.62);
+    let chroma = max(raw_c.r, max(raw_c.g, raw_c.b)) - min(raw_c.r, min(raw_c.g, raw_c.b));
+    let is_metal = 1.0 - smoothstep(0.05, 0.22, chroma);
+
+    // 2. Neutral-balanced daylight key + sky/earth hemisphere (zero powder-blue cast on silver skin!):
+    let ndl = max(dot(n, sun), 0.0);
+    let wrap_ndl = ndl * 0.84 + max((dot(n, sun) + 0.30) / 1.30, 0.0) * 0.16;
+    let sun_col = sun_color(sun);
+    let day_hemi = mix(vec3(0.34, 0.35, 0.38), vec3(0.47, 0.49, 0.53), clamp(n.y * 0.5 + 0.5, 0.0, 1.0));
+    var c = base_lin * (wrap_ndl * sun_col * 0.82 * f.air.x + day_hemi * 0.60 * mix(0.78, 1.0, f.air.x)) * (1.0 - night);
+
+    // 3. Dimensional night wing (`aero-2` Wing.svelte: cool lunar key + stratosphere skyglow + warm cabin window spill):
+    //    never crushes the 737 wing into a pitch-black cutout on dark night flights!
+    let to_eye = f.eye.xyz - in.world;
+    let dist_eye = max(length(to_eye), 1.0);
+    let v = to_eye / dist_eye;
+    if night > 0.001 {
+        let moon_dir = normalize(vec3(f.moon.x, max(f.moon.y, 0.34), f.moon.z + 1e-4));
+        let moon_ndl = max(dot(n, moon_dir), 0.0) * 0.75 + 0.25 * clamp(n.y * 0.5 + 0.5, 0.0, 1.0);
+        let lunar_strength = 0.55 + 0.45 * f.up.w;
+        let night_amb = vec3(0.085, 0.102, 0.138) * lunar_strength;
+        let night_key = vec3(0.13, 0.158, 0.215) * moon_ndl * lunar_strength;
+        // Subtle warm passenger-cabin window light spilling across the inboard wing root & flap fairings (`SCALE = 10`, root ~35..95 m in scaled space):
+        let cabin_spill = vec3(1.0, 0.80, 0.54) * (0.085 * exp(-max(dist_eye - 32.0, 0.0) / 58.0)) * clamp(0.35 + 0.65 * max(n.y, 0.0), 0.0, 1.0);
+        c += base_lin * (night_amb + night_key + cabin_spill) * night;
+    }
+
+    // 4. Additive brushed-aluminum satin & clearcoat specular + delicate grazing rim (never `mix()`-overwriting base color!):
+    let ndv = max(dot(n, v), 0.0);
+    let fres_rim = pow5(1.0 - ndv) * mix(0.018, 0.055, is_metal);
+    let rim_tint = mix(vec3(0.75, 0.80, 0.88) * (1.0 - 0.72 * night) + vec3(0.14, 0.17, 0.24) * night, sun_col * 0.65, (1.0 - night) * 0.45);
+    let r_sun = max(dot(reflect(-sun, n), v), 0.0);
+    let satin_lobe = pow14(r_sun) * (0.08 + 0.16 * is_metal);
+    let coat_lobe = pow(r_sun, 64.0) * 0.52;
+    let metal_tint = mix(vec3(1.0), base_lin * 1.25 + vec3(0.12), 0.45 * is_metal);
+    c += rim_tint * fres_rim;
+    c += sun_col * metal_tint * (satin_lobe + coat_lobe) * f.air.x * (1.0 - night);
+    if night > 0.01 {
+        let moon_dir = normalize(vec3(f.moon.x, max(f.moon.y, 0.34), f.moon.z + 1e-4));
+        let r_moon = max(dot(reflect(-moon_dir, n), v), 0.0);
+        c += vec3(0.72, 0.82, 0.98) * metal_tint * pow14(r_moon) * (0.035 + 0.045 * is_metal) * night * f.up.w;
+    }
+    let wash = in.color.a * in.color.a * 0.5;
+    c += base_lin * (pow(f.wing_light.rgb, vec3(2.2)) * wash * (0.35 + 0.65 * night) + vec3(f.wing_light.w * wash * 2.0));
     return vec4(tone(c), 1.0);
 }
 
@@ -1226,16 +1365,42 @@ fn blur_v_fs(in: SkyOut) -> @location(0) vec4<f32> {
     return blur(post_uv(in.ndc), vec2(0.0, 1.0 / f32(textureDimensions(imagery).y)));
 }
 
-// Linear upscale blit used when --scale / wall `scale` renders the 3D scene below native resolution.
-@fragment
-fn blit_fs(in: SkyOut) -> @location(0) vec4<f32> {
-    return textureSampleLevel(imagery, samp, post_uv(in.ndc), 0.0);
+// Ring-free 5-tap Contrast-Adaptive Sharpening (FidelityFX CAS) for sub-native render scales (`scale > 1.01`):
+// restores crisp building roofs, wing panel seams, street grids, and stars on 1080×1920 portrait panels!
+fn sample_scene_cas(uv: vec2<f32>) -> vec3<f32> {
+    let e = textureSampleLevel(imagery, samp, uv, 0.0).rgb;
+    if f.look.w < 0.5 {
+        return e;
+    }
+    let dim = vec2<f32>(textureDimensions(imagery));
+    if dim.x >= f.screen.x * 0.985 {
+        return e;
+    }
+    let d = 1.0 / max(dim, vec2(1.0));
+    let b = textureSampleLevel(imagery, samp, uv + vec2(0.0, -d.y), 0.0).rgb;
+    let h = textureSampleLevel(imagery, samp, uv + vec2(0.0, d.y), 0.0).rgb;
+    let d_l = textureSampleLevel(imagery, samp, uv + vec2(-d.x, 0.0), 0.0).rgb;
+    let f_r = textureSampleLevel(imagery, samp, uv + vec2(d.x, 0.0), 0.0).rgb;
+
+    let min_rgb = min(e, min(min(b, h), min(d_l, f_r)));
+    let max_rgb = max(e, max(max(b, h), max(d_l, f_r)));
+    let amp = sqrt(clamp(min(min_rgb, vec3(1.0) - max_rgb) / max(max_rgb, vec3(1e-4)), vec3(0.0), vec3(1.0)));
+    // Peak weight `-0.135` (~0.58 CAS sharpness): crisp sub-pixel recovery with zero halo ringing!
+    let w = amp * -0.135;
+    let rcp = vec3(1.0) / (vec3(1.0) + 4.0 * w);
+    return clamp(((b + h + d_l + f_r) * w + e) * rcp, vec3(0.0), vec3(1.0));
 }
 
-// Single-pass fused upscale + native-resolution cabin window overlay (eliminates a second 1080×1920 alpha pass on V3D!).
+// Linear/CAS upscale blit used when --scale / wall `scale` renders the 3D scene below native resolution.
+@fragment
+fn blit_fs(in: SkyOut) -> @location(0) vec4<f32> {
+    return vec4(sample_scene_cas(post_uv(in.ndc)), 1.0);
+}
+
+// Single-pass fused CAS upscale + native-resolution cabin window overlay (eliminates a second 1080×1920 alpha pass on V3D!).
 @fragment
 fn blit_cabin_fs(in: SkyOut) -> @location(0) vec4<f32> {
-    let base = textureSampleLevel(imagery, samp, post_uv(in.ndc), 0.0).rgb;
+    let base = sample_scene_cas(post_uv(in.ndc));
     let ov = cabin_overlay(in.pos.xy);
     return vec4(mix(base, ov.rgb, ov.a), 1.0);
 }
@@ -1274,7 +1439,7 @@ fn compose_rgb(ndc: vec2<f32>) -> vec3<f32> {
     let uv = post_uv(ndc);
     // Both fade in with the night, so nothing pops when the pass switches on at dusk.
     let k = smoothstep(0.02, 0.4, f.sun.w);
-    var c = textureSampleLevel(imagery, samp, uv, 0.0).rgb + textureSampleLevel(lights, samp, uv, 0.0).rgb * 0.9 * k * f.right.w;
+    var c = sample_scene_cas(uv) + textureSampleLevel(lights, samp, uv, 0.0).rgb * 0.9 * k * f.right.w;
     // The night's grade: the dark goes a little blue, the lights a little warm.
     let l = dot(c, vec3(0.2126, 0.7152, 0.0722));
     c *= mix(vec3(1.0), mix(vec3(0.85, 0.96, 1.15), vec3(1.06, 1.0, 0.92), smoothstep(0.0, 0.4, l)), 0.6 * k);

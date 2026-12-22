@@ -68,6 +68,7 @@ struct ApplianceSettings {
     update_url: String,
     /// Optional persisted screen position override (`"left"` | `"center"` | `"right"` | `"solo"`).
     screen_position: Option<String>,
+    touch_rotate: u32,
     schedule_enabled: bool,
     sleep_hour: f64,
     wake_hour: f64,
@@ -82,6 +83,7 @@ impl Default for ApplianceSettings {
             pin: Some("1234".into()),
             update_url: std::env::var("AERO_UPDATE_URL").unwrap_or_default(),
             screen_position: None,
+            touch_rotate: 0,
             schedule_enabled: false,
             sleep_hour: 22.5,
             wake_hour: 6.5,
@@ -98,6 +100,7 @@ impl ApplianceSettings {
             "pin": self.pin,
             "updateUrl": self.update_url,
             "screenPosition": self.screen_position,
+            "touchRotate": self.touch_rotate,
             "schedule": {
                 "enabled": self.schedule_enabled,
                 "sleepHour": self.sleep_hour,
@@ -121,6 +124,9 @@ impl ApplianceSettings {
         }
         if let Some(pos) = v.get("screenPosition").and_then(Value::as_str).filter(|p| matches!(*p, "left" | "center" | "right" | "solo")) {
             s.screen_position = Some(pos.to_string());
+        }
+        if let Some(tr) = v.get("touchRotate").and_then(Value::as_u64) {
+            s.touch_rotate = (tr as u32) % 360;
         }
         if let Some(sc) = v.get("schedule").and_then(Value::as_object) {
             if let Some(en) = sc.get("enabled").and_then(Value::as_bool) {
@@ -749,6 +755,7 @@ pub fn start(preferred_port: u16, boot_seed_json: Option<String>, load_persisted
     let appliance_path = media_dir.join(".appliance.json");
     let appliance = ApplianceSettings::load(&appliance_path, pin);
     CLOCK_OFFSET_SEC.store(appliance.clock_offset_sec, Ordering::Relaxed);
+    crate::touch_evdev::set_touch_rotation_deg(appliance.touch_rotate);
     let (initial, init_ver) = if load_persisted
         && let Ok(saved) = std::fs::read_to_string(&config_path)
         && let Some(stamped) = stamp_push(&saved, 2, 0.0)
@@ -881,12 +888,12 @@ fn finish_stream(s: &mut TcpStream) {
     let _ = s.shutdown(Shutdown::Write);
 }
 
-/// Returns true only when `place`, `weather`, or `scale` changed (requiring a 3D scene rebuild).
+/// Returns true only when `place` or `weather` changed (requiring a 3D scene rebuild; `scale` now resizes live in 0 ms!).
 fn requires_scene_reload(prev_json: &str, next_json: &str) -> bool {
     let (Some(a), Some(b)) = (crate::wall::parse(prev_json), crate::wall::parse(next_json)) else {
         return true;
     };
-    a.place != b.place || a.weather != b.weather || a.scale != b.scale
+    a.place != b.place || a.weather != b.weather
 }
 
 fn spawn_updater_command(state: Arc<Mutex<State>>, args: Vec<String>, env_url: Option<String>) {
@@ -1031,6 +1038,51 @@ fn handle(mut s: TcpStream, state: &Arc<Mutex<State>>) {
             let resp = json!({ "ok": true, "version": short_ver, "sha256": sha, "action": "verified_and_staged_preview" }).to_string();
             return respond(&mut s, "200 OK", "application/json", resp.as_bytes());
         }
+    }
+
+    // 3-Pi Distributed Precompute Mesh Cache: stream pre-baked `AEROGND2` calibrated ground packs to sibling Pis
+    // (or proxy-fetch from whichever sibling Pi in `panes` pre-baked that shard!).
+    if method == "GET" && let Some(raw_key) = path.strip_prefix("/api/mesh/cache/") {
+        let Some(safe_key) = crate::cache::sanitize_key(raw_key) else {
+            return respond(&mut s, "400 Bad Request", "text/plain", b"invalid cache key");
+        };
+        let local_only = query_param(query, "local").as_deref() == Some("1");
+        let mut pack = crate::cache::read_raw_pack(&safe_key);
+        if pack.is_none() && !local_only {
+            let peer_ips: Vec<(String, u16)> = state
+                .lock()
+                .map(|g| {
+                    let p = g.port;
+                    g.panes
+                        .keys()
+                        .filter(|ip| *ip != &peer_ip && *ip != "127.0.0.1")
+                        .map(|ip| (ip.clone(), p))
+                        .collect()
+                })
+                .unwrap_or_default();
+            for (ip, port) in peer_ips {
+                let origin = format!("http://{ip}:{port}");
+                if let Some(bytes) = crate::cache::fetch_peer_pack(&origin, &format!("{safe_key}?local=1"))
+                    .or_else(|| crate::cache::fetch_peer_pack(&origin, &safe_key))
+                {
+                    let _ = crate::cache::write_raw_pack(&safe_key, &bytes);
+                    pack = Some(bytes);
+                    break;
+                }
+            }
+        }
+        if let Some(bytes) = pack {
+            let date = format_http_date(unix_sec() as u64);
+            let _ = write!(
+                s,
+                "HTTP/1.1 200 OK\r\nDate: {date}\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nCache-Control: public, max-age=86400\r\nConnection: close\r\n\r\n",
+                bytes.len()
+            );
+            let _ = s.write_all(&bytes);
+            finish_stream(&mut s);
+            return;
+        }
+        return respond(&mut s, "404 Not Found", "text/plain", b"cache miss");
     }
 
     // 3-Pi Fleet Cascade: stream this Lead Pi's verified `aarch64` binary over LAN to `left` and `right` follower Pis!
@@ -1296,6 +1348,7 @@ fn handle(mut s: TcpStream, state: &Arc<Mutex<State>>) {
                         "pinEnabled": g.appliance.pin.is_some(),
                         "updateUrl": g.appliance.update_url,
                         "screenPosition": g.active_screen_pos,
+                        "touchRotate": crate::touch_evdev::touch_rotation_deg(),
                         "schedule": {
                             "enabled": g.appliance.schedule_enabled,
                             "sleepHour": g.appliance.sleep_hour,
@@ -1304,6 +1357,14 @@ fn handle(mut s: TcpStream, state: &Arc<Mutex<State>>) {
                             "tzOffsetHours": g.appliance.tz_offset_hours,
                         },
                         "clockOffsetSec": g.appliance.clock_offset_sec,
+                    },
+                    "touch": {
+                        "device": crate::touch_evdev::touch_device_summary(),
+                        "rotateDeg": crate::touch_evdev::touch_rotation_deg(),
+                    },
+                    "meshCache": {
+                        "cachedCount": crate::cache::list_cached_keys().len(),
+                        "peers": crate::cache::mesh_peers(),
                     },
                     "updateStatus": g.update_status,
                     "usb": usb,
@@ -1765,6 +1826,27 @@ fn handle(mut s: TcpStream, state: &Arc<Mutex<State>>) {
             .to_string();
             respond(&mut s, "200 OK", "application/json", resp.as_bytes())
         }
+        ("POST", "/api/system/touch-rotate") => {
+            if !check_pin(&head, expected_pin.as_deref()) {
+                return respond(&mut s, "401 Unauthorized", "application/json", br#"{"error":"pin_required"}"#);
+            }
+            let deg = serde_json::from_str::<Value>(&body_str)
+                .ok()
+                .and_then(|v| v.get("rotateDeg").and_then(Value::as_u64))
+                .map(|d| (d as u32) % 360)
+                .unwrap_or(0);
+            crate::touch_evdev::set_touch_rotation_deg(deg);
+            let snapped = crate::touch_evdev::touch_rotation_deg();
+            if let Ok(mut g) = state.lock() {
+                g.appliance.touch_rotate = snapped;
+                let path = g.appliance_path.clone();
+                let data = g.appliance.to_json().to_string();
+                drop(g);
+                save_persisted_config(&path, &data);
+            }
+            let resp = json!({ "ok": true, "rotateDeg": snapped }).to_string();
+            respond(&mut s, "200 OK", "application/json", resp.as_bytes())
+        }
         ("POST", "/api/system/service") => {
             if !check_pin(&head, expected_pin.as_deref()) {
                 return respond(&mut s, "401 Unauthorized", "application/json", br#"{"error":"pin_required"}"#);
@@ -1822,6 +1904,10 @@ fn handle(mut s: TcpStream, state: &Arc<Mutex<State>>) {
                 trimmed.parse::<f64>().ok().map(|fps| (fps, None, None))
             };
             if let (Some((fps, role, host)), Ok(mut g)) = (parsed, state.lock()) {
+                let peer_port = g.port;
+                if peer_ip != "127.0.0.1" && peer_ip != "unknown" {
+                    crate::cache::register_mesh_peer(&format!("http://{peer_ip}:{peer_port}"));
+                }
                 if !g.panes.contains_key(&peer_ip) && g.panes.len() >= 16
                     && let Some(oldest_key) = g.panes.iter().min_by_key(|(_, v)| v.last_seen).map(|(k, _)| k.clone())
                 {
@@ -2365,9 +2451,18 @@ const ADMIN_HTML: &str = r##"<!doctype html>
       <span id="seat-v">1.00×</span>
     </div>
     <div class="chips" style="margin-top:10px">
-      <button class="sm" onclick="setScale(1.0)" id="sc-1">1.0× Native HD</button>
-      <button class="sm" onclick="setScale(1.65)" id="sc-15">1.65× Pi 5 Optimal</button>
-      <button class="sm" onclick="setScale(2.0)" id="sc-2">2.0× High-FPS Eco</button>
+      <button class="sm" onclick="setScale(1.0)" id="sc-1">1.0× Native 1080p</button>
+      <button class="sm" onclick="setScale(1.2)" id="sc-15">1.20× Sharp CAS Optimal</button>
+      <button class="sm" onclick="setScale(1.5)" id="sc-2">1.50× High-FPS CAS</button>
+    </div>
+    <div style="margin-top:10px;padding-top:9px;border-top:1px solid rgba(255,255,255,.07)">
+      <div style="font-size:12px;color:var(--sub);margin-bottom:6px">👆 Parallel Hardware Touch (<span id="touch-dev">Detecting…</span>)</div>
+      <div class="chips">
+        <button class="sm" id="tr-0" onclick="setTouchRotate(0)">Touch 0° (Portrait)</button>
+        <button class="sm" id="tr-90" onclick="setTouchRotate(90)">Touch 90°</button>
+        <button class="sm" id="tr-180" onclick="setTouchRotate(180)">Touch 180°</button>
+        <button class="sm" id="tr-270" onclick="setTouchRotate(270)">Touch 270°</button>
+      </div>
     </div>
   </section>
 
@@ -2825,10 +2920,10 @@ function renderUI() {
   const btnR = document.getElementById("btn-ride");
   btnR.textContent = "〰 Banking & Turbulence: " + (rideOn ? "ON" : "OFF");
   btnR.className = rideOn ? "active" : "";
-  const sc = state.scale ?? 1.65;
-  document.getElementById("sc-1").className = "sm" + (Math.abs(sc - 1.0) < 0.12 ? " active" : "");
-  document.getElementById("sc-15").className = "sm" + (Math.abs(sc - 1.65) < 0.2 ? " active" : "");
-  document.getElementById("sc-2").className = "sm" + (Math.abs(sc - 2.0) < 0.15 ? " active" : "");
+  const sc = state.scale ?? 1.20;
+  document.getElementById("sc-1").className = "sm" + (Math.abs(sc - 1.0) < 0.08 ? " active" : "");
+  document.getElementById("sc-15").className = "sm" + (Math.abs(sc - 1.2) < 0.14 ? " active" : "");
+  document.getElementById("sc-2").className = "sm" + (sc >= 1.4 ? " active" : "");
   const yv = state.yawDeg ?? 20;
   const sv = state.seatSpread ?? 1.0;
   document.getElementById("yaw-deg").value = yv;
@@ -3190,6 +3285,16 @@ async function loadSystem() {
         renderSchedUI();
       }
     }
+    if (s.touch) {
+      const td = document.getElementById("touch-dev");
+      if (td) td.textContent = s.touch.device || "Ready";
+      renderTouchRotateUI(s.touch.rotateDeg || 0);
+    }
+    if (s.meshCache) {
+      const mc = s.meshCache.cachedCount || 0;
+      const peers = (s.meshCache.peers || []).length;
+      document.getElementById("sys-disk").textContent = (s.diskFreeGb != null ? `${s.diskFreeGb} GB free` : "—") + ` · ${mc}/9 prebaked` + (peers ? ` (${peers} mesh)` : "");
+    }
     if (s.wifi) {
       renderWifiStatus(s.wifi);
     }
@@ -3508,6 +3613,27 @@ function renderScreenPosUI(pos, panes) {
   }
 }
 
+function renderTouchRotateUI(deg) {
+  [0,90,180,270].forEach(d => {
+    const el = document.getElementById("tr-" + d);
+    if (el) el.classList.toggle("active", d === deg);
+  });
+}
+
+async function setTouchRotate(rotateDeg) {
+  const r = await fetch("/api/system/touch-rotate", {
+    method: "POST",
+    headers: authHeaders({"Content-Type":"application/json"}),
+    body: JSON.stringify({ rotateDeg })
+  });
+  if (r.status === 401) { showPinModal("Enter PIN to set touch orientation"); return; }
+  const d = await r.json().catch(() => ({}));
+  if (r.ok) {
+    renderTouchRotateUI(d.rotateDeg ?? rotateDeg);
+    toast(`👆 Touch orientation: ${d.rotateDeg ?? rotateDeg}°`);
+  }
+}
+
 async function setScreenPosition(position) {
   const r = await fetch("/api/system/screen-position", {
     method: "POST",
@@ -3616,7 +3742,7 @@ mod tests {
         let scale_edit = stamp_push(r#"{"place":"dubai","weather":"fair","scale":1.5}"#, 4, 100.0).unwrap();
         assert!(!requires_scene_reload(&base, &live_edit));
         assert!(requires_scene_reload(&base, &city_edit));
-        assert!(requires_scene_reload(&base, &scale_edit));
+        assert!(!requires_scene_reload(&base, &scale_edit));
         assert!(check_pin("POST /api/wall HTTP/1.1\r\nX-Aero-Pin: 1234\r\n", Some("1234")));
         assert!(!check_pin("POST /api/wall HTTP/1.1\r\nX-Aero-Pin: 0000\r\n", Some("1234")));
         assert!(!check_pin("POST /api/wall HTTP/1.1\r\n", Some("1234")));

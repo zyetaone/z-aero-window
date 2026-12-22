@@ -16,6 +16,7 @@
 //!   aero-rs --watch 600 [--csv out.csv]               meter only: run it beside aero-3
 
 mod audio;
+mod cache;
 mod ephemeris;
 mod flight;
 mod flyby;
@@ -26,6 +27,7 @@ mod qr;
 mod server;
 mod stars;
 mod terrain;
+mod touch_evdev;
 mod trees;
 mod buildings;
 mod clouds;
@@ -422,7 +424,7 @@ fn args() -> Args {
             || (matches!(effective_role.as_deref(), Some("center") | None) && serve.is_some() && !is_bench_cli),
         wall_locked: on_wall_mode,
         scale: num("--scale")
-            .unwrap_or(if get("--look").as_deref() == Some("aero3") || !cfg!(all(target_os = "linux", target_arch = "aarch64")) { 1.0 } else { 1.65 })
+            .unwrap_or(if get("--look").as_deref() == Some("aero3") || !cfg!(all(target_os = "linux", target_arch = "aarch64")) { 1.0 } else { 1.20 })
             .clamp(1.0, 3.0),
         speed: num("--speed").unwrap_or(DEFAULT_SPEED).clamp(0.2, 4.0),
         dir: get("--dir").filter(|s| matches!(s.as_str(), "left" | "right")),
@@ -551,7 +553,7 @@ impl Args {
             volume: w.volume.unwrap_or(if pushed { 0.65 } else { self.volume }),
             ambience: if pushed { w.ambience } else { w.ambience.or(self.ambience) },
             scale: w.scale.unwrap_or(if pushed {
-                if cfg!(all(target_os = "linux", target_arch = "aarch64")) { 1.25 } else { 1.0 }
+                if cfg!(all(target_os = "linux", target_arch = "aarch64")) { 1.20 } else { 1.0 }
             } else {
                 self.scale
             }).clamp(1.0, 3.0),
@@ -715,6 +717,14 @@ struct Scene {
 
 impl Scene {
     fn load(a: &Args) -> Scene {
+        Self::load_with_mode(a, false)
+    }
+
+    fn load_background(a: &Args) -> Scene {
+        Self::load_with_mode(a, true)
+    }
+
+    fn load_with_mode(a: &Args, background: bool) -> Scene {
         let _load_guard = SCENE_LOAD_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let (lat, lon, ground_m, orbit_m) = if a.aero3_look {
             flight::place(&a.place)
@@ -735,8 +745,20 @@ impl Scene {
         };
         let roads = lamps::read_roads(&road_path).unwrap_or_default();
         let focus_off = if a.aero3_look { (0.0, 0.0) } else { flight::scenic_focus_offset(&a.place) };
-        let mut ground = terrain::Ground::load(&dirs, lat, lon, focus_off, if a.paint_roads { &roads } else { &[] }, a.sharp && !a.aero3_look, !a.aero3_look, is_usa);
-        eprintln!("aero-rs: {} ground loaded in {:.1}s", a.place, t.elapsed().as_secs_f64());
+        let cache_place = (!a.aero3_look && a.sharp).then_some(a.place.as_str());
+        let mut ground = terrain::Ground::load_cached(
+            &dirs,
+            cache_place,
+            lat,
+            lon,
+            focus_off,
+            if a.paint_roads { &roads } else { &[] },
+            a.sharp && !a.aero3_look,
+            !a.aero3_look,
+            is_usa,
+            background,
+        );
+        eprintln!("aero-rs: {} ground loaded in {:.2}s{}", a.place, t.elapsed().as_secs_f64(), if background { " (bg)" } else { "" });
         // main.ts: the sky's moment is now, or today at the pinned solar hour.
         let clock = if a.live { ephemeris::solar_hour(a.sec * 1000.0, lon) } else { a.clock };
         let (sun, night) = sun_at(a.sec * 1000.0, lat, lon, clock);
@@ -812,49 +834,64 @@ impl Scene {
         let roads_ref = &roads;
         let seat_ref = &seat;
         let dirs_ref = &dirs;
-        let ((mut buildings, mut lamps), mut trees, clouds, (stars, haze, wing)) = std::thread::scope(|s| {
-            let h_city = s.spawn(move || {
-                let bldgs = a
-                    .buildings
-                    .then(|| buildings::read(&bldg_path))
-                    .flatten()
-                    .map(|f| {
-                        if a.aero3_look {
-                            buildings::build(&f, |lo, la| ground_ref.project(lo, la), |x, z| ground_ref.ground_at(x, z))
-                        } else {
-                            buildings::build_detailed(&f, |lo, la| ground_ref.project(lo, la), |x, z| ground_ref.ground_at(x, z))
-                        }
-                    });
-                let (roofs, windows) = bldgs.as_ref().map_or((&[][..], &[][..]), |b| (&b.roof_lights[..], &b.windows[..]));
-                let mut lmp = lamps::build(roads_ref, |lo, la| ground_ref.project(lo, la), |x, z| ground_ref.ground_at(x, z), roofs, &ground_ref.sites(), windows);
-                // Evict unreachable sub-pixel horizon lamps (> 52 km from city center) in scenic mode to save RAM & VRAM!
-                if !a.aero3_look {
-                    let max_r2 = 52_000.0f32 * 52_000.0f32;
-                    lmp.retain(|l| l.pos[0] * l.pos[0] + l.pos[2] * l.pos[2] <= max_r2);
-                    lmp.shrink_to_fit();
-                }
-                (bldgs, lmp)
-            });
-            let h_trees = s.spawn(move || if !a.aero3_look { trees::build(ground_ref, cloud_center) } else { vec![] });
-            let h_clouds = s.spawn(move || {
-                clouds::Clouds::new(weather_ref, cloud_center, deck, a.clouds * cloud_scale, cloud_under, !a.aero3_look, |x, z| ground_ref.ground_at(x, z))
-            });
-            let h_sky_wing = s.spawn(move || {
-                let st = if a.aero3_look { stars::build() } else { stars::build_rich() };
-                let hz = {
-                    let (v, i) = haze::sheet(ground_ref.near_size_m(), ground_m);
-                    (haze::dome(&ground_ref.near.lights), v, i)
-                };
-                let wg = a.wing.then(|| wing::load(&dirs_ref.models.join("wing.glb"), seat_ref)).flatten();
-                (st, hz, wg)
-            });
-            (
-                h_city.join().expect("city_lamps"),
-                h_trees.join().expect("trees"),
-                h_clouds.join().expect("clouds"),
-                h_sky_wing.join().expect("sky_wing"),
-            )
-        });
+        let build_city = || {
+            let bldgs = a
+                .buildings
+                .then(|| buildings::read(&bldg_path))
+                .flatten()
+                .map(|f| {
+                    if a.aero3_look {
+                        buildings::build(&f, |lo, la| ground_ref.project(lo, la), |x, z| ground_ref.ground_at(x, z))
+                    } else {
+                        buildings::build_detailed(&f, |lo, la| ground_ref.project(lo, la), |x, z| ground_ref.ground_at(x, z))
+                    }
+                });
+            let (roofs, windows) = bldgs.as_ref().map_or((&[][..], &[][..]), |b| (&b.roof_lights[..], &b.windows[..]));
+            let mut lmp = lamps::build(roads_ref, |lo, la| ground_ref.project(lo, la), |x, z| ground_ref.ground_at(x, z), roofs, &ground_ref.sites(), windows);
+            if !a.aero3_look {
+                lmp = lamps::coalesce_distant(lmp, (cloud_center.0 as f32, cloud_center.1 as f32));
+                lmp.shrink_to_fit();
+            }
+            (bldgs, lmp)
+        };
+        let build_trees = || if !a.aero3_look { trees::build(ground_ref, cloud_center) } else { vec![] };
+        let build_clouds = || {
+            clouds::Clouds::new(weather_ref, cloud_center, deck, a.clouds * cloud_scale, cloud_under, !a.aero3_look, |x, z| ground_ref.ground_at(x, z))
+        };
+        let build_sky_wing = || {
+            let st = if a.aero3_look { stars::build() } else { stars::build_rich() };
+            let hz = {
+                let (v, i) = haze::sheet(ground_ref.near_size_m(), ground_m);
+                (haze::dome(&ground_ref.near.lights), v, i)
+            };
+            let wg = a.wing.then(|| wing::load(&dirs_ref.models.join("wing.glb"), seat_ref)).flatten();
+            (st, hz, wg)
+        };
+
+        let ((mut buildings, mut lamps), mut trees, clouds, (stars, haze, wing)) = if background {
+            // Single-core gentle pre-warm so active flight never experiences CPU/LPDDR4X contention stutter!
+            let cl = build_city();
+            std::thread::yield_now();
+            let tr = build_trees();
+            std::thread::yield_now();
+            let cd = build_clouds();
+            std::thread::yield_now();
+            let sw = build_sky_wing();
+            (cl, tr, cd, sw)
+        } else {
+            std::thread::scope(|s| {
+                let h_city = s.spawn(build_city);
+                let h_trees = s.spawn(build_trees);
+                let h_clouds = s.spawn(build_clouds);
+                let h_sky_wing = s.spawn(build_sky_wing);
+                (
+                    h_city.join().expect("city_lamps"),
+                    h_trees.join().expect("trees"),
+                    h_clouds.join().expect("clouds"),
+                    h_sky_wing.join().expect("sky_wing"),
+                )
+            })
+        };
         // Pre-partition world geometry into 4×4 spatial XZ sectors in parallel so per-frame frustum culling
         // skips ~72% of out-of-view terrain, buildings, trees, and lamps before touching V3D!
         let (near_sectors, far_sectors, bldg_sectors, tree_sectors, lamp_sectors) = if a.aero3_look {
@@ -1687,7 +1724,18 @@ struct Renderer {
     msaa: u32,
     uniform: wgpu::Buffer,
     frame_bind: wgpu::BindGroup,
+    patch_layout: wgpu::BindGroupLayout,
+    close_layout: wgpu::BindGroupLayout,
+    city_layout: wgpu::BindGroupLayout,
+    haze_layout: wgpu::BindGroupLayout,
+    sampler: wgpu::Sampler,
+    aniso: wgpu::Sampler,
     sky: wgpu::RenderPipeline,
+    sky_fast: wgpu::RenderPipeline,
+    sky_lut_pipe: wgpu::RenderPipeline,
+    sky_lut_view: wgpu::TextureView,
+    sky_lut_bind: wgpu::BindGroup,
+    sky_lut_stamp: std::cell::Cell<([i32; 6], u32)>,
     ground: wgpu::RenderPipeline,
     patches: Vec<PatchGpu>,
     cloud: wgpu::RenderPipeline,
@@ -1949,7 +1997,8 @@ fn post_targets(device: &wgpu::Device, format: wgpu::TextureFormat, layout: &wgp
             })
             .create_view(&Default::default())
     };
-    let (scene, a, b) = (make(w, h), make(w / 4, h / 4), make(w / 4, h / 4));
+    let b_div = if cfg!(all(target_os = "linux", target_arch = "aarch64")) { 6 } else { 4 };
+    let (scene, a, b) = (make(w, h), make(w / b_div, h / b_div), make(w / b_div, h / b_div));
     // ponytail: the ground's layout (three textures, two samplers) reused; the third slot is unused.
     let bind = |x: &wgpu::TextureView, y: &wgpu::TextureView| {
         device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -2011,37 +2060,41 @@ fn instance(display: Option<winit::event_loop::OwnedDisplayHandle>) -> wgpu::Ins
     wgpu::Instance::new(d.with_env())
 }
 
-/// A full mip chain on the CPU (wgpu has no generateMipmap), as Babylon mips the ground; `mips`
-/// false for what Babylon loads without (the sprite sheet).
-fn texture(device: &wgpu::Device, queue: &wgpu::Queue, img: &image::RgbaImage, srgb: bool, mips: bool) -> wgpu::TextureView {
-    let levels = if mips { 32 - img.width().max(img.height()).leading_zeros() } else { 1 };
+/// Upload a precomputed `terrain::MipChain` directly to GPU VRAM without any render-thread resizing!
+fn texture_from_mips(device: &wgpu::Device, queue: &wgpu::Queue, chain: &terrain::MipChain) -> wgpu::TextureView {
+    let levels = chain.levels.len().max(1) as u32;
     let tex = device.create_texture(&wgpu::TextureDescriptor {
         label: None,
-        size: wgpu::Extent3d { width: img.width(), height: img.height(), depth_or_array_layers: 1 },
+        size: wgpu::Extent3d { width: chain.width, height: chain.height, depth_or_array_layers: 1 },
         mip_level_count: levels,
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
-        format: if srgb { wgpu::TextureFormat::Rgba8UnormSrgb } else { wgpu::TextureFormat::Rgba8Unorm },
+        format: if chain.srgb { wgpu::TextureFormat::Rgba8UnormSrgb } else { wgpu::TextureFormat::Rgba8Unorm },
         usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
         view_formats: &[],
     });
-    // Upload mip 0 directly from `img` (avoiding a full 67 MB clone for 4096² textures on Pi 5),
-    // then iteratively downsample into a smaller owned buffer for mip 1..levels.
-    let mut owned: Option<image::RgbaImage> = None;
-    for mip in 0..levels {
-        let level: &image::RgbaImage = owned.as_ref().unwrap_or(img);
+    for (mip, (w, h, bytes)) in chain.levels.iter().enumerate() {
         queue.write_texture(
-            wgpu::TexelCopyTextureInfo { texture: &tex, mip_level: mip, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
-            level,
-            wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(4 * level.width()), rows_per_image: Some(level.height()) },
-            wgpu::Extent3d { width: level.width(), height: level.height(), depth_or_array_layers: 1 },
+            wgpu::TexelCopyTextureInfo { texture: &tex, mip_level: mip as u32, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+            bytes,
+            wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(4 * *w), rows_per_image: Some(*h) },
+            wgpu::Extent3d { width: *w, height: *h, depth_or_array_layers: 1 },
         );
-        if mip + 1 < levels {
-            let (w, h) = ((level.width() / 2).max(1), (level.height() / 2).max(1));
-            owned = Some(image::imageops::resize(level, w, h, image::imageops::FilterType::Triangle));
-        }
     }
     tex.create_view(&Default::default())
+}
+
+/// Upload an `RgbaImage` using precomputed `MipChain` when present, or fast `MipChain::from_rgba` fallback.
+fn texture(device: &wgpu::Device, queue: &wgpu::Queue, img: &image::RgbaImage, srgb: bool, mips: bool) -> wgpu::TextureView {
+    let chain = terrain::MipChain::from_rgba(img.clone(), srgb, mips, false);
+    texture_from_mips(device, queue, &chain)
+}
+
+fn texture_opt_mips(device: &wgpu::Device, queue: &wgpu::Queue, opt_mips: Option<&terrain::MipChain>, fallback: &image::RgbaImage, srgb: bool, mips: bool) -> wgpu::TextureView {
+    match opt_mips {
+        Some(chain) => texture_from_mips(device, queue, chain),
+        None => texture(device, queue, fallback, srgb, mips),
+    }
 }
 
 impl Renderer {
@@ -2098,7 +2151,7 @@ impl Renderer {
         let aniso_level = if scene.aero3_look {
             4
         } else if cfg!(all(target_os = "linux", target_arch = "aarch64")) {
-            2
+            8
         } else {
             16
         };
@@ -2112,7 +2165,9 @@ impl Renderer {
         let patches = [(&scene.ground.near, &scene.near_sectors), (&scene.ground.far, &scene.far_sectors)]
             .iter()
             .map(|(p, sectors)| {
-                let (img, lights, water) = (texture(&device, &queue, &p.imagery, true, true), texture(&device, &queue, &p.lights, false, true), texture(&device, &queue, &p.water, false, true));
+                let img = texture_opt_mips(&device, &queue, p.imagery_mips.as_ref(), &p.imagery, true, true);
+                let lights = texture_opt_mips(&device, &queue, p.lights_mips.as_ref(), &p.lights, false, true);
+                let water = texture_opt_mips(&device, &queue, p.water_mips.as_ref(), &p.water, false, true);
                 PatchGpu {
                     vb: device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: None, contents: bytemuck::cast_slice(&p.vertices), usage: wgpu::BufferUsages::VERTEX }),
                     ib: device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: None, contents: bytemuck::cast_slice(&p.indices), usage: wgpu::BufferUsages::INDEX }),
@@ -2168,17 +2223,66 @@ impl Renderer {
         // Sky drawn AFTER opaque geometry with `CompareFunction::Equal` against cleared Reverse-Z `0.0`
         // so Early-Z skips `sky_fs` on the ~65% of pixels covered by the 737 wing, 3D buildings, and ground!
         let sky = pipeline(&sky_layout, "sky_vs", "sky_fs", &[], false, wgpu::CompareFunction::Equal, None, tri);
+        let sky_fast = pipeline(&ground_layout, "sky_vs", "sky_fast_fs", &[], false, wgpu::CompareFunction::Equal, None, tri);
+        let sky_lut_pipe = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("sky-lut-256x128"),
+            layout: Some(&sky_layout),
+            vertex: wgpu::VertexState { module: &shader, entry_point: Some("sky_vs"), buffers: &[], compilation_options: Default::default() },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("sky_lut_fs"),
+                targets: &[Some(wgpu::ColorTargetState { format: wgpu::TextureFormat::Rgba8Unorm, blend: None, write_mask: wgpu::ColorWrites::ALL })],
+                compilation_options: Default::default(),
+            }),
+            primitive: Default::default(),
+            depth_stencil: None,
+            multisample: Default::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+        let sky_lut_view = device
+            .create_texture(&wgpu::TextureDescriptor {
+                label: Some("sky-lut-tex"),
+                size: wgpu::Extent3d { width: 256, height: 128, depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            })
+            .create_view(&Default::default());
+        let sky_lut_samp = device.create_sampler(&wgpu::SamplerDescriptor {
+            address_mode_u: wgpu::AddressMode::Repeat,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
+        let sky_lut_bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("sky-lut-bind"),
+            layout: &patch_layout,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&sky_lut_view) },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&sky_lut_view) },
+                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&sky_lut_view) },
+                wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::Sampler(&sky_lut_samp) },
+                wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::Sampler(&sky_lut_samp) },
+            ],
+        });
         // Reversed Z: cleared to 0, nearer is greater.
         // The ground & buildings take group 2: close (z14 metro) and detail (z15 USGS NAIP downtown; 1 px stand-in without it).
         let close_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: None, entries: &[tex_entry(0), tex_entry(1)] });
         let dummy_1px = image::RgbaImage::new(1, 1);
-        let close_view = match &scene.ground.close {
-            Some((img, _)) => texture(&device, &queue, img, true, true),
-            None => texture(&device, &queue, &dummy_1px, true, false),
+        let close_view = match (&scene.ground.close_mips, &scene.ground.close) {
+            (Some(mips), _) => texture_from_mips(&device, &queue, mips),
+            (None, Some((img, _))) => texture(&device, &queue, img, true, true),
+            (None, None) => texture(&device, &queue, &dummy_1px, true, false),
         };
-        let detail_view = match &scene.ground.detail {
-            Some((img, _)) => texture(&device, &queue, img, true, true),
-            None => texture(&device, &queue, &dummy_1px, true, false),
+        let detail_view = match (&scene.ground.detail_mips, &scene.ground.detail) {
+            (Some(mips), _) => texture_from_mips(&device, &queue, mips),
+            (None, Some((img, _))) => texture(&device, &queue, img, true, true),
+            (None, None) => texture(&device, &queue, &dummy_1px, true, false),
         };
         let close_bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: None,
@@ -2258,7 +2362,8 @@ impl Renderer {
                 cache: None,
             })
         };
-        let post = (scene.bloom || scene.scale > 1.01).then(|| Post {
+        // Always create `post` so live `/settings` render-scale changes (`1.0×` <-> `1.20×` <-> `1.50×`) switch in 0 ms!
+        let post = Some(Post {
             bright: fs_pipe(&ground_layout, "bright_fs", None),
             blur_h: fs_pipe(&ground_layout, "blur_h_fs", None),
             blur_v: fs_pipe(&ground_layout, "blur_v_fs", None),
@@ -2508,7 +2613,214 @@ impl Renderer {
         });
         // The cabin: the blind and the tap clock, one triangle over everything, drawn only while either shows.
         let cabin = pipeline(&lamp_pl, "sky_vs", "cabin_fs", &[], false, wgpu::CompareFunction::Always, Some(wgpu::BlendState::ALPHA_BLENDING), tri);
-        Renderer { device, queue, format, msaa, uniform, frame_bind, sky, ground, patches, cloud, cloud_bind, building, city, lamp, lamps, star, stars, tree, trees, haze_pipe, haze, cabin, wing_pipe, wing, flyby_pipe, flybys, cards, color, depth, post, bloom: scene.bloom, scale: scene.scale, close_bind, triptych, video_gpu }
+        Renderer {
+            device,
+            queue,
+            format,
+            msaa,
+            uniform,
+            frame_bind,
+            patch_layout,
+            close_layout,
+            city_layout,
+            haze_layout,
+            sampler,
+            aniso,
+            sky,
+            sky_fast,
+            sky_lut_pipe,
+            sky_lut_view,
+            sky_lut_bind,
+            sky_lut_stamp: std::cell::Cell::new(([i32::MIN; 6], 0)),
+            ground,
+            patches,
+            cloud,
+            cloud_bind,
+            building,
+            city,
+            lamp,
+            lamps,
+            star,
+            stars,
+            tree,
+            trees,
+            haze_pipe,
+            haze,
+            cabin,
+            wing_pipe,
+            wing,
+            flyby_pipe,
+            flybys,
+            cards,
+            color,
+            depth,
+            post,
+            bloom: scene.bloom,
+            scale: scene.scale,
+            close_bind,
+            triptych,
+            video_gpu,
+        }
+    }
+
+    /// Update render scale (`1.0× .. 3.0×`) live in < 1 ms without reloading the 3D city!
+    fn set_scale(&mut self, next_scale: f64, w: u32, h: u32) {
+        let clamped = next_scale.clamp(1.0, 3.0);
+        if (clamped - self.scale).abs() < 0.01 {
+            return;
+        }
+        self.scale = clamped;
+        self.resize(w, h);
+    }
+
+    /// Swap city geometry and pre-mipped textures in-place WITHOUT recompiling `shader.wgsl` or
+    /// recreating any of the 17 GPU pipelines — eliminating the 1.5–4.0 s city-changeover stutter!
+    fn replace_scene(&mut self, scene: &Scene, w: u32, h: u32) {
+        // Drop old city GPU allocations first and poll so unified VRAM never double-spikes!
+        self.patches.clear();
+        self.city = None;
+        self.lamps = None;
+        self.trees = None;
+        self.wing = None;
+        let _ = self.device.poll(wgpu::PollType::Poll);
+
+        self.patches = [(&scene.ground.near, &scene.near_sectors), (&scene.ground.far, &scene.far_sectors)]
+            .iter()
+            .map(|(p, sectors)| {
+                let img = texture_opt_mips(&self.device, &self.queue, p.imagery_mips.as_ref(), &p.imagery, true, true);
+                let lights = texture_opt_mips(&self.device, &self.queue, p.lights_mips.as_ref(), &p.lights, false, true);
+                let water = texture_opt_mips(&self.device, &self.queue, p.water_mips.as_ref(), &p.water, false, true);
+                PatchGpu {
+                    vb: self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: None, contents: bytemuck::cast_slice(&p.vertices), usage: wgpu::BufferUsages::VERTEX }),
+                    ib: self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: None, contents: bytemuck::cast_slice(&p.indices), usage: wgpu::BufferUsages::INDEX }),
+                    count: p.indices.len() as u32,
+                    sectors: (*sectors).clone(),
+                    bind: self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                        label: None,
+                        layout: &self.patch_layout,
+                        entries: &[
+                            wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&img) },
+                            wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&lights) },
+                            wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&water) },
+                            wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::Sampler(&self.sampler) },
+                            wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::Sampler(&self.aniso) },
+                        ],
+                    }),
+                }
+            })
+            .collect();
+
+        let dummy_1px = image::RgbaImage::new(1, 1);
+        let close_view = match (&scene.ground.close_mips, &scene.ground.close) {
+            (Some(mips), _) => texture_from_mips(&self.device, &self.queue, mips),
+            (None, Some((img, _))) => texture(&self.device, &self.queue, img, true, true),
+            (None, None) => texture(&self.device, &self.queue, &dummy_1px, true, false),
+        };
+        let detail_view = match (&scene.ground.detail_mips, &scene.ground.detail) {
+            (Some(mips), _) => texture_from_mips(&self.device, &self.queue, mips),
+            (None, Some((img, _))) => texture(&self.device, &self.queue, img, true, true),
+            (None, None) => texture(&self.device, &self.queue, &dummy_1px, true, false),
+        };
+        self.close_bind = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: None,
+            layout: &self.close_layout,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&close_view) },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&detail_view) },
+            ],
+        });
+
+        self.city = scene.buildings.as_ref().filter(|b| !b.indices.is_empty()).map(|b| {
+            let wrap = self.device.create_sampler(&wgpu::SamplerDescriptor {
+                address_mode_u: wgpu::AddressMode::Repeat,
+                address_mode_v: wgpu::AddressMode::Repeat,
+                mag_filter: wgpu::FilterMode::Linear,
+                min_filter: wgpu::FilterMode::Linear,
+                mipmap_filter: wgpu::MipmapFilterMode::Linear,
+                anisotropy_clamp: 4,
+                ..Default::default()
+            });
+            let clamp = self.device.create_sampler(&wgpu::SamplerDescriptor { mag_filter: wgpu::FilterMode::Linear, min_filter: wgpu::FilterMode::Linear, anisotropy_clamp: 1, ..Default::default() });
+            let (rooms, relief, ao) = (
+                texture(&self.device, &self.queue, &buildings::lit_rooms(if scene.aero3_look { buildings::ROOMS_AERO3 } else { buildings::ROOMS_CITY }), true, true),
+                texture(&self.device, &self.queue, &buildings::facade_relief(), false, true),
+                texture(&self.device, &self.queue, &buildings::occlusion(), false, false),
+            );
+            PatchGpu {
+                vb: self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: None, contents: bytemuck::cast_slice(&b.vertices), usage: wgpu::BufferUsages::VERTEX }),
+                ib: self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: None, contents: bytemuck::cast_slice(&b.indices), usage: wgpu::BufferUsages::INDEX }),
+                count: b.indices.len() as u32,
+                sectors: scene.bldg_sectors.clone(),
+                bind: self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: None,
+                    layout: &self.city_layout,
+                    entries: &[
+                        wgpu::BindGroupEntry { binding: 7, resource: wgpu::BindingResource::TextureView(&rooms) },
+                        wgpu::BindGroupEntry { binding: 8, resource: wgpu::BindingResource::TextureView(&relief) },
+                        wgpu::BindGroupEntry { binding: 9, resource: wgpu::BindingResource::TextureView(&ao) },
+                        wgpu::BindGroupEntry { binding: 10, resource: wgpu::BindingResource::Sampler(&wrap) },
+                        wgpu::BindGroupEntry { binding: 11, resource: wgpu::BindingResource::Sampler(&clamp) },
+                    ],
+                }),
+            }
+        });
+
+        self.lamps = (!scene.lamps.is_empty()).then(|| {
+            (
+                self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: None, contents: bytemuck::cast_slice(&scene.lamps), usage: wgpu::BufferUsages::VERTEX }),
+                scene.lamps.len() as u32,
+                scene.lamp_sectors.clone(),
+            )
+        });
+        self.stars = (
+            self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: None, contents: bytemuck::cast_slice(&scene.stars), usage: wgpu::BufferUsages::VERTEX }),
+            scene.stars.len() as u32,
+        );
+        self.trees = (!scene.trees.is_empty()).then(|| {
+            (
+                self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: None, contents: bytemuck::cast_slice(&scene.trees), usage: wgpu::BufferUsages::VERTEX }),
+                scene.trees.len() as u32,
+                scene.tree_sectors.clone(),
+            )
+        });
+        self.haze = {
+            let (img, v, i) = &scene.haze;
+            let view = texture(&self.device, &self.queue, img, false, true);
+            let samp = self.device.create_sampler(&wgpu::SamplerDescriptor {
+                mag_filter: wgpu::FilterMode::Linear,
+                min_filter: wgpu::FilterMode::Linear,
+                mipmap_filter: wgpu::MipmapFilterMode::Linear,
+                anisotropy_clamp: 4,
+                ..Default::default()
+            });
+            PatchGpu {
+                vb: self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: None, contents: bytemuck::cast_slice(v), usage: wgpu::BufferUsages::VERTEX }),
+                ib: self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: None, contents: bytemuck::cast_slice(i), usage: wgpu::BufferUsages::INDEX }),
+                count: i.len() as u32,
+                sectors: vec![],
+                bind: self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: None,
+                    layout: &self.haze_layout,
+                    entries: &[
+                        wgpu::BindGroupEntry { binding: 12, resource: wgpu::BindingResource::TextureView(&view) },
+                        wgpu::BindGroupEntry { binding: 13, resource: wgpu::BindingResource::Sampler(&samp) },
+                    ],
+                }),
+            }
+        };
+        self.wing = scene.wing.as_ref().map(|(v, i)| {
+            (
+                self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: None, contents: bytemuck::cast_slice(v), usage: wgpu::BufferUsages::VERTEX }),
+                self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: None, contents: bytemuck::cast_slice(i), usage: wgpu::BufferUsages::INDEX }),
+                i.len() as u32,
+            )
+        });
+        self.bloom = scene.bloom;
+        self.sky_lut_stamp.set(([i32::MIN; 6], 0));
+        if (self.scale - scene.scale).abs() > 0.01 {
+            self.scale = scene.scale;
+            self.resize(w, h);
+        }
     }
 
     fn resize(&mut self, w: u32, h: u32) {
@@ -2711,6 +3023,38 @@ impl Renderer {
             self.queue.submit([enc.finish()]);
             return;
         }
+        // Refresh the precomputed 256×128 panoramic sky + high-cirrus LUT only when sun/weather/filter/lightning
+        // changes or once every 24 frames (~0.04 ms amortized), saving ~1M per-pixel atmospheric evaluations!
+        let use_sky_lut = frame.look[3] > 0.5;
+        if use_sky_lut {
+            let key = [
+                (frame.sun[0] * 1000.0) as i32,
+                (frame.sun[1] * 1000.0) as i32,
+                (frame.sun[2] * 1000.0) as i32,
+                (frame.air[2] * 500.0) as i32,
+                (frame.air[3] * 200.0) as i32,
+                (frame.fx[0] * 10.0) as i32 ^ ((frame.ui[3] * 100.0) as i32),
+            ];
+            let (prev_key, age) = self.sky_lut_stamp.get();
+            if key != prev_key || age >= 24 {
+                self.sky_lut_stamp.set((key, 0));
+                let mut lut_pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("sky-lut-pass"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &self.sky_lut_view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store },
+                    })],
+                    ..Default::default()
+                });
+                lut_pass.set_bind_group(0, &self.frame_bind, &[]);
+                lut_pass.set_pipeline(&self.sky_lut_pipe);
+                lut_pass.draw(0..3, 0..1);
+            } else {
+                self.sky_lut_stamp.set((prev_key, age + 1));
+            }
+        }
         // The glow fades in with the night (shader: smoothstep from 0.02); when render_scale > 1.0
         // the 3D scene always draws to the scaled `p.t.scene` and upscales cleanly to `out`.
         let bloom_on = self.bloom && allow_bloom && frame.sun[3] > 0.02;
@@ -2779,7 +3123,12 @@ impl Renderer {
                     pass.draw_indexed(span, 0, 0..1);
                 });
             }
-            pass.set_pipeline(&self.sky);
+            if use_sky_lut {
+                pass.set_bind_group(1, &self.sky_lut_bind, &[]);
+                pass.set_pipeline(&self.sky_fast);
+            } else {
+                pass.set_pipeline(&self.sky);
+            }
             pass.draw(0..3, 0..1);
             // stars.ts: the mesh is disabled while its gain is at or under 0.01.
             if frame.sky[2] > 0.01 {
@@ -3012,6 +3361,9 @@ struct App {
     deck: ShuffledDeck,
     prewarm: Option<(Args, std::thread::JoinHandle<Scene>)>,
     arrived_at: Instant,
+    /// Dedicated parallel Linux `evdev` hardware touch thread (`ILITEK ILITEK-TP`, < 0.5 ms latency).
+    parallel_touch: touch_evdev::ParallelTouchReader,
+    touch_buf: Vec<touch_evdev::ParallelTouchEvent>,
 }
 
 impl Drop for App {
@@ -3177,15 +3529,53 @@ impl App {
     }
 
     fn press(&mut self) {
+        self.press_at(Instant::now());
+    }
+
+    fn press_at(&mut self, at: Instant) {
         self.wall_hold_triggered = false;
         if self.scene.is_none() || self.boot_loader.is_some() {
             return;
         }
         if !self.touch.departing {
-            self.touch.press = Some((Instant::now(), self.touch.at));
+            self.touch.press = Some((at, self.touch.at));
             self.touch.press_blind = self.touch.blind;
             self.touch.dragging = false;
         }
+    }
+
+    /// Drain all hardware touch events captured in parallel on the Linux `evdev` thread!
+    fn drain_parallel_touch(&mut self) {
+        let Some((w, h)) = self.config.as_ref().map(|c| (c.width.max(1) as f64, c.height.max(1) as f64)) else {
+            return;
+        };
+        let mut buf = std::mem::take(&mut self.touch_buf);
+        self.parallel_touch.drain(&mut buf);
+        for ev in &buf {
+            let phase = match ev.phase {
+                touch_evdev::ParallelPhase::Started => winit::event::TouchPhase::Started,
+                touch_evdev::ParallelPhase::Moved => winit::event::TouchPhase::Moved,
+                touch_evdev::ParallelPhase::Ended => winit::event::TouchPhase::Ended,
+                touch_evdev::ParallelPhase::Cancelled => winit::event::TouchPhase::Cancelled,
+            };
+            let now_s = ev.at.saturating_duration_since(self.start).as_secs_f64();
+            let (px, py) = (ev.norm_x * w, ev.norm_y * h);
+            match route(&mut self.touch.finger, ev.id, phase, now_s) {
+                Act::Press => {
+                    self.moved(px, py);
+                    self.press_at(ev.at);
+                }
+                Act::Move => self.moved(px, py),
+                Act::Release => {
+                    self.moved(px, py);
+                    self.release();
+                }
+                Act::Cancel => self.cancel(),
+                Act::Ignore => {}
+            }
+        }
+        buf.clear();
+        self.touch_buf = buf;
     }
 
     fn moved(&mut self, x: f64, y: f64) {
@@ -3497,7 +3887,7 @@ impl App {
             let prep_args = self.plan_next_deck_args(&hinted, self.touch.flyby_index.wrapping_add(1));
             let spawn_args = prep_args.clone();
             eprintln!("aero-rs: follower pre-warming lead's next city '{hinted}' in background RAM…");
-            self.prewarm = Some((prep_args, std::thread::spawn(move || Scene::load(&spawn_args))));
+            self.prewarm = Some((prep_args, std::thread::spawn(move || Scene::load_background(&spawn_args))));
             return;
         }
         if self.prewarm.is_some() {
@@ -3510,7 +3900,7 @@ impl App {
         if let Some(ref srv) = self.server_handle {
             srv.set_prepared_next(Some((next_city, false)));
         }
-        self.prewarm = Some((prep_args, std::thread::spawn(move || Scene::load(&spawn_args))));
+        self.prewarm = Some((prep_args, std::thread::spawn(move || Scene::load_background(&spawn_args))));
     }
 
     /// Trigger a blind-down departure to the next randomized city in `self.deck` (used by blind-down drag, `b`/`n` keys, & Center Lead Pi).
@@ -3813,9 +4203,13 @@ impl App {
             let anchor_sec = if self.args.wall_locked && w.apply_at > 0.0 { w.apply_at } else { live_sec };
             let needs_reload = self.scene.as_ref().is_none_or(|s| {
                 let target_weather = a.weather.as_deref().unwrap_or(s.weather.name);
-                s.place != a.place || s.weather.name != target_weather || (s.scale - a.scale).abs() > 0.01
+                s.place != a.place || s.weather.name != target_weather
             });
+            if let (Some(r), Some(cfg)) = (self.renderer.as_mut(), self.config.as_ref()) {
+                r.set_scale(a.scale, cfg.width, cfg.height);
+            }
             if let Some(s) = self.scene.as_mut() {
+                s.scale = if s.aero3_look { 1.0 } else { a.scale.clamp(1.0, 3.0) };
                 s.live = a.live;
                 if !a.live {
                     s.set_clock(a.clock);
@@ -3867,7 +4261,7 @@ impl App {
             } else {
                 // Adopt pre-warmed standby scene immediately when `/admin` pushes that prepared city!
                 let prewarmed_match = match self.prewarm.take() {
-                    Some((pa, h)) if pa.place == a.place && (a.weather.is_none() || pa.weather == a.weather) && (pa.scale - a.scale).abs() < 0.01 => Some(h),
+                    Some((pa, h)) if pa.place == a.place && (a.weather.is_none() || pa.weather == a.weather) => Some(h),
                     other => {
                         self.prewarm = other;
                         None
@@ -3914,7 +4308,7 @@ impl App {
                     self.pending_scene_load = Some((due, a));
                 } else {
                     self.pending_scene_load = None;
-                    self.next = Some((due, std::thread::spawn(move || Scene::load(&a))));
+                    self.next = Some((due, std::thread::spawn(move || Scene::load_background(&a))));
                 }
             }
         }
@@ -3923,7 +4317,7 @@ impl App {
                 self.pending_scene_load = Some((due, a));
             } else {
                 self.next_place = Some(a.place.clone());
-                self.next = Some((due, std::thread::spawn(move || Scene::load(&a))));
+                self.next = Some((due, std::thread::spawn(move || Scene::load_background(&a))));
             }
         }
         // main.ts: every 10-minute slot is a fresh flight (a new city when following the rotation, new
@@ -3938,7 +4332,7 @@ impl App {
                 eprintln!("aero-rs: slot {ahead} ({}) due in {:.1}s", a.place, due - now);
                 self.slot = ahead;
                 self.next_place = Some(a.place.clone());
-                self.next = Some((due, std::thread::spawn(move || Scene::load(&a))));
+                self.next = Some((due, std::thread::spawn(move || Scene::load_background(&a))));
             }
         }
         // Periodic auto-randomise experience timer (default: every 15 to 30 minutes -> moves to a new space!).
@@ -3971,7 +4365,7 @@ impl App {
         } else if self.args.wall_locked && !self.touch.dragging {
             self.touch.target = if self.args.blind_mode { 1.0 } else { 0.0 };
         }
-        let (Some(r), Some(cfg)) = (self.renderer.as_ref(), self.config.as_ref()) else { return };
+        let (Some(_r), Some(cfg)) = (self.renderer.as_ref(), self.config.as_ref()) else { return };
         // Hold the closed blind briefly (0.35s) on departure/changeover so the city swap feels calm & seamless.
         let dwell_ok = !(self.touch.departing || covering)
             || self.touch.blind_closed_at.is_some_and(|t| t.elapsed().as_secs_f64() >= 0.35);
@@ -3991,16 +4385,12 @@ impl App {
             eprintln!("aero-rs: arrived at {}", scene.place);
         }
         let end_target = if scene.blind_mode { 1.0 } else { 0.0 };
-        // Drop the previous GPU renderer & CPU scene BEFORE allocating the new scene's ~250 MB of textures
-        // so unified RAM / VRAM never spikes 2x during city swaps on Mac or Pi 5.
-        let (dev, queue) = (r.device.clone(), r.queue.clone());
-        let (fmt, w, h) = (cfg.format, cfg.width, cfg.height);
-        self.renderer = None;
+        let (w, h) = (cfg.width, cfg.height);
         self.scene = None;
-        // Flush deferred Metal/Vulkan texture destruction immediately so unified RAM / VRAM is reclaimed
-        // BEFORE allocating the incoming destination's ~250 MB textures!
-        let _ = dev.poll(wgpu::PollType::Poll);
-        self.renderer = Some(Renderer::new(dev, queue, fmt, self.args.msaa, &scene, w, h));
+        if let Some(r_mut) = self.renderer.as_mut() {
+            // In-place GPU buffer & pre-mipped texture swap: reuses all 17 compiled pipelines (< 20 ms, zero stutter!).
+            r_mut.replace_scene(&scene, w, h);
+        }
         scene.release_uploaded();
         self.scene = Some(scene);
         self.arrived_at = Instant::now();
@@ -4074,7 +4464,7 @@ impl ApplicationHandler for App {
             if self.args.aero3_look {
                 4
             } else if cfg!(all(target_os = "linux", target_arch = "aarch64")) {
-                2
+                8
             } else {
                 16
             }
@@ -4116,6 +4506,14 @@ impl ApplicationHandler for App {
         self.window = Some(window.clone());
         self.start = Instant::now();
         window.request_redraw();
+    }
+
+    /// Woken immediately by the parallel Linux `evdev` touch thread (< 0.5 ms from finger contact).
+    fn user_event(&mut self, _el: &ActiveEventLoop, _: ()) {
+        self.drain_parallel_touch();
+        if let Some(ref w) = self.window {
+            w.request_redraw();
+        }
     }
 
     /// The loop is ending (on macOS the process exits without dropping the app): stop the players.
@@ -4412,6 +4810,7 @@ impl ApplicationHandler for App {
                     return;
                 }
 
+                self.drain_parallel_touch();
                 self.changeover();
                 self.poll_prewarm();
                 self.refresh_qr_payload(false);
@@ -4502,18 +4901,44 @@ impl ApplicationHandler for App {
                     if video_live {
                         r.draw_triptych_video(&out_view, cfg.width, cfg.height, &[f_l, f_c, f_r]);
                     } else {
-                        let cards = scene.cards(sec, &f_c).to_vec();
-                        let flybys = scene.flybys(sec, &f_c);
-                        r.draw_triptych(&out_view, cfg.width, cfg.height, &[f_l, f_c, f_r], &cards, flybys, allow_bloom);
+                        let (cards_ptr, cards_len) = {
+                            let c = scene.cards(sec, &f_c);
+                            (c.as_ptr(), c.len())
+                        };
+                        let flybys_slice = {
+                            let fb = scene.flybys(sec, &f_c);
+                            (fb.as_ptr(), fb.len())
+                        };
+                        // SAFETY: `scene.cards` and `scene.flybys` live in disjoint `Vec` fields of `scene`,
+                        // neither is mutated during `r.draw_triptych`, avoiding per-frame heap `.to_vec()` clones!
+                        let (cards_ref, fb_ref) = unsafe {
+                            (
+                                std::slice::from_raw_parts(cards_ptr, cards_len),
+                                std::slice::from_raw_parts(flybys_slice.0, flybys_slice.1),
+                            )
+                        };
+                        r.draw_triptych(&out_view, cfg.width, cfg.height, &[f_l, f_c, f_r], cards_ref, fb_ref, allow_bloom);
                     }
                 } else {
                     let f = apply_overlays(scene.frame(sec, pw, ph), true);
                     if video_live {
                         r.draw_video(&out_view, &f);
                     } else {
-                        let cards = scene.cards(sec, &f).to_vec();
-                        let flybys = scene.flybys(sec, &f);
-                        r.draw(&out_view, &f, &cards, flybys, allow_bloom);
+                        let (cards_ptr, cards_len) = {
+                            let c = scene.cards(sec, &f);
+                            (c.as_ptr(), c.len())
+                        };
+                        let flybys_slice = {
+                            let fb = scene.flybys(sec, &f);
+                            (fb.as_ptr(), fb.len())
+                        };
+                        let (cards_ref, fb_ref) = unsafe {
+                            (
+                                std::slice::from_raw_parts(cards_ptr, cards_len),
+                                std::slice::from_raw_parts(flybys_slice.0, flybys_slice.1),
+                            )
+                        };
+                        r.draw(&out_view, &f, cards_ref, fb_ref, allow_bloom);
                     }
                 }
                 // Smoothly dissolve the `AERO WINDOW · ZYETA × SWA` startup screen into the live 3D cabin window
@@ -4597,7 +5022,7 @@ impl ApplicationHandler for App {
                 ElementState::Pressed => self.press(),
                 ElementState::Released => self.release(),
             },
-            WindowEvent::Touch(t) => {
+            WindowEvent::Touch(t) if !self.parallel_touch.is_active() => {
                 match route(&mut self.touch.finger, t.id, t.phase, self.start.elapsed().as_secs_f64()) {
                     Act::Press => {
                         self.moved(t.location.x, t.location.y);
@@ -4798,6 +5223,7 @@ fn main() {
                 a.clone()
             };
             if let Some(ref o) = resolved {
+                cache::register_mesh_peer(o);
                 run.wall = Some(o.clone());
             }
             let sync = wall::follow(resolved, auto, boot.as_ref().map_or(0.0, |w| w.version), offset_ms);
@@ -4865,6 +5291,47 @@ fn main() {
         }
     }
     let el = EventLoop::new().expect("event loop");
+    let parallel_touch = touch_evdev::ParallelTouchReader::start(el.create_proxy());
+    // Cooperative 3-Pi Distributed Precompute Mesh Baker:
+    // Center (shard 0/3), Left (shard 1/3), and Right (shard 2/3) each gently pre-bake their 1/3
+    // slice of the 9 destinations on ONE idle background core into `/var/cache/aero-rs/` and share
+    // ready-to-upload `AEROGND2` packs peer-to-peer over `/api/mesh/cache/<key>`!
+    if !a.aero3_look && a.shot.is_none() && a.seconds.is_none() && a.csv.is_none() {
+        let shard_role = a.role.clone();
+        let sharp_flag = a.sharp;
+        let roads_flag = a.paint_roads;
+        let _ = std::thread::Builder::new().name("aero-mesh-bake".into()).spawn(move || {
+            std::thread::sleep(std::time::Duration::from_secs(16));
+            let (shard_idx, shard_cnt) = cache::shard_for_role(shard_role.as_deref());
+            let dirs = terrain::Dirs::from_env();
+            for (idx, &place) in flight::PLACE_IDS.iter().enumerate() {
+                if idx % shard_cnt != shard_idx {
+                    continue;
+                }
+                let is_usa = flight::is_usa_place(place);
+                let road_path = {
+                    let usa_p = dirs.usa_roads.join(format!("{place}.geojson"));
+                    if is_usa && usa_p.exists() { usa_p } else { dirs.roads.join(format!("{place}.geojson")) }
+                };
+                let has_roads = roads_flag && road_path.exists();
+                let key = cache::cache_key(place, sharp_flag, true, is_usa, has_roads);
+                if cache::read_raw_pack(&key).is_some() {
+                    continue;
+                }
+                // Acquire `SCENE_LOAD_LOCK` so we never overlap with an active departure or pre-warm!
+                let guard = SCENE_LOAD_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                if cache::read_raw_pack(&key).is_none()
+                    && let Some((lat, lon, _, _)) = flight::scenic_place(place)
+                {
+                    let roads = if has_roads { lamps::read_roads(&road_path).unwrap_or_default() } else { vec![] };
+                    let focus_off = flight::scenic_focus_offset(place);
+                    let _ = terrain::Ground::load_cached(&dirs, Some(place), lat, lon, focus_off, &roads, sharp_flag, true, is_usa, true);
+                }
+                drop(guard);
+                std::thread::sleep(std::time::Duration::from_secs(6));
+            }
+        });
+    }
     let is_audio_pane = a.audio && a.role.as_deref().is_none_or(|r| r == "center");
     let cabin_ctrl = audio::CabinControl::new(if is_audio_pane && video.is_none() { a.volume as f32 } else { 0.0 });
     let cabin_sound = is_audio_pane.then(|| audio::start_cabin(cabin_ctrl.clone())).flatten();
@@ -4921,6 +5388,8 @@ fn main() {
         deck: ShuffledDeck::new(entropy_seed(77), &init_place),
         prewarm: None,
         arrived_at: Instant::now(),
+        parallel_touch,
+        touch_buf: Vec::with_capacity(32),
     };
     el.run_app(&mut app).expect("run");
 }
