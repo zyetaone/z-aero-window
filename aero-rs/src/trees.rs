@@ -7,12 +7,12 @@ use crate::flight::hash;
 use crate::terrain::Ground;
 use image::RgbaImage;
 
-/// Sentinel-2 z12 pixel, m.
-const STEP_M: f64 = 37.0;
-/// The orbit's reach: from cruise a tree is a few pixels.
-const RADIUS_M: f64 = 9_000.0;
-/// Thin instances; ~1M triangles at the cap.
-const MAX_TREES: usize = 30_000;
+/// Sampling step across near-patch vegetation, m (finer density for 16 GB Pi 5).
+const STEP_M: f64 = 28.0;
+/// Reach around the orbit pin so green canopy extends across the full low-cruise horizon.
+const RADIUS_M: f64 = 13_000.0;
+/// Instanced billboard trees (~2.3 MB VRAM, 1 instanced draw call).
+const MAX_TREES: usize = 65_000;
 
 /// One tree instance: position and colour.
 #[repr(C)]
@@ -33,11 +33,12 @@ fn vegetation(r: u8, g: u8, b: u8) -> bool {
     g > r * 1.04 && g > b * 1.2 && r + g + b < 330.0
 }
 
-/// Sample the near imagery at scene metres (x, z), returning RGB if inside the image.
-fn sample_at(img: &RgbaImage, pin: (f64, f64), near_size_m: f64, x: f64, z: f64) -> Option<[u8; 3]> {
+/// Sample the near imagery at scene metres `(x, z)` (near patch is centred on scene origin `(0, 0)`,
+/// with `+x` east -> `+u` and `+z` north -> `-v`).
+fn sample_at(img: &RgbaImage, near_size_m: f64, x: f64, z: f64) -> Option<[u8; 3]> {
     let half = near_size_m / 2.0;
-    let u = (x - pin.0 + half) / near_size_m;
-    let v = (-z - pin.1 + half) / near_size_m;
+    let u = (x + half) / near_size_m;
+    let v = (-z + half) / near_size_m;
     if !(0.0..=1.0).contains(&u) || !(0.0..=1.0).contains(&v) {
         return None;
     }
@@ -60,11 +61,12 @@ pub fn build(ground: &Ground) -> Vec<Tree> {
         let mut dx = -RADIUS_M;
         while dx < RADIUS_M {
             if dx * dx + dz * dz <= RADIUS_M * RADIUS_M {
-                let (x, z) = (pin.0 + dx, -pin.1 + dz);
-                if let Some(rgb) = sample_at(img, pin, near_size_m, x, z)
-                    && vegetation(rgb[0], rgb[1], rgb[2]) {
-                        green.push((x, z, rgb));
-                    }
+                let (x, z) = (pin.0 + dx, pin.1 + dz);
+                if let Some(rgb) = sample_at(img, near_size_m, x, z)
+                    && vegetation(rgb[0], rgb[1], rgb[2])
+                {
+                    green.push((x, z, rgb));
+                }
             }
             dx += STEP_M;
         }
@@ -91,7 +93,7 @@ pub fn build(ground: &Ground) -> Vec<Tree> {
             let h = seed + k as f64 * 7.0;
             let (a, r) = (hash(h + 1.0) * 2.0 * std::f64::consts::PI, hash(h + 2.0).powf(1.5) * STEP_M * 0.9);
             let (tx, tz) = (x + STEP_M / 2.0 + a.cos() * r, z + STEP_M / 2.0 + a.sin() * r);
-            let y = ground.ground_at(tx, -tz);
+            let y = ground.ground_at(tx, tz);
             // Mostly small, a few big: 5-23 m tall.
             let tall = 5.0 + hash(h + 3.0).powi(2) * 18.0;
             // Greens of the place: a base canopy green leaning 40% to the pixel.

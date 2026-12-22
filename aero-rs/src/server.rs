@@ -21,12 +21,21 @@ use std::collections::BTreeMap;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const SCENE_APPLY_SEC: f64 = 3.5;
 const LIVE_APPLY_SEC: f64 = 0.0;
 const MAX_UPLOAD_BYTES: usize = 150 * 1024 * 1024; // 150 MB
+const MAX_CONNS: usize = 32;
+
+struct ConnGuard(Arc<AtomicUsize>);
+impl Drop for ConnGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
 
 #[derive(Clone, Default)]
 struct PaneHealth {
@@ -169,10 +178,19 @@ pub fn start(preferred_port: u16) -> Option<u16> {
     let media_dir = default_media_dir();
     let mdns_host = crate::qr::local_mdns_host();
     let state = Arc::new(Mutex::new(State { wall_json: initial, version: 1, panes: BTreeMap::new(), media_dir, port, mdns_host }));
+    let active_conns = Arc::new(AtomicUsize::new(0));
     std::thread::spawn(move || {
         for stream in listener.incoming().flatten() {
+            if active_conns.load(Ordering::Relaxed) >= MAX_CONNS {
+                continue;
+            }
+            active_conns.fetch_add(1, Ordering::Relaxed);
+            let guard = ConnGuard(Arc::clone(&active_conns));
             let st = Arc::clone(&state);
-            std::thread::spawn(move || handle(stream, &st));
+            std::thread::spawn(move || {
+                let _g = guard;
+                handle(stream, &st);
+            });
         }
     });
     Some(port)
@@ -620,9 +638,16 @@ const ADMIN_HTML: &str = r#"<!doctype html>
   </div>
   <div class="chips" style="margin:10px 0">
     <button onclick="setAlt(null)" id="alt-auto">Auto Flight Band</button>
-    <button onclick="setAlt(1600)">Low Skyline 1.6 km</button>
-    <button onclick="setAlt(2600)">Approach 2.6 km</button>
-    <button onclick="setAlt(5400)">High Cruise 5.4 km</button>
+    <button onclick="stepAlt(-400)">⬇ -400 m</button>
+    <button onclick="stepAlt(400)">⬆ +400 m</button>
+    <button onclick="setAlt(1400)">Low 1.4 km</button>
+    <button onclick="setAlt(2400)">Cruise 2.4 km</button>
+    <button onclick="setAlt(5400)">High 5.4 km</button>
+  </div>
+  <div class="row">
+    <label>Altitude AGL</label>
+    <input type="range" id="alt-range" min="600" max="9000" step="100" value="1800" oninput="onAltSlide(this.value)">
+    <span id="alt-val">Auto</span>
   </div>
   <div class="chips">
     <button onclick="setMode(null)" id="mode-fly">✈ Cabin Window (Bezel)</button>
@@ -671,12 +696,13 @@ const RADIOS = [
 const PRESETS = [
   { name: "City Lights", sub: "Hyderabad · 21:30 · 1.8 km", p: { place:"hyderabad", weather:"scattered", clock:21.5, alt:1800, mode:null } },
   { name: "Golden Hour", sub: "Dubai · 17:40 · 1.6 km", p: { place:"dubai", weather:"fair", clock:17.65, alt:1600, mode:null } },
-  { name: "Monsoon Storm", sub: "Mumbai · Lightning & Rain", p: { place:"mumbai", weather:"storm", clock:15.5, alt:2200, mode:null } },
-  { name: "Alpine Dawn", sub: "Himalayas · 06:25 · 5.2 km", p: { place:"himalayas", weather:"clear", clock:6.4, alt:5200, mode:null } },
+  { name: "Monsoon Storm", sub: "Mumbai · Lightning & Thunder", p: { place:"mumbai", weather:"storm", clock:15.5, alt:2200, mode:null } },
+  { name: "Alpine Dawn", sub: "Himalayas · 06:25 · 5.4 km", p: { place:"himalayas", weather:"clear", clock:6.4, alt:5400, mode:null } },
   { name: "Neon Midnight", sub: "Las Vegas · Stars & Moon", p: { place:"las_vegas", weather:"clear", clock:23.0, alt:1700, mode:null } },
-  { name: "Lakefront Clouds", sub: "Chicago · Towering · 1.9 km", p: { place:"chicago_midway", weather:"towering", clock:16.5, alt:1900, mode:null } },
-  { name: "Starry Moonrise", sub: "Himalayas · Milky Way", p: { place:"himalayas", weather:"clear", clock:22.5, alt:5400, mode:null } },
-  { name: "Coastal Sunrise", sub: "Mumbai · Low Sun & Wing", p: { place:"mumbai", weather:"fair", clock:6.45, alt:1700, mode:null } }
+  { name: "Lakefront Clouds", sub: "Chicago Midway · Towering", p: { place:"chicago_midway", weather:"towering", clock:16.5, alt:1800, mode:null } },
+  { name: "Front Range Dusk", sub: "Denver · Cirrus · 2.1 km", p: { place:"denver", weather:"cirrus", clock:18.8, alt:2100, mode:null } },
+  { name: "Prairie Twilight", sub: "Dallas · Fair · 1.7 km", p: { place:"dallas", weather:"fair", clock:19.25, alt:1700, mode:null } },
+  { name: "Sonoran Sunset", sub: "Phoenix · Hazy Gold · 1.7 km", p: { place:"phoenix", weather:"hazy", clock:18.15, alt:1700, mode:null } }
 ];
 const PLACES = [[null,"Auto Rotate"],["hyderabad","Hyderabad"],["dubai","Dubai"],["mumbai","Mumbai"],["chicago_midway","Chicago"],["las_vegas","Las Vegas"],["dallas","Dallas"],["phoenix","Phoenix"],["denver","Denver"],["himalayas","Himalayas"]];
 const WEATHERS = [[null,"Live Weather"],["clear","Clear"],["fair","Fair"],["scattered","Scattered"],["towering","Towering"],["cirrus","Cirrus"],["hazy","Hazy"],["overcast","Overcast"],["storm","Storm ⚡"]];
@@ -715,6 +741,8 @@ function renderUI() {
   document.getElementById("clk-live").className = state.clock === null ? "active" : "";
   document.getElementById("clock-val").textContent = fmtClock(state.clock);
   document.getElementById("alt-auto").className = state.alt === null ? "active" : "";
+  document.getElementById("alt-val").textContent = state.alt === null ? "Auto" : (state.alt >= 1000 ? (state.alt/1000).toFixed(1) + " km" : Math.round(state.alt) + " m");
+  if (state.alt !== null) document.getElementById("alt-range").value = state.alt;
   document.getElementById("mode-fly").className = state.mode === null ? "active" : "";
   document.getElementById("mode-proj").className = state.mode === "projection" ? "active" : "";
   document.getElementById("mode-blind").className = state.mode === "blind" ? "active" : "";
@@ -751,7 +779,18 @@ function applyPreset(i) { state.media.video = null; Object.assign(state, PRESETS
 function setField(k, v) { state.media.video = null; state[k] = v; push(); }
 function setClock(v) { state.clock = v; push(); }
 function onClockSlide(v) { state.clock = parseFloat(v); document.getElementById("clock-val").textContent = fmtClock(state.clock); clearTimeout(window._ct); window._ct = setTimeout(() => push(), 250); }
-function setAlt(v) { state.alt = v; push(); }
+function setAlt(v) { state.alt = v; push(v === null ? "Auto altitude" : "Altitude " + Math.round(v) + " m"); }
+function stepAlt(delta) {
+  const base = state.alt !== null ? state.alt : (state.place === "himalayas" ? 5400 : 1800);
+  const next = Math.max(600, Math.min(9500, Math.round((base + delta) / 100) * 100));
+  setAlt(next);
+}
+function onAltSlide(v) {
+  state.alt = parseFloat(v);
+  document.getElementById("alt-val").textContent = (state.alt/1000).toFixed(1) + " km";
+  clearTimeout(window._at);
+  window._at = setTimeout(() => push("Altitude " + Math.round(state.alt) + " m"), 200);
+}
 function setMode(v) { state.mode = v; push(); }
 function pushGains() {
   const vol = parseFloat(document.getElementById("volume").value);

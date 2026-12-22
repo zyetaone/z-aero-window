@@ -620,16 +620,23 @@ fn label_ink(p: vec2<f32>, origin: bool) -> f32 {
     return f32((glyph(i32(code)) >> u32(c.y * 5 + c.x)) & 1u);
 }
 
-// The middle of a label's letters, in its pixels: the first to the last letter that is not a space.
-fn label_mid(origin: bool) -> f32 {
+// Returns (mid_x_in_glyph_px, total_span_in_glyph_px) for the non-space letters of `label` or `origin`.
+fn label_box(origin: bool) -> vec2<f32> {
     var lo = 15;
     var hi = 0;
+    var any = false;
     for (var i = 0; i < 16; i++) {
         var code = f.label[i / 4][i % 4];
         if origin { code = f.origin[i / 4][i % 4]; }
-        if code > 0.0 { lo = min(lo, i); hi = max(hi, i); }
+        if code > 0.0 {
+            lo = min(lo, i);
+            hi = max(hi, i);
+            any = true;
+        }
     }
-    return f32(lo + hi) * 3.0 + 2.5;
+    if !any { return vec2(47.5, 6.0); }
+    let span = f32(max(hi - lo + 1, 1)) * 6.0 - 1.0;
+    return vec2(f32(lo + hi) * 3.0 + 2.5, span);
 }
 
 // Inside the heart curve (x^2 + y^2 - 1)^3 < x^2 y^3, y up, about 2.3 wide and 2 tall.
@@ -687,9 +694,11 @@ fn cabin_fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
         // Each name is centred on its own letters (label_mid), so an odd count sits true.
         let cx = f.screen.x * 0.5;
         let H = f.screen.y;
-        let px = H * 0.016;
-        let q = vec2((pos.x - cx) / px + label_mid(false), (pos.y - (edge - H * 0.47)) / px);
-        let unit = H * 0.028;
+        let max_label_w = f.screen.x * 0.68;
+        let lbox = label_box(false);
+        let px = min(H * 0.016, max_label_w / max(lbox.y, 18.0));
+        let q = vec2((pos.x - cx) / px + lbox.x, (pos.y - (edge - H * 0.47)) / px);
+        let unit = min(H * 0.028, f.screen.x * 0.092);
         let d = (pos.xy - vec2(cx - 2.9 * unit, edge - H * 0.33)) / unit;
         let hh = i32(floor(f.ui.y)) % 24;
         let mm = i32(floor(fract(f.ui.y) * 60.0));
@@ -697,8 +706,9 @@ fn cabin_fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
         // Leaving one city for the next: the origin above, fainter, and a chevron down to the destination.
         let leaving = f.origin[0] + f.origin[1] + f.origin[2] + f.origin[3];
         if leaving.x + leaving.y + leaving.z + leaving.w > 0.0 {
-            let opx = H * 0.009;
-            ink += 0.5 * label_ink(vec2((pos.x - cx) / opx + label_mid(true), (pos.y - (edge - H * 0.60)) / opx), true);
+            let obox = label_box(true);
+            let opx = min(H * 0.009, max_label_w / max(obox.y, 18.0));
+            ink += 0.5 * label_ink(vec2((pos.x - cx) / opx + obox.x, (pos.y - (edge - H * 0.60)) / opx), true);
             let v = (pos.xy - vec2(cx, edge - H * 0.525)) / opx;
             ink += 0.7 * step(abs(abs(v.x) - (3.0 - v.y)), 0.7) * step(0.0, v.y) * step(v.y, 3.0);
         }

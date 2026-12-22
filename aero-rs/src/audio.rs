@@ -29,8 +29,8 @@ const LOOP_SEC: u32 = 20;
 const SYNTH_RATE: u32 = 24_000;
 const BLOCK_FRAMES: usize = 960; // 40 ms at 24 kHz
 
-pub const VIDEO_W: u32 = 1280;
-pub const VIDEO_H: u32 = 720;
+pub const VIDEO_W: u32 = 1920;
+pub const VIDEO_H: u32 = 1080;
 const VIDEO_FRAME_BYTES: usize = (VIDEO_W as usize) * (VIDEO_H as usize) * 4;
 
 /// Live flight & cabin parameters updated by the render loop to drive real-time cabin synthesis.
@@ -603,7 +603,7 @@ pub fn start_music(origin: Option<&str>, tracks: &[String], volume: f64) -> Opti
 
 /// Live `ffmpeg` -> `wgpu` RGBA frame decoder (`1280×720` @ 30 fps) + synced audio companion
 /// so video plays natively inside the cabin window glass, across 3-window walls, or on Projection Surfaces!
-type VideoSlot = Arc<Mutex<Option<(u64, Vec<u8>)>>>;
+type VideoSlot = Arc<Mutex<Option<(u64, Arc<Vec<u8>>)>>>;
 
 pub struct VideoStream {
     stop: Arc<AtomicBool>,
@@ -655,7 +655,7 @@ impl VideoStream {
                     &url,
                     "-an",
                     "-vf",
-                    "scale=1280:720:force_original_aspect_ratio=increase,crop=1280:720,fps=30",
+                    "scale=1920:1080:force_original_aspect_ratio=increase,crop=1920:1080,fps=30",
                     "-pix_fmt",
                     "rgba",
                     "-f",
@@ -677,14 +677,18 @@ impl VideoStream {
                 };
                 *bg_dec.lock().unwrap() = Some(child);
 
-                let mut buf = vec![0u8; VIDEO_FRAME_BYTES];
-                while !bg_stop.load(Ordering::Relaxed) {
-                    if stdout.read_exact(&mut buf).is_err() {
+                loop {
+                    if bg_stop.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let mut frame = vec![0u8; VIDEO_FRAME_BYTES];
+                    if stdout.read_exact(&mut frame).is_err() {
                         break;
                     }
                     seq = seq.wrapping_add(1);
+                    let shared = Arc::new(frame);
                     if let Ok(mut slot) = bg_latest.lock() {
-                        *slot = Some((seq, buf.clone()));
+                        *slot = Some((seq, shared));
                     }
                 }
                 if let Some(mut c) = bg_dec.lock().unwrap().take() {
@@ -704,10 +708,10 @@ impl VideoStream {
         self.latest.lock().ok().is_some_and(|g| g.is_some())
     }
 
-    pub fn take_newer(&self, uploaded_seq: u64) -> Option<(u64, Vec<u8>)> {
+    pub fn take_newer(&self, uploaded_seq: u64) -> Option<(u64, Arc<Vec<u8>>)> {
         let guard = self.latest.lock().ok()?;
         let (seq, ref data) = *guard.as_ref()?;
-        (seq != uploaded_seq).then(|| (seq, data.clone()))
+        (seq != uploaded_seq).then(|| (seq, Arc::clone(data)))
     }
 }
 

@@ -457,7 +457,7 @@ impl Scene {
             cards: Vec::with_capacity(clouds::MAX),
             lat: lat * flight::RAD,
             lst,
-            stars: stars::build(),
+            stars: if a.aero3_look { stars::build() } else { stars::build_rich() },
             haze,
             yaw: a.yaw,
             yaw_deg: a.yaw_deg,
@@ -655,8 +655,9 @@ impl Scene {
             } else {
                 0.0
             };
+            let rate = if self.alt.is_some() { 3.2 } else { 1.4 };
             let y_now = match self.smooth_y.get() {
-                Some(prev_y) if dt > 0.0 => prev_y + (target_y - prev_y) * (1.0 - (-dt * 1.4).exp()),
+                Some(prev_y) if dt > 0.0 => prev_y + (target_y - prev_y) * (1.0 - (-dt * rate).exp()),
                 Some(prev_y) if triptych_pane.is_some() => prev_y,
                 _ => target_y,
             };
@@ -742,6 +743,25 @@ impl Scene {
             // w: the sky's own high cloud: whole part its cover in hundredths (the day's cirrus tier), fraction its kind.
             ui: [0.0, self.clock as f32, 0.0, (self.weather.cover[2] * 40.0).min(99.0).floor() as f32 + (flight::hash(self.weather.seed + 21.0) * 0.98) as f32],
         }
+    }
+
+    fn current_agl(&self) -> f64 {
+        if let Some(a) = self.alt {
+            a
+        } else if let Some(y) = self.smooth_y.get() {
+            (y - self.ground_m).max(600.0)
+        } else if self.place == "himalayas" {
+            self.track.cruise_m.max(5_400.0)
+        } else {
+            self.track.cruise_m * 0.44
+        }
+    }
+
+    fn step_alt(&mut self, delta_m: f64) {
+        let min_agl = if self.place == "himalayas" { 1_850.0 } else { 600.0 };
+        let next = (self.current_agl() + delta_m).clamp(min_agl, 12_000.0);
+        self.alt = Some(next);
+        eprintln!("aero-rs: altitude {next:.0} m AGL");
     }
 
     /// Live flight telemetry snapshot `(alt_agl_m, bank_rad, turbulence, rain, bolt)` for the 24 kHz cabin audio synth.
@@ -1871,6 +1891,7 @@ struct App {
     /// The wall's live sync handle (pushes + lead clock offset + auto-discovery), and a pending changeover.
     wall: Option<wall::WallSync>,
     next: Option<(f64, std::thread::JoinHandle<Scene>)>,
+    pending_scene_load: Option<(f64, Args)>,
     /// Frames in a row with no surface texture: X restarted or the device was lost.
     lost: u32,
     /// The visit slot flying (or being built), and the wall as last pushed: the slot rollover's plan.
@@ -2276,6 +2297,20 @@ impl App {
             } else {
                 eprintln!("aero-rs: wall v{} ({}) due in {:.1}s", w.version, a.place, due - now);
                 self.next_place = Some(a.place.clone());
+                if self.next.as_ref().is_some_and(|(_, h)| !h.is_finished()) {
+                    // Coalesce rapid preset taps so at most ONE heavy background `Scene::load` runs at a time.
+                    self.pending_scene_load = Some((due, a));
+                } else {
+                    self.pending_scene_load = None;
+                    self.next = Some((due, std::thread::spawn(move || Scene::load(&a))));
+                }
+            }
+        }
+        if let Some((due, a)) = self.pending_scene_load.take() {
+            if self.next.as_ref().is_some_and(|(_, h)| !h.is_finished()) {
+                self.pending_scene_load = Some((due, a));
+            } else {
+                self.next_place = Some(a.place.clone());
                 self.next = Some((due, std::thread::spawn(move || Scene::load(&a))));
             }
         }
@@ -2462,18 +2497,14 @@ impl ApplicationHandler for App {
                         s.set_clock(s.clock + 1.0);
                     }
                 }
-                Key::Named(NamedKey::ArrowUp) => {
+                Key::Named(NamedKey::ArrowUp) | Key::Named(NamedKey::PageUp) => {
                     if let Some(s) = self.scene.as_mut() {
-                        let next = (s.alt.unwrap_or(s.track.cruise_m * 0.44) + 350.0).clamp(750.0, 12_000.0);
-                        s.alt = Some(next);
-                        eprintln!("aero-rs: altitude {next:.0} m AGL");
+                        s.step_alt(400.0);
                     }
                 }
-                Key::Named(NamedKey::ArrowDown) => {
+                Key::Named(NamedKey::ArrowDown) | Key::Named(NamedKey::PageDown) => {
                     if let Some(s) = self.scene.as_mut() {
-                        let next = (s.alt.unwrap_or(s.track.cruise_m * 0.44) - 350.0).clamp(750.0, 12_000.0);
-                        s.alt = Some(next);
-                        eprintln!("aero-rs: altitude {next:.0} m AGL");
+                        s.step_alt(-400.0);
                     }
                 }
                 Key::Character(ref ch) => match ch.as_str() {
@@ -2543,8 +2574,8 @@ impl ApplicationHandler for App {
                     "4" => self.depart_preset("Alpine Dawn", "himalayas", "clear", 6.4, 5200.0),
                     "5" => self.depart_preset("Neon Midnight", "las_vegas", "clear", 23.0, 1700.0),
                     "6" => self.depart_preset("Lakefront Clouds", "chicago_midway", "towering", 16.5, 1900.0),
-                    "7" => self.depart_preset("Starry Moonrise", "himalayas", "clear", 22.5, 5400.0),
-                    "8" => self.depart_preset("Coastal Sunrise", "mumbai", "fair", 6.45, 1700.0),
+                    "7" => self.depart_preset("Front Range Dusk", "denver", "cirrus", 18.8, 2100.0),
+                    "8" => self.depart_preset("Sonoran Sunset", "phoenix", "hazy", 18.15, 1700.0),
                     _ => {}
                 },
                 _ => {}
@@ -2701,6 +2732,17 @@ impl ApplicationHandler for App {
                     return;
                 }
                 window.request_redraw();
+            }
+            WindowEvent::MouseWheel { delta, .. } if !self.args.wall_locked => {
+                let dy = match delta {
+                    winit::event::MouseScrollDelta::LineDelta(_, y) => y as f64 * 220.0,
+                    winit::event::MouseScrollDelta::PixelDelta(p) => p.y * 2.5,
+                };
+                if dy.abs() > 1.0
+                    && let Some(s) = self.scene.as_mut()
+                {
+                    s.step_alt(dy.clamp(-600.0, 600.0));
+                }
             }
             WindowEvent::CursorMoved { position, .. } => self.moved(position.x, position.y),
             WindowEvent::MouseInput { state, button: winit::event::MouseButton::Left, .. } => match state {
@@ -2939,6 +2981,7 @@ fn main() {
         start: Instant::now(),
         wall,
         next: None,
+        pending_scene_load: None,
         lost: 0,
         slot: flight::slot_at(slot_now),
         last_wall,

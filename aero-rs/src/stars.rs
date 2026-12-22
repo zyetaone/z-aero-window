@@ -8,6 +8,7 @@ use crate::flight::{noise1, Rng, RAD};
 /// The catalogue, read from aero-3's own vendored copy so the two never drift.
 const CATALOGUE: &str = include_str!("../../aero-3/src/world/sky/star-catalogue.ts");
 const MILKY_WAY_POINTS: usize = 9_000;
+const MILKY_WAY_RICH_POINTS: usize = 24_000;
 
 /// One point: RA and Dec (radians) and its colour before the night's fade.
 #[repr(C)]
@@ -47,10 +48,10 @@ fn yale() -> Vec<[f64; 4]> {
 }
 
 /// stars.ts milkyWay: (ra°, dec°, k) along the galactic plane.
-fn milky_way(seed: f64) -> Vec<[f64; 3]> {
+fn milky_way(seed: f64, count: usize) -> Vec<[f64; 3]> {
     let mut r = Rng::new(seed);
     let (ra_g, dec_g, l_ncp) = (192.85948 * RAD, 27.12825 * RAD, 122.932 * RAD);
-    (0..MILKY_WAY_POINTS)
+    (0..count)
         .map(|_| {
             let l = 2.0 * std::f64::consts::PI * r.next();
             let b = (r.next() + r.next() + r.next() - 1.5) * 9.0 * RAD;
@@ -65,8 +66,17 @@ fn milky_way(seed: f64) -> Vec<[f64; 3]> {
         .collect()
 }
 
-/// createStars' points and colours, in its order: the catalogue, then the galaxy.
+/// createStars' points and colours, in its order: the catalogue, then the galaxy (`aero-3` count).
 pub fn build() -> Vec<Star> {
+    build_with_galaxy(MILKY_WAY_POINTS)
+}
+
+/// Richer 32k-star sky for 16 GB Raspberry Pi 5 (`!aero3_look`), keeping `--look aero3` untouched.
+pub fn build_rich() -> Vec<Star> {
+    build_with_galaxy(MILKY_WAY_RICH_POINTS)
+}
+
+fn build_with_galaxy(galaxy_points: usize) -> Vec<Star> {
     let star = |ra: f64, dec: f64, c: [f64; 3]| Star { ra_dec: [(ra * RAD) as f32, (dec * RAD) as f32], color: c.map(|v| v as f32) };
     let yale = yale().into_iter().map(|[ra, dec, vmag, bv]| {
         // Magnitude to brightness (each step ~2.5x dimmer), B-V to a blue-white-orange tint.
@@ -74,7 +84,7 @@ pub fn build() -> Vec<Star> {
         let t = ((bv + 0.3) / 2.0).clamp(0.0, 1.0);
         star(ra, dec, [k * (0.75 + 0.25 * t), k * (0.85 - 0.05 * t), k * (1.0 - 0.35 * t)])
     });
-    let galaxy = milky_way(0x9a1ac as f64).into_iter().map(|[ra, dec, k]| star(ra, dec, [k, k * 0.95, k * 0.85]));
+    let galaxy = milky_way(0x9a1ac as f64, galaxy_points).into_iter().map(|[ra, dec, k]| star(ra, dec, [k, k * 0.95, k * 0.85]));
     yale.chain(galaxy).collect()
 }
 
