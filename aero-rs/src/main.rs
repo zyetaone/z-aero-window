@@ -2567,6 +2567,14 @@ impl App {
                 }
             }
             if !needs_reload {
+                // Cancel any superseded background scene build if the operator switched back to the already-active scene!
+                self.next = None;
+                self.pending_scene_load = None;
+                self.next_place = None;
+                self.wall_covering = false;
+                if !self.touch.departing {
+                    self.touch.target = if a.blind_mode { 1.0 } else { 0.0 };
+                }
                 eprintln!("aero-rs: wall v{} applied live in-place ({})", w.version, a.place);
             } else {
                 eprintln!("aero-rs: wall v{} ({}) due in {:.1}s", w.version, a.place, due - now);
