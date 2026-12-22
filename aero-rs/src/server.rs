@@ -621,19 +621,19 @@ const ADMIN_HTML: &str = r#"<!doctype html>
 </section>
 
 <section>
-  <h2>3-Window Cabin Parallax &amp; Alignment (Left · Center · Right)</h2>
+  <h2>3-Window Cabin Wall Framing (Left · Center · Right)</h2>
   <div class="chips" style="margin-bottom:10px">
-    <button onclick="setParallax(8,1.0)">✈ Natural Cabin Rows (8° · 1.0×)</button>
-    <button onclick="setParallax(0,1.15)">Parallel Fuselage (0° · 1.15×)</button>
-    <button onclick="setParallax(24,1.0)">Wide Panorama (24° · 1.0×)</button>
+    <button onclick="setParallax(20,1.0)">✈ Full 3-Window Wing (Span 20 · Mid)</button>
+    <button onclick="setParallax(18,0.45)">Aft Wing &amp; Engine (0.45)</button>
+    <button onclick="setParallax(22,1.65)">Forward Clear Sky (1.65)</button>
   </div>
   <div class="row">
-    <label>Outer Yaw</label>
-    <input type="range" id="yaw-deg" min="0" max="36" step="1" value="10" oninput="onParallaxSlide()">
-    <span id="yaw-v">10°</span>
+    <label>Wall FOV Span</label>
+    <input type="range" id="yaw-deg" min="0" max="36" step="1" value="20" oninput="onParallaxSlide()">
+    <span id="yaw-v">20°</span>
   </div>
   <div class="row">
-    <label>Row Spacing</label>
+    <label>Fuselage Seat</label>
     <input type="range" id="seat-sp" min="0" max="2.2" step="0.05" value="1.0" oninput="onParallaxSlide()">
     <span id="seat-v">1.00×</span>
   </div>

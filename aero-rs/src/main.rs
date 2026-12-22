@@ -128,7 +128,7 @@ fn args() -> Args {
     let wall_arg = get("--wall").or_else(|| serve.map(|p| format!("http://127.0.0.1:{p}")));
     let standalone_live = !on_wall_mode && get("--clock").is_none() && get("--shot").is_none() && num("--seconds").is_none();
     let triptych = v.iter().any(|a| a == "--triptych");
-    let yaw_deg = num("--yaw").unwrap_or(if triptych { 8.0 } else { 24.0 });
+    let yaw_deg = num("--yaw").unwrap_or(if triptych { 20.0 } else { 22.0 });
     Args {
         place: get("--place").unwrap_or_else(|| "hyderabad".into()),
         clock: num("--clock").unwrap_or(12.0),
@@ -303,6 +303,7 @@ struct Scene {
     yaw_deg: f64,
     seat_spread: f64,
     role_sign: i32,
+    on_wall_role: bool,
     baked_seat_z: f64,
     triptych: bool,
     groups: [f64; 3],
@@ -403,13 +404,12 @@ impl Scene {
         // a right window the nose is to the left. A lone pane takes the visit's row, as aero-3.
         let side = flight::track_at(a.sec, ground_m, orbit_m).pose(a.sec).look.sin();
         let by_role = match (a.role.as_deref(), side < 0.0) {
-            (Some("center"), _) => Some("over"),
-            (Some("left"), false) | (Some("right"), true) => Some("ahead"),
-            (Some("left"), true) | (Some("right"), false) => Some("behind"),
+            (Some("center"), _) => Some("behind"),
+            (Some("left"), _) | (Some("right"), _) => Some("behind"),
             _ => None,
         };
         let seat = if a.triptych {
-            "over".to_string()
+            "behind".to_string()
         } else {
             a.seat
                 .clone()
@@ -460,6 +460,7 @@ impl Scene {
             yaw_deg: a.yaw_deg,
             seat_spread: a.seat_spread,
             role_sign,
+            on_wall_role: a.role.is_some(),
             baked_seat_z,
             triptych: a.triptych,
             groups: a.groups,
@@ -670,39 +671,40 @@ impl Scene {
             (self.pitch - lift).max(1.2 * flight::RAD)
         };
         let side = if p.look.sin() < 0.0 { -1.0 } else { 1.0 };
-        let (pane_yaw, extra_seat_m) = match triptych_pane {
-            Some(idx) => {
-                let pyaw = idx as f64 * self.yaw_deg * flight::RAD;
-                // Out of a right window (side > 0), the left pane (idx -1) is toward the aircraft nose (+1);
-                // out of a left window (side < 0), the right pane (idx +1) is toward the nose.
-                let nose_row = if side > 0.0 { -idx } else { idx };
-                let target_z = match nose_row {
-                    1 => 1.5 + 7.5 * self.seat_spread,
-                    -1 => 1.5 - 7.0 * self.seat_spread,
-                    _ => 1.5,
-                };
-                (pyaw, target_z - self.baked_seat_z)
-            }
-            None if self.role_sign != 0 && !self.aero3_look => {
-                let nose_row = if side > 0.0 { -self.role_sign } else { self.role_sign };
-                let target_z = match nose_row {
-                    1 => 1.5 + 7.5 * self.seat_spread,
-                    -1 => 1.5 - 7.0 * self.seat_spread,
-                    _ => 1.5,
-                };
-                (self.yaw, target_z - self.baked_seat_z)
-            }
-            None => (self.yaw, 0.0),
+        // Physical 3-window cabin wall optics (off-axis window-wall frustum slicing):
+        // One viewer inside the room looks out through 3 side-by-side cabin windows separated by dark
+        // mullions. All 3 windows share one camera plane (`fwd`, `right`, `cam_up`) and one cabin eye,
+        // eliminating horizon kinks during banking, eliminating duplicated moons/skyscrapers/winglets,
+        // and making the 737 wing + horizon + clouds flow in ONE unbroken line across both mullions!
+        // `seat_spread` (default 1.0 -> row z = +1.1 m) slides the 3-window suite fore/aft along the fuselage.
+        let wall_idx: Option<i32> = triptych_pane.or_else(|| (self.on_wall_role && !self.aero3_look).then_some(self.role_sign));
+        let (pane_yaw, extra_seat_m) = if wall_idx.is_some() {
+            let row_z = 1.1 + (self.seat_spread - 1.0) * 4.0;
+            (0.0, row_z - self.baked_seat_z)
+        } else {
+            (self.yaw, 0.0)
         };
         let q = aircraft * DQuat::from_rotation_y(p.look + pane_yaw) * DQuat::from_rotation_x(gaze_pitch);
         let (fwd, up) = ((q * DVec3::Z).as_vec3(), (q * DVec3::Y).as_vec3());
-        // Shift the passenger eye longitudinally along the fuselage nose (`aircraft * +Z`) for true parallax.
-        let eye_world = DVec3::new(x, y, z) + (aircraft * DVec3::Z) * extra_seat_m;
+        let eye_world = DVec3::new(x, y, z);
         let eye = eye_world.as_vec3();
         let wing = wing::mount_shifted(eye_world, aircraft, side, extra_seat_m).as_mat4();
         let right = up.cross(fwd).normalize();
         let cam_up = fwd.cross(right);
-        let vp = proj_reverse_lh(FOV_Y, aspect, 10.0) * view_lh(eye, fwd, up);
+        let proj = if let Some(idx) = wall_idx {
+            // Scale vertical wall FOV by pane aspect so total 3-window panorama spans ~104° at default yaw_deg=20.
+            let base_fov_deg = (20.0 + self.yaw_deg).clamp(24.0, 58.0) as f32;
+            let aspect_norm = (1.35 / aspect).clamp(0.72, 1.15);
+            let v_half = ((base_fov_deg * aspect_norm * 0.5).to_radians()).tan();
+            let u_half = v_half * aspect;
+            let mullion_gap = if triptych_pane.is_some() { 0.026 } else { 0.035 };
+            let step_u = 2.0 * u_half * (1.0 + mullion_gap);
+            let center_u = (idx as f32) * step_u;
+            proj_slice_reverse_lh(center_u - u_half, center_u + u_half, v_half, 10.0)
+        } else {
+            proj_reverse_lh(FOV_Y, aspect, 10.0)
+        };
+        let vp = proj * view_lh(eye, fwd, up);
         let (moon, _, _, moon_share) = self.moon();
         let mut qr_meta = [[0u32; 4]; 8];
         qr_meta[7][2] = u32::from(self.projection);
@@ -789,6 +791,15 @@ fn view_lh(eye: Vec3, fwd: Vec3, up: Vec3) -> Mat4 {
 fn proj_reverse_lh(fov_y: f32, aspect: f32, near: f32) -> Mat4 {
     let f = 1.0 / (fov_y / 2.0).tan();
     Mat4::from_cols(Vec4::new(f / aspect, 0.0, 0.0, 0.0), Vec4::new(0.0, f, 0.0, 0.0), Vec4::new(0.0, 0.0, 0.0, 1.0), Vec4::new(0.0, 0.0, near, 0.0))
+}
+
+/// Off-axis window-wall sub-frustum slice (`x/z in [u_min, u_max]`, `y/z in [-v_half, +v_half]`),
+/// reversed Z, infinite far plane. Keeps one flat wall plane across all 3 cabin displays.
+fn proj_slice_reverse_lh(u_min: f32, u_max: f32, v_half: f32, near: f32) -> Mat4 {
+    let sx = 2.0 / (u_max - u_min);
+    let cx = -(u_max + u_min) / (u_max - u_min);
+    let sy = 1.0 / v_half;
+    Mat4::from_cols(Vec4::new(sx, 0.0, 0.0, 0.0), Vec4::new(0.0, sy, 0.0, 0.0), Vec4::new(cx, 0.0, 0.0, 1.0), Vec4::new(0.0, 0.0, near, 0.0))
 }
 
 fn smoothstep(a: f32, b: f32, x: f32) -> f32 {
@@ -2328,16 +2339,16 @@ impl ApplicationHandler for App {
                     }
                     "0" => {
                         if let Some(s) = self.scene.as_mut() {
-                            (s.yaw_deg, s.seat_spread) = (0.0, 1.15);
-                            (self.args.yaw_deg, self.args.seat_spread) = (0.0, 1.15);
-                            eprintln!("aero-rs: parallax -> Parallel Fuselage (0° yaw, 1.15x row spread)");
+                            (s.yaw_deg, s.seat_spread) = (12.0, 1.0);
+                            (self.args.yaw_deg, self.args.seat_spread) = (12.0, 1.0);
+                            eprintln!("aero-rs: parallax -> Tight Cabin Wall (12° yaw, 0.9m window pitch)");
                         }
                     }
                     "9" => {
                         if let Some(s) = self.scene.as_mut() {
-                            (s.yaw_deg, s.seat_spread) = (24.0, 1.0);
-                            (self.args.yaw_deg, self.args.seat_spread) = (24.0, 1.0);
-                            eprintln!("aero-rs: parallax -> Wide Panorama (24° yaw, 1.00x row spread)");
+                            (s.yaw_deg, s.seat_spread) = (22.0, 1.0);
+                            (self.args.yaw_deg, self.args.seat_spread) = (22.0, 1.0);
+                            eprintln!("aero-rs: parallax -> Continuous 3-Window Panorama (22° yaw, 0.9m window pitch)");
                         }
                     }
                     "1" => self.depart_preset("City Lights", "hyderabad", "scattered", 21.5, 1800.0),
