@@ -1583,6 +1583,9 @@ impl ApplicationHandler for App {
         }
         let window = Arc::new(el.create_window(attrs).expect("window"));
         window.set_cursor_visible(self.args.windowed);
+        if self.args.windowed {
+            window.focus_window();
+        }
         let mut scene = Scene::load(&self.args);
         let inst = instance(Some(el.owned_display_handle()));
         let surface = inst.create_surface(window.clone()).expect("surface");
@@ -1681,6 +1684,13 @@ impl ApplicationHandler for App {
                 let (Some(surface), Some(r), Some(scene), Some(cfg), Some(window)) = (&self.surface, &self.renderer, self.scene.as_mut(), &self.config, &self.window) else { return };
                 let frame = match surface.get_current_texture() {
                     wgpu::CurrentSurfaceTexture::Success(t) | wgpu::CurrentSurfaceTexture::Suboptimal(t) => t,
+                    wgpu::CurrentSurfaceTexture::Occluded => {
+                        // Window is behind another app or minimized (common at launch on macOS):
+                        // wait calmly instead of counting it as a lost GPU surface.
+                        std::thread::sleep(std::time::Duration::from_millis(100));
+                        window.request_redraw();
+                        return;
+                    }
                     other => {
                         // ponytail: reconfigure and retry; ~5 s of nothing (the surface is gone for
                         // good) ends the run with its summary, and run.sh brings the kiosk back.
