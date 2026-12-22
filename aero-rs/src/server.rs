@@ -69,6 +69,8 @@ struct ApplianceSettings {
     /// Optional persisted screen position override (`"left"` | `"center"` | `"right"` | `"solo"`).
     screen_position: Option<String>,
     touch_rotate: u32,
+    touch_flip_x: bool,
+    touch_flip_y: bool,
     schedule_enabled: bool,
     sleep_hour: f64,
     wake_hour: f64,
@@ -84,6 +86,8 @@ impl Default for ApplianceSettings {
             update_url: std::env::var("AERO_UPDATE_URL").unwrap_or_default(),
             screen_position: None,
             touch_rotate: 0,
+            touch_flip_x: false,
+            touch_flip_y: false,
             schedule_enabled: false,
             sleep_hour: 22.5,
             wake_hour: 6.5,
@@ -101,6 +105,8 @@ impl ApplianceSettings {
             "updateUrl": self.update_url,
             "screenPosition": self.screen_position,
             "touchRotate": self.touch_rotate,
+            "touchFlipX": self.touch_flip_x,
+            "touchFlipY": self.touch_flip_y,
             "schedule": {
                 "enabled": self.schedule_enabled,
                 "sleepHour": self.sleep_hour,
@@ -127,6 +133,12 @@ impl ApplianceSettings {
         }
         if let Some(tr) = v.get("touchRotate").and_then(Value::as_u64) {
             s.touch_rotate = (tr as u32) % 360;
+        }
+        if let Some(fx) = v.get("touchFlipX").and_then(Value::as_bool) {
+            s.touch_flip_x = fx;
+        }
+        if let Some(fy) = v.get("touchFlipY").and_then(Value::as_bool) {
+            s.touch_flip_y = fy;
         }
         if let Some(sc) = v.get("schedule").and_then(Value::as_object) {
             if let Some(en) = sc.get("enabled").and_then(Value::as_bool) {
@@ -281,9 +293,19 @@ impl ServerHandle {
         }
     }
 
-    /// Evaluate the automatic daily Sleep/Wake schedule; triggers a wall push only on sleep/wake edge transitions.
+    /// Evaluate the automatic daily Sleep/Wake schedule and persist any on-glass 1-swipe touch auto-calibration.
     pub fn poll_schedule(&self) {
         let Ok(mut g) = self.state.lock() else { return };
+        let live_rot = crate::touch_evdev::touch_rotation_deg();
+        let (live_fx, live_fy) = crate::touch_evdev::touch_flips();
+        if g.appliance.touch_rotate != live_rot || g.appliance.touch_flip_x != live_fx || g.appliance.touch_flip_y != live_fy {
+            g.appliance.touch_rotate = live_rot;
+            g.appliance.touch_flip_x = live_fx;
+            g.appliance.touch_flip_y = live_fy;
+            let apath = g.appliance_path.clone();
+            let adata = g.appliance.to_json().to_string();
+            save_persisted_config(&apath, &adata);
+        }
         if !g.appliance.schedule_enabled {
             g.last_sched_asleep = None;
             return;
@@ -756,6 +778,7 @@ pub fn start(preferred_port: u16, boot_seed_json: Option<String>, load_persisted
     let appliance = ApplianceSettings::load(&appliance_path, pin);
     CLOCK_OFFSET_SEC.store(appliance.clock_offset_sec, Ordering::Relaxed);
     crate::touch_evdev::set_touch_rotation_deg(appliance.touch_rotate);
+    crate::touch_evdev::set_touch_flips(appliance.touch_flip_x, appliance.touch_flip_y);
     let (initial, init_ver) = if load_persisted
         && let Ok(saved) = std::fs::read_to_string(&config_path)
         && let Some(stamped) = stamp_push(&saved, 2, 0.0)
@@ -1361,6 +1384,10 @@ fn handle(mut s: TcpStream, state: &Arc<Mutex<State>>) {
                     "touch": {
                         "device": crate::touch_evdev::touch_device_summary(),
                         "rotateDeg": crate::touch_evdev::touch_rotation_deg(),
+                        "flipX": crate::touch_evdev::touch_flips().0,
+                        "flipY": crate::touch_evdev::touch_flips().1,
+                        "calArmed": crate::touch_evdev::is_auto_calibrate_armed(),
+                        "calNote": crate::touch_evdev::auto_calibrate_note(),
                     },
                     "meshCache": {
                         "cachedCount": crate::cache::list_cached_keys().len(),
@@ -1830,21 +1857,32 @@ fn handle(mut s: TcpStream, state: &Arc<Mutex<State>>) {
             if !check_pin(&head, expected_pin.as_deref()) {
                 return respond(&mut s, "401 Unauthorized", "application/json", br#"{"error":"pin_required"}"#);
             }
-            let deg = serde_json::from_str::<Value>(&body_str)
-                .ok()
+            let parsed = serde_json::from_str::<Value>(&body_str).ok();
+            if parsed.as_ref().and_then(|v| v.get("autoCalibrate")).and_then(Value::as_bool) == Some(true) {
+                crate::touch_evdev::arm_auto_calibrate();
+                return respond(&mut s, "200 OK", "application/json", br#"{"ok":true,"armed":true,"note":"Swipe straight DOWN (top -> bottom) on the glass now"}"#);
+            }
+            let cur_rot = crate::touch_evdev::touch_rotation_deg();
+            let (cur_fx, cur_fy) = crate::touch_evdev::touch_flips();
+            let deg = parsed
+                .as_ref()
                 .and_then(|v| v.get("rotateDeg").and_then(Value::as_u64))
-                .map(|d| (d as u32) % 360)
-                .unwrap_or(0);
+                .map_or(cur_rot, |d| (d as u32) % 360);
+            let fx = parsed.as_ref().and_then(|v| v.get("flipX").and_then(Value::as_bool)).unwrap_or(cur_fx);
+            let fy = parsed.as_ref().and_then(|v| v.get("flipY").and_then(Value::as_bool)).unwrap_or(cur_fy);
             crate::touch_evdev::set_touch_rotation_deg(deg);
+            crate::touch_evdev::set_touch_flips(fx, fy);
             let snapped = crate::touch_evdev::touch_rotation_deg();
             if let Ok(mut g) = state.lock() {
                 g.appliance.touch_rotate = snapped;
+                g.appliance.touch_flip_x = fx;
+                g.appliance.touch_flip_y = fy;
                 let path = g.appliance_path.clone();
                 let data = g.appliance.to_json().to_string();
                 drop(g);
                 save_persisted_config(&path, &data);
             }
-            let resp = json!({ "ok": true, "rotateDeg": snapped }).to_string();
+            let resp = json!({ "ok": true, "rotateDeg": snapped, "flipX": fx, "flipY": fy }).to_string();
             respond(&mut s, "200 OK", "application/json", resp.as_bytes())
         }
         ("POST", "/api/system/service") => {
@@ -2457,12 +2495,18 @@ const ADMIN_HTML: &str = r##"<!doctype html>
     </div>
     <div style="margin-top:10px;padding-top:9px;border-top:1px solid rgba(255,255,255,.07)">
       <div style="font-size:12px;color:var(--sub);margin-bottom:6px">👆 Parallel Hardware Touch (<span id="touch-dev">Detecting…</span>)</div>
-      <div class="chips">
-        <button class="sm" id="tr-0" onclick="setTouchRotate(0)">Touch 0° (Portrait)</button>
-        <button class="sm" id="tr-90" onclick="setTouchRotate(90)">Touch 90°</button>
-        <button class="sm" id="tr-180" onclick="setTouchRotate(180)">Touch 180°</button>
-        <button class="sm" id="tr-270" onclick="setTouchRotate(270)">Touch 270°</button>
+      <div class="chips" style="margin-bottom:6px">
+        <button class="sm primary" onclick="armTouchAutoCal()">🎯 Auto-Calibrate (Swipe Down on Glass)</button>
+        <button class="sm" id="tf-y" onclick="toggleTouchFlip('y')">⇅ Invert Y (Up↔Down)</button>
+        <button class="sm" id="tf-x" onclick="toggleTouchFlip('x')">⇄ Invert X (Left↔Right)</button>
       </div>
+      <div class="chips">
+        <button class="sm" id="tr-0" onclick="setTouchRotate(0)">0° Portrait</button>
+        <button class="sm" id="tr-90" onclick="setTouchRotate(90)">90° Landscape→Portrait</button>
+        <button class="sm" id="tr-180" onclick="setTouchRotate(180)">180° Upside-Down</button>
+        <button class="sm" id="tr-270" onclick="setTouchRotate(270)">270° Landscape→Portrait</button>
+      </div>
+      <div id="touch-cal-note" style="font-size:11.5px;color:#34d399;margin-top:5px"></div>
     </div>
   </section>
 
@@ -3288,7 +3332,9 @@ async function loadSystem() {
     if (s.touch) {
       const td = document.getElementById("touch-dev");
       if (td) td.textContent = s.touch.device || "Ready";
-      renderTouchRotateUI(s.touch.rotateDeg || 0);
+      renderTouchRotateUI(s.touch.rotateDeg || 0, Boolean(s.touch.flipX), Boolean(s.touch.flipY));
+      const cn = document.getElementById("touch-cal-note");
+      if (cn) cn.textContent = s.touch.calNote || "";
     }
     if (s.meshCache) {
       const mc = s.meshCache.cachedCount || 0;
@@ -3613,24 +3659,64 @@ function renderScreenPosUI(pos, panes) {
   }
 }
 
-function renderTouchRotateUI(deg) {
+let curTouchFlipX = false, curTouchFlipY = false, curTouchRot = 0;
+function renderTouchRotateUI(deg, fx, fy) {
+  curTouchRot = deg || 0;
+  if (typeof fx === "boolean") curTouchFlipX = fx;
+  if (typeof fy === "boolean") curTouchFlipY = fy;
   [0,90,180,270].forEach(d => {
     const el = document.getElementById("tr-" + d);
-    if (el) el.classList.toggle("active", d === deg);
+    if (el) el.classList.toggle("active", d === curTouchRot);
   });
+  const bx = document.getElementById("tf-x"), by = document.getElementById("tf-y");
+  if (bx) bx.classList.toggle("active", curTouchFlipX);
+  if (by) by.classList.toggle("active", curTouchFlipY);
 }
 
 async function setTouchRotate(rotateDeg) {
   const r = await fetch("/api/system/touch-rotate", {
     method: "POST",
     headers: authHeaders({"Content-Type":"application/json"}),
-    body: JSON.stringify({ rotateDeg })
+    body: JSON.stringify({ rotateDeg, flipX: curTouchFlipX, flipY: curTouchFlipY })
   });
   if (r.status === 401) { showPinModal("Enter PIN to set touch orientation"); return; }
   const d = await r.json().catch(() => ({}));
   if (r.ok) {
-    renderTouchRotateUI(d.rotateDeg ?? rotateDeg);
+    renderTouchRotateUI(d.rotateDeg ?? rotateDeg, d.flipX, d.flipY);
     toast(`👆 Touch orientation: ${d.rotateDeg ?? rotateDeg}°`);
+  }
+}
+
+async function toggleTouchFlip(axis) {
+  const nextX = axis === "x" ? !curTouchFlipX : curTouchFlipX;
+  const nextY = axis === "y" ? !curTouchFlipY : curTouchFlipY;
+  const r = await fetch("/api/system/touch-rotate", {
+    method: "POST",
+    headers: authHeaders({"Content-Type":"application/json"}),
+    body: JSON.stringify({ rotateDeg: curTouchRot, flipX: nextX, flipY: nextY })
+  });
+  if (r.status === 401) { showPinModal("Enter PIN to flip touch axis"); return; }
+  const d = await r.json().catch(() => ({}));
+  if (r.ok) {
+    renderTouchRotateUI(d.rotateDeg ?? curTouchRot, d.flipX, d.flipY);
+    toast(`👆 Touch flip: X=${d.flipX?"ON":"OFF"} Y=${d.flipY?"ON":"OFF"}`);
+  }
+}
+
+async function armTouchAutoCal() {
+  const r = await fetch("/api/system/touch-rotate", {
+    method: "POST",
+    headers: authHeaders({"Content-Type":"application/json"}),
+    body: JSON.stringify({ autoCalibrate: true })
+  });
+  if (r.status === 401) { showPinModal("Enter PIN to calibrate touch"); return; }
+  const d = await r.json().catch(() => ({}));
+  if (r.ok) {
+    const cn = document.getElementById("touch-cal-note");
+    if (cn) cn.textContent = d.note || "Swipe straight DOWN on the glass now…";
+    toast("🎯 Now swipe straight DOWN (top → bottom) on the glass!");
+    setTimeout(loadSystem, 4000);
+    setTimeout(loadSystem, 8000);
   }
 }
 

@@ -35,9 +35,18 @@ pub struct ParallelTouchEvent {
     pub at: Instant,
 }
 
-/// Global touch orientation (`0`, `90`, `180`, `270` degrees clockwise) and detected hardware summary.
+/// Global touch orientation (`0`, `90`, `180`, `270` degrees clockwise), independent X/Y axis flips,
+/// 1-swipe auto-calibration state, and detected hardware summary.
 static TOUCH_ROTATE_DEG: AtomicU32 = AtomicU32::new(0);
+static TOUCH_FLIP_X: AtomicBool = AtomicBool::new(false);
+static TOUCH_FLIP_Y: AtomicBool = AtomicBool::new(false);
+static AUTO_CAL_ARMED: AtomicBool = AtomicBool::new(false);
+static LAST_AUTO_CAL_NOTE: OnceLock<Mutex<String>> = OnceLock::new();
 static TOUCH_DEVICE_INFO: OnceLock<Mutex<String>> = OnceLock::new();
+
+fn cal_note_cell() -> &'static Mutex<String> {
+    LAST_AUTO_CAL_NOTE.get_or_init(|| Mutex::new(String::new()))
+}
 
 fn info_cell() -> &'static Mutex<String> {
     TOUCH_DEVICE_INFO.get_or_init(|| {
@@ -59,12 +68,76 @@ pub fn set_touch_rotation_deg(deg: u32) {
     TOUCH_ROTATE_DEG.store(snapped, Ordering::Relaxed);
 }
 
+pub fn set_touch_flips(flip_x: bool, flip_y: bool) {
+    TOUCH_FLIP_X.store(flip_x, Ordering::Relaxed);
+    TOUCH_FLIP_Y.store(flip_y, Ordering::Relaxed);
+}
+
 pub fn touch_rotation_deg() -> u32 {
     TOUCH_ROTATE_DEG.load(Ordering::Relaxed)
 }
 
+pub fn touch_flips() -> (bool, bool) {
+    (TOUCH_FLIP_X.load(Ordering::Relaxed), TOUCH_FLIP_Y.load(Ordering::Relaxed))
+}
+
+/// Arm 1-swipe on-glass auto-calibration: the very next swipe from TOP -> BOTTOM of the physical
+/// cabin window automatically solves `(rotateDeg, flipX, flipY)` from raw `(Δu, Δv)`!
+pub fn arm_auto_calibrate() {
+    if let Ok(mut n) = cal_note_cell().lock() {
+        *n = "Armed: swipe straight DOWN (top → bottom) on the glass…".into();
+    }
+    AUTO_CAL_ARMED.store(true, Ordering::Relaxed);
+}
+
+pub fn is_auto_calibrate_armed() -> bool {
+    AUTO_CAL_ARMED.load(Ordering::Relaxed)
+}
+
+pub fn auto_calibrate_note() -> String {
+    cal_note_cell().lock().map(|g| g.clone()).unwrap_or_default()
+}
+
+/// Solve touch orientation from a physical TOP -> BOTTOM downward swipe's raw digitizer delta `(du, dv)`:
+/// returns `(rotate_deg, flip_x, flip_y)`.
+#[allow(dead_code)]
+pub fn solve_downward_swipe(du: f64, dv: f64) -> Option<(u32, bool, bool)> {
+    if du.hypot(dv) < 0.08 {
+        return None;
+    }
+    if dv.abs() >= du.abs() {
+        if dv > 0.0 {
+            // Raw +Y already points Down!
+            Some((0, false, false))
+        } else {
+            // Raw -Y points Down -> Vertical Y axis is reversed!
+            Some((0, false, true))
+        }
+    } else if du > 0.0 {
+        // Raw +X points Down -> Landscape digitizer rotated 90° CW (`map_rotated_uv(u,v,90) = (1-v, u)`)!
+        Some((90, false, false))
+    } else {
+        // Raw -X points Down -> Landscape digitizer rotated 270° CW (`map_rotated_uv(u,v,270) = (v, 1-u)`)!
+        Some((270, false, false))
+    }
+}
+
 pub fn touch_device_summary() -> String {
     info_cell().lock().map(|g| g.clone()).unwrap_or_else(|_| "unknown".into())
+}
+
+/// Rotate & optionally mirror raw normalized digitizer coordinates `(u, v) in [0, 1]²` into display coordinates.
+#[allow(dead_code)]
+#[inline]
+pub fn map_transformed_uv(u: f64, v: f64, rot_deg: u32, flip_x: bool, flip_y: bool) -> (f64, f64) {
+    let (mut nx, mut ny) = map_rotated_uv(u, v, rot_deg);
+    if flip_x {
+        nx = 1.0 - nx;
+    }
+    if flip_y {
+        ny = 1.0 - ny;
+    }
+    (nx, ny)
 }
 
 /// Rotate raw normalized digitizer coordinates `(u, v) in [0, 1]²` into display coordinates.
@@ -364,6 +437,8 @@ mod linux_evdev {
         let mut st_pending_start = false;
         let mut st_pending_end = false;
         let mut st_dirty_move = false;
+        let mut raw_start_uv: Option<(f64, f64)> = None;
+        let mut raw_last_uv: (f64, f64) = (0.5, 0.5);
         let mut raw_buf = [RawInputEvent::default(); 64];
 
         loop {
@@ -403,6 +478,7 @@ mod linux_evdev {
             let count = (n_bytes as usize) / std::mem::size_of::<RawInputEvent>();
             let now = Instant::now();
             let rot = touch_rotation_deg();
+            let (fx, fy) = touch_flips();
             let mut emitted_any = false;
 
             for ev in &raw_buf[..count] {
@@ -468,21 +544,42 @@ mod linux_evdev {
                                         (s.x - dev.min_x) as f64 / span_x,
                                         (s.y - dev.min_y) as f64 / span_y,
                                     );
-                                    let (nx, ny) = map_rotated_uv(u, v, rot);
+                                    let (nx, ny) = map_transformed_uv(u, v, rot, fx, fy);
                                     let id = (idx as u64) + 1;
                                     if s.pending_start {
                                         s.pending_start = false;
                                         s.dirty_move = false;
+                                        if idx == 0 {
+                                            raw_start_uv = Some((u, v));
+                                            raw_last_uv = (u, v);
+                                        }
                                         push_bounded(&mut q, ParallelTouchEvent { id, phase: ParallelPhase::Started, norm_x: nx, norm_y: ny, at: now });
                                         emitted_any = true;
                                     } else if s.dirty_move {
                                         s.dirty_move = false;
+                                        if idx == 0 {
+                                            raw_last_uv = (u, v);
+                                        }
                                         push_bounded(&mut q, ParallelTouchEvent { id, phase: ParallelPhase::Moved, norm_x: nx, norm_y: ny, at: now });
                                         emitted_any = true;
                                     }
                                     if s.pending_end {
                                         s.pending_end = false;
                                         s.dirty_move = false;
+                                        if idx == 0
+                                            && AUTO_CAL_ARMED.load(Ordering::Relaxed)
+                                            && let Some((u0, v0)) = raw_start_uv.take()
+                                            && let Some((sol_rot, sol_fx, sol_fy)) = solve_downward_swipe(raw_last_uv.0 - u0, raw_last_uv.1 - v0)
+                                        {
+                                            set_touch_rotation_deg(sol_rot);
+                                            set_touch_flips(sol_fx, sol_fy);
+                                            AUTO_CAL_ARMED.store(false, Ordering::Relaxed);
+                                            let msg = format!("✅ Auto-calibrated: rot={sol_rot}° flipX={sol_fx} flipY={sol_fy}");
+                                            eprintln!("aero-rs: {msg}");
+                                            if let Ok(mut n) = super::cal_note_cell().lock() {
+                                                *n = msg;
+                                            }
+                                        }
                                         push_bounded(&mut q, ParallelTouchEvent { id, phase: ParallelPhase::Ended, norm_x: nx, norm_y: ny, at: now });
                                         emitted_any = true;
                                     }
@@ -493,7 +590,7 @@ mod linux_evdev {
                                     (st_x - dev.min_x) as f64 / span_x,
                                     (st_y - dev.min_y) as f64 / span_y,
                                 );
-                                let (nx, ny) = map_rotated_uv(u, v, rot);
+                                let (nx, ny) = map_transformed_uv(u, v, rot, fx, fy);
                                 if st_pending_start {
                                     st_pending_start = false;
                                     st_dirty_move = false;
@@ -553,5 +650,9 @@ mod tests {
         close(map_rotated_uv(u, v, 90), (0.90, 0.25));
         close(map_rotated_uv(u, v, 180), (0.75, 0.90));
         close(map_rotated_uv(u, v, 270), (0.10, 0.75));
+        close(map_transformed_uv(u, v, 0, false, true), (0.25, 0.90));
+        assert_eq!(solve_downward_swipe(0.0, -0.45), Some((0, false, true)));
+        assert_eq!(solve_downward_swipe(0.50, 0.02), Some((90, false, false)));
+        assert_eq!(solve_downward_swipe(-0.50, 0.02), Some((270, false, false)));
     }
 }
