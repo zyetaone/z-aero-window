@@ -78,10 +78,10 @@ pub fn build(features: &[Footprint], project: impl Fn(f64, f64) -> (f64, f64), g
 /// - Adds a sleek recessed rooftop architectural penthouse / setback crown + summit aviation beacons on
 ///   major skyscrapers (`h >= 68 m`) so US downtown towers have realistic multi-tier silhouettes!
 pub fn build_detailed(features: &[Footprint], project: impl Fn(f64, f64) -> (f64, f64), ground_at: impl Fn(f64, f64) -> f64) -> Buildings {
-    // On Raspberry Pi 5 (`linux` + `aarch64`) in scenic mode, prioritize the 16,000 most prominent
+    // On Raspberry Pi 5 (`linux` + `aarch64`) in scenic mode, prioritize the 10,500 most prominent
     // buildings (100% of skyscrapers, mid-rises, and orbit-core blocks) so V3D's tile binner isn't
-    // flooded with 32,000 sub-pixel 3 m distant suburban sheds (`--look aero3` uses `build()` uncapped).
-    const PI_MAX_DETAILED: usize = 16_000;
+    // flooded with 38,000 sub-pixel 3 m distant suburban sheds (`--look aero3` uses `build()` uncapped).
+    const PI_MAX_DETAILED: usize = 10_500;
     if cfg!(all(target_os = "linux", target_arch = "aarch64")) && features.len() > PI_MAX_DETAILED {
         let mut ranked: Vec<(usize, f64)> = features
             .iter()
@@ -110,10 +110,18 @@ fn build_inner(features: &[Footprint], project: impl Fn(f64, f64) -> (f64, f64),
     for (coords, height) in features {
         let h = *height;
         // GeoJSON closes the ring by repeating the first point; drop it.
-        let ring: Vec<(f64, f64)> = coords[..coords.len().saturating_sub(1)].iter().map(|p| project(p[0], p[1])).collect();
+        let mut ring: Vec<(f64, f64)> = coords[..coords.len().saturating_sub(1)].iter().map(|p| project(p[0], p[1])).collect();
         if ring.len() < 3 {
             continue;
         }
+        // In detailed (`!aero3_look`) mode, normalize ring winding to `signed_area2 > 0` so every wall
+        // and roof triangle winds consistently outward (`FrontFace::Ccw`), enabling hardware backface culling!
+        // (`build()` keeps exact OSM vertex order for bit-identical aero-3 unit test parity.)
+        let raw_area2: f64 = (0..ring.len()).map(|i| ring[i].0 * ring[(i + 1) % ring.len()].1 - ring[(i + 1) % ring.len()].0 * ring[i].1).sum();
+        if detailed && raw_area2 < 0.0 {
+            ring.reverse();
+        }
+        let signed_area2 = if detailed { raw_area2.abs() } else { raw_area2 };
         let base = ground_at(ring[0].0, ring[0].1);
         let top = base + h;
         let v_top = (h / FACADE_M) as f32;
@@ -122,7 +130,6 @@ fn build_inner(features: &[Footprint], project: impl Fn(f64, f64) -> (f64, f64),
         let u0 = (rng.next() * CELLS as f64).floor() / CELLS as f64;
         let v0 = ((rng.next() * CELLS as f64).floor() / CELLS as f64) as f32;
         // Shoelace sign: walls face outward whichever way OSM wound the ring.
-        let signed_area2: f64 = (0..ring.len()).map(|i| ring[i].0 * ring[(i + 1) % ring.len()].1 - ring[(i + 1) % ring.len()].0 * ring[i].1).sum();
         let out = if signed_area2 > 0.0 { 1.0 } else { -1.0 };
         let poly_area_m2 = signed_area2.abs() * 0.5;
         let small = h < WINDOW_MIN_M;
@@ -185,7 +192,18 @@ fn build_inner(features: &[Footprint], project: impl Fn(f64, f64) -> (f64, f64),
             });
         }
         let flat: Vec<f64> = ring.iter().flat_map(|p| [p.0, p.1]).collect();
-        let tris = earcutr::earcut(&flat, &[], 2).unwrap_or_default();
+        let mut tris = earcutr::earcut(&flat, &[], 2).unwrap_or_default();
+        if detailed {
+            // Ensure every earcut roof triangle winds CCW when viewed from +Y (`(b - a) × (c - a)` along +Y in LH space -> `(bx-ax)*(cz-az) - (bz-az)*(cx-ax) < 0`? Wait:
+            // In LH (+X right, +Y up, +Z forward), for CCW screen triangles viewed from eye=(0,+H,0) looking -Y with up=+Z:
+            // screen_x = +X, screen_y = +Z, so 2D screen cross product `(bx-ax)*(cz-az) - (bz-az)*(cx-ax) > 0` is CCW!
+            for tri in tris.chunks_exact_mut(3) {
+                let (a, b, c) = (ring[tri[0]], ring[tri[1]], ring[tri[2]]);
+                if (b.0 - a.0) * (c.1 - a.1) - (b.1 - a.1) * (c.0 - a.0) < 0.0 {
+                    tri.swap(1, 2);
+                }
+            }
+        }
         indices.extend(tris.iter().map(|&i| v + i as u32));
 
         // Sleek architectural setback crown / mechanical penthouse + summit beacons on major skyscrapers

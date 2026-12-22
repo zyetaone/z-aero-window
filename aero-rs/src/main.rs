@@ -416,7 +416,7 @@ fn args() -> Args {
                 && wall_arg.as_ref().is_some_and(|w| w.contains("//localhost") || w.contains("//127.0.0.1"))),
         wall_locked: on_wall_mode,
         scale: num("--scale")
-            .unwrap_or(if get("--look").as_deref() == Some("aero3") || !cfg!(all(target_os = "linux", target_arch = "aarch64")) { 1.0 } else { 1.5 })
+            .unwrap_or(if get("--look").as_deref() == Some("aero3") || !cfg!(all(target_os = "linux", target_arch = "aarch64")) { 1.0 } else { 1.65 })
             .clamp(1.0, 3.0),
         speed: num("--speed").unwrap_or(DEFAULT_SPEED).clamp(0.2, 4.0),
         dir: get("--dir").filter(|s| matches!(s.as_str(), "left" | "right")),
@@ -2110,7 +2110,40 @@ impl Renderer {
             step_mode: wgpu::VertexStepMode::Vertex,
             attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32x2, 3 => Float32x2, 4 => Float32x4],
         };
-        let building = pipeline(&city_pl, "building_vs", "building_fs", &[building_vertex], true, wgpu::CompareFunction::Greater, None, tri);
+        let building = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("buildings"),
+            layout: Some(&city_pl),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("building_vs"),
+                buffers: &[Some(building_vertex)],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("building_fs"),
+                targets: &[Some(wgpu::ColorTargetState { format, blend: None, write_mask: wgpu::ColorWrites::ALL })],
+                compilation_options: Default::default(),
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: tri,
+                front_face: wgpu::FrontFace::Ccw,
+                // Enable hardware backface culling on normalized `build_detailed` prisms (`!aero3_look`),
+                // cutting shaded building faces in HALF (`--look aero3` keeps `None` parity).
+                cull_mode: (!scene.aero3_look).then_some(wgpu::Face::Back),
+                ..Default::default()
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: DEPTH,
+                depth_write_enabled: Some(true),
+                depth_compare: Some(wgpu::CompareFunction::Greater),
+                stencil: Default::default(),
+                bias: Default::default(),
+            }),
+            multisample: wgpu::MultisampleState { count: msaa, ..Default::default() },
+            multiview_mask: None,
+            cache: None,
+        });
         let city = scene.buildings.as_ref().filter(|b| !b.indices.is_empty()).map(|b| {
             let wrap = device.create_sampler(&wgpu::SamplerDescriptor {
                 address_mode_u: wgpu::AddressMode::Repeat,
@@ -3722,14 +3755,25 @@ impl ApplicationHandler for App {
         let size = window.inner_size();
         let caps = surface.get_capabilities(&adapter);
         let format = caps.formats.iter().copied().find(|f| f.is_srgb()).unwrap_or(caps.formats[0]);
+        // On Linux Wayland (`cage` KMS direct scanout), prefer tear-free triple-buffered `Mailbox` when
+        // available so Broadcom V3D never stalls on quantized 16.7ms FIFO boundaries (`60 -> 30 -> 20 -> 15`).
+        let present_mode = if !self.args.vsync {
+            wgpu::PresentMode::AutoNoVsync
+        } else if cfg!(all(target_os = "linux", target_arch = "aarch64"))
+            && !self.args.aero3_look
+            && caps.present_modes.contains(&wgpu::PresentMode::Mailbox)
+        {
+            wgpu::PresentMode::Mailbox
+        } else {
+            wgpu::PresentMode::Fifo
+        };
         let config = wgpu::SurfaceConfiguration {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
             format,
             width: size.width.max(1),
             height: size.height.max(1),
-            // vsync, as Chromium runs it; --novsync shows headroom a 60 Hz cap would hide.
-            present_mode: if self.args.vsync { wgpu::PresentMode::Fifo } else { wgpu::PresentMode::AutoNoVsync },
-            desired_maximum_frame_latency: 2,
+            present_mode,
+            desired_maximum_frame_latency: if cfg!(all(target_os = "linux", target_arch = "aarch64")) { 3 } else { 2 },
             alpha_mode: caps.alpha_modes[0],
             view_formats: vec![],
             color_space: Default::default(),
