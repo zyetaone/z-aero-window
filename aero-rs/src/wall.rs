@@ -101,7 +101,7 @@ fn media_id(v: Option<&Value>) -> Result<Option<String>, ()> {
         Some(Value::String(s)) => {
             if s.starts_with("http://") || s.starts_with("https://") {
                 let host_part = s.split("://").nth(1).unwrap_or("");
-                let ok = (10..=512).contains(&s.len())
+                let ok = (10..=2048).contains(&s.len())
                     && !host_part.is_empty()
                     && !host_part.starts_with('/')
                     && s.bytes().all(|c| (0x21..=0x7e).contains(&c) && !b"\"<>\\".contains(&c));

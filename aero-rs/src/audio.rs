@@ -561,6 +561,9 @@ impl Player {
             Self::Ffplay => {
                 let mut cmd = Command::new("ffplay");
                 cmd.args(["-nodisp", "-loglevel", "quiet", "-autoexit", "-volume", &vol_pct]);
+                if src.starts_with("http://") || src.starts_with("https://") {
+                    cmd.args(["-user_agent", "Mozilla/5.0 (X11; Linux aarch64) AppleWebKit/537.36"]);
+                }
                 if forever {
                     cmd.args(["-loop", "0"]);
                 }
@@ -830,31 +833,52 @@ impl VideoStream {
             eprintln!("aero-rs: cannot stream in-glass video '{id}': ffmpeg not installed");
             return None;
         }
-        let raw_url = resolve_media_url(origin, id);
-        let audio = (!muted && volume > 0.005).then(|| start_music(origin, &[id.to_string()], volume)).flatten();
+        let is_builtin_test = id == "builtin-cabin-test";
+        let raw_url = if is_builtin_test { id.to_string() } else { resolve_media_url(origin, id) };
+        let audio = (!is_builtin_test && !muted && volume > 0.005)
+            .then(|| start_music(origin, &[id.to_string()], volume))
+            .flatten();
         let stop = Arc::new(AtomicBool::new(false));
         let decoder = Arc::new(Mutex::new(None));
         let latest: VideoSlot = Arc::new(Mutex::new(None));
+        eprintln!("aero-rs: starting in-glass video stream -> {raw_url}");
 
         let (bg_stop, bg_dec, bg_latest) = (stop.clone(), decoder.clone(), latest.clone());
         std::thread::spawn(move || {
             let mut seq: u64 = 0;
             while !bg_stop.load(Ordering::Relaxed) {
-                let url = resolve_web_stream(&raw_url, false);
-                let is_http = url.starts_with("http://") || url.starts_with("https://");
-                let is_hls = url.contains(".m3u8");
                 let mut cmd = Command::new("ffmpeg");
-                cmd.args(["-nostdin", "-loglevel", "error"]);
-                if is_http {
-                    cmd.args(["-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "2"]);
-                }
-                if !is_hls {
-                    cmd.args(["-stream_loop", "-1"]);
+                cmd.args(["-nostdin", "-loglevel", "warning"]);
+                if is_builtin_test {
+                    cmd.args([
+                        "-re",
+                        "-f",
+                        "lavfi",
+                        "-i",
+                        "testsrc2=size=1920x1080:rate=30",
+                    ]);
+                } else {
+                    let url = resolve_web_stream(&raw_url, false);
+                    let is_http = url.starts_with("http://") || url.starts_with("https://");
+                    let is_local_file = !is_http;
+                    if is_http {
+                        cmd.args([
+                            "-user_agent",
+                            "Mozilla/5.0 (X11; Linux aarch64) AppleWebKit/537.36",
+                            "-reconnect",
+                            "1",
+                            "-reconnect_streamed",
+                            "1",
+                            "-reconnect_delay_max",
+                            "2",
+                        ]);
+                    }
+                    if is_local_file {
+                        cmd.args(["-stream_loop", "-1"]);
+                    }
+                    cmd.args(["-re", "-i", &url]);
                 }
                 cmd.args([
-                    "-re",
-                    "-i",
-                    &url,
                     "-an",
                     "-vf",
                     "scale=1920:1080:force_original_aspect_ratio=increase,crop=1920:1080,fps=30",
@@ -866,7 +890,7 @@ impl VideoStream {
                 ])
                 .stdin(Stdio::null())
                 .stdout(Stdio::piped())
-                .stderr(Stdio::null());
+                .stderr(Stdio::inherit());
 
                 let Ok(mut child) = spawn_supervised(cmd, false) else {
                     std::thread::sleep(std::time::Duration::from_secs(1));

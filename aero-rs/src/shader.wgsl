@@ -126,17 +126,18 @@ const DISTRICT_WASH: f32 = 0.10;
 const CONTRAST: f32 = 0.35;
 const COLOUR: f32 = 0.12;
 
-// The sun's colour on a lit surface: clean neutral-white daylight through mid-afternoon,
-// warming gently only in late afternoon (sun.y < 0.28) and glowing rich amber near the horizon (< 0.12).
+// The sun's colour on a lit surface: clean neutral-white daylight all through afternoon,
+// warming toward soft peach-rose only near golden hour (sun.y < 0.22) and amber at sunset (< 0.10)
+// so ground & buildings never pick up an artificial yellow/mustard cast!
 fn sun_color(sun: vec3<f32>) -> vec3<f32> {
     let sy = max(sun.y, 0.0);
     if f.look.w < 0.5 {
         return mix(vec3(1.0, 0.96, 0.9), vec3(1.0, 0.55, 0.3), pow(1.0 - sy, 4.0));
     }
-    let late_aft = smoothstep(0.30, 0.10, sy);
-    let golden = pow(1.0 - sy, 7.0);
-    let mid = mix(vec3(1.0, 0.985, 0.96), vec3(1.0, 0.93, 0.83), late_aft * 0.62);
-    return mix(mid, vec3(1.0, 0.58, 0.30), golden);
+    let late_aft = smoothstep(0.24, 0.08, sy);
+    let golden = pow(1.0 - sy, 7.5);
+    let mid = mix(vec3(1.0, 0.992, 0.982), vec3(1.0, 0.92, 0.87), late_aft * 0.50);
+    return mix(mid, vec3(1.0, 0.62, 0.38), golden);
 }
 
 // Shared optical filter & custom operator colour-grade stage (applied consistently across sky,
@@ -150,24 +151,24 @@ fn apply_optical_grade(lin_in: vec3<f32>, day: f32) -> vec3<f32> {
     if fid == 1 {
         // Polarized Cabin Glass: anti-glare micro-contrast, deep cobalt/ocean saturation, crisp cool-neutral whites.
         f_contrast = 1.24;
-        f_sat = 1.20;
-        f_warm = -0.07;
+        f_sat = 1.18;
+        f_warm = -0.09;
     } else if fid == 2 {
-        // Golden Cinema: anamorphic teal-shadow / warm-amber highlight split-tone with deep contrast.
+        // Golden Cinema: teal-shadow / rose-amber highlight split-tone without yellow mustard cast.
         f_contrast = 1.18;
-        f_sat = 1.14;
-        f_warm = 0.24;
+        f_sat = 1.08;
+        f_warm = 0.10;
     } else if fid == 3 {
         // Crisp Vivid: punchy travel-photography vibrancy with luminous foliage & turquoise water.
         f_contrast = 1.14;
-        f_sat = 1.34;
-        f_warm = 0.04;
+        f_sat = 1.28;
+        f_warm = -0.02;
     } else if fid == 4 {
-        // Kodak Portra Film: analog lifted shadows, soft highlight shoulder, nostalgic warm tones.
+        // Kodak Portra Film: analog lifted shadows, soft highlight shoulder, clean warm-neutral skin/earth tones.
         f_contrast = 0.88;
-        f_sat = 0.94;
-        f_warm = 0.17;
-        lift = 0.016;
+        f_sat = 0.92;
+        f_warm = 0.08;
+        lift = 0.015;
     } else if fid == 5 {
         // Moonlit Cool: stratospheric sapphire-silver clarity by day and crisp lunar blue at night.
         f_contrast = 1.12;
@@ -180,10 +181,10 @@ fn apply_optical_grade(lin_in: vec3<f32>, day: f32) -> vec3<f32> {
         f_warm = -0.04;
         lift = 0.004;
     } else if fid == 7 {
-        // Lounge Ambient: restful low-contrast warm evening architectural ambience.
+        // Lounge Ambient: restful low-contrast warm-rose architectural ambience.
         f_contrast = 0.84;
         f_sat = 0.88;
-        f_warm = 0.16;
+        f_warm = 0.08;
         lift = 0.014;
     }
 
@@ -201,19 +202,19 @@ fn apply_optical_grade(lin_in: vec3<f32>, day: f32) -> vec3<f32> {
     let g = mix(d, d * d * (3.0 - 2.0 * d), c_mix);
     var lin = g * g + vec3(lift * (0.35 + 0.65 * day));
 
-    // Luminance-preserving cabin glass white-balance / warmth tint.
-    let wb = vec3(1.0 + 0.17 * w_knob, 1.0 + 0.03 * w_knob, 1.0 - 0.17 * w_knob);
+    // Red-Blue Planckian warmth axis (keeps Green neutral instead of `+G -B` so warming NEVER turns yellow-green!).
+    let wb = vec3(1.0 + 0.13 * w_knob, 1.0 - 0.01 * w_knob, 1.0 - 0.12 * w_knob);
     let wb_norm = wb / max(dot(wb, vec3(0.2126, 0.7152, 0.0722)), 0.001);
     lin *= wb_norm;
 
     // Filmic split-toning per curated filter (active day & night).
     let luma = dot(lin, vec3(0.2126, 0.7152, 0.0722));
     if fid == 2 {
-        let split = mix(vec3(0.88, 0.97, 1.10), vec3(1.09, 1.01, 0.90), smoothstep(0.06, 0.62, luma));
-        lin *= mix(vec3(1.0), split, 0.68);
+        let split = mix(vec3(0.86, 0.97, 1.12), vec3(1.07, 0.99, 0.93), smoothstep(0.06, 0.62, luma));
+        lin *= mix(vec3(1.0), split, 0.62);
     } else if fid == 4 {
-        let split = mix(vec3(0.97, 0.96, 1.04), vec3(1.05, 1.01, 0.94), smoothstep(0.08, 0.68, luma));
-        lin *= mix(vec3(1.0), split, 0.58);
+        let split = mix(vec3(0.96, 0.96, 1.04), vec3(1.04, 1.00, 0.96), smoothstep(0.08, 0.68, luma));
+        lin *= mix(vec3(1.0), split, 0.52);
     } else if fid == 5 {
         let split = mix(vec3(0.92, 0.97, 1.08), vec3(0.96, 1.01, 1.06), smoothstep(0.05, 0.65, luma));
         lin *= mix(vec3(1.0), split, 0.55);
@@ -393,19 +394,24 @@ fn ground_fs(in: GroundOut) -> @location(0) vec4<f32> {
         let sy = max(sun.y, 0.0);
         let aft = smoothstep(0.04, 0.18, sy) * smoothstep(0.76, 0.22, sy);
         let alb_luma = dot(albedo, vec3(0.2126, 0.7152, 0.0722));
-        let green_mask = smoothstep(0.002, 0.055, albedo.g - max(albedo.r * 0.93, albedo.b * 0.95)) * (1.0 - wet);
-        var nat_albedo = mix(vec3(alb_luma), albedo, 1.18 + 0.06 * aft);
-        // Natural emerald-olive foliage clarity on parks, hills, and tree canopies (continuous, no coarse water-mask step!):
-        nat_albedo = mix(nat_albedo, nat_albedo * vec3(0.91, 1.11, 0.90), green_mask * 0.72);
+        let green_mask = smoothstep(0.003, 0.055, albedo.g - max(albedo.r * 0.95, albedo.b * 0.96)) * (1.0 - wet);
+        // Tame raw yellow/ochre cast (`R > B` + `G > B` on dry soil/concrete in Hyderabad, Dubai, Vegas, Phoenix)
+        // toward clean natural stone/sand while enriching genuine foliage & coastal blues!
+        let yellow_excess = smoothstep(0.015, 0.14, min(albedo.r, albedo.g * 1.06) - albedo.b * 1.12) * (1.0 - green_mask) * (1.0 - wet);
+        var nat_albedo = mix(albedo, vec3(alb_luma * 1.01, alb_luma * 0.99, alb_luma * 1.04), yellow_excess * 0.42);
+        let clean_luma = dot(nat_albedo, vec3(0.2126, 0.7152, 0.0722));
+        nat_albedo = mix(vec3(clean_luma), nat_albedo, 1.06 + 0.14 * max(green_mask, wet));
+        // Natural emerald-sage foliage clarity on parks, hills, and tree canopies:
+        nat_albedo = mix(nat_albedo, nat_albedo * vec3(0.88, 1.10, 0.92), green_mask * 0.70);
         // Subtle midtone micro-contrast & afternoon grazing-angle exposure compensation:
-        nat_albedo = max(nat_albedo, vec3(0.0)) * (1.05 + 0.18 * aft);
+        nat_albedo = max(nat_albedo, vec3(0.0)) * (1.03 + 0.14 * aft);
 
-        let wrap_ndl = ndl * 0.86 + max((dot(n, sun) + 0.26) / 1.26, 0.0) * 0.22 * smoothstep(0.03, 0.24, sy);
-        let sky_hemi = mix(vec3(0.32, 0.45, 0.65), vec3(0.36, 0.47, 0.63), aft);
-        let ground_bounce = vec3(0.23, 0.23, 0.22) * (0.20 + 0.22 * aft);
-        let amb = (sky_hemi * 0.50 + ground_bounce * 0.20) * mix(0.78, 1.04, f.air.x);
-        let land_sun = mix(sun_col, vec3(1.0, 0.98, 0.94), 0.35 * aft);
-        c = nat_albedo * (wrap_ndl * land_sun * (1.62 + 0.22 * aft) * f.air.x + amb) * (1.0 - night);
+        let wrap_ndl = ndl * 0.86 + max((dot(n, sun) + 0.26) / 1.26, 0.0) * 0.20 * smoothstep(0.03, 0.24, sy);
+        let sky_hemi = mix(vec3(0.32, 0.46, 0.68), vec3(0.35, 0.48, 0.66), aft);
+        let ground_bounce = vec3(0.21, 0.22, 0.23) * (0.18 + 0.18 * aft);
+        let amb = (sky_hemi * 0.52 + ground_bounce * 0.18) * mix(0.78, 1.04, f.air.x);
+        let land_sun = mix(sun_col, vec3(1.0, 0.99, 0.97), 0.42 * aft);
+        c = nat_albedo * (wrap_ndl * land_sun * (1.58 + 0.18 * aft) * f.air.x + amb) * (1.0 - night);
     } else {
         // weather.ts sun: an overcast day's sunlight is 0.6 of a clear one's, and its shade greyer.
         c = albedo * (ndl * sun_col * 1.5 * f.air.x + vec3(0.32, 0.38, 0.48) * 0.5 * mix(0.8, 1.0, f.air.x)) * (1.0 - night);
@@ -459,7 +465,7 @@ fn ground_fs(in: GroundOut) -> @location(0) vec4<f32> {
     // street density (terrain.rs road_alpha): the real ground shows warm where streets are dense,
     // over a faint sodium wash, so a city reads as lit neighbourhoods and not as wire on black.
     let district = smoothstep(0.05, 0.9, night_px.g);
-    let spill = pow(albedo, vec3(1.0 / 2.2)) * vec3(1.0, 0.78, 0.5) * district * DISTRICT_REVEAL + vec3(1.0, 0.6, 0.25) * district * DISTRICT_WASH;
+    let spill = pow(albedo, vec3(1.0 / 2.2)) * vec3(1.0, 0.84, 0.66) * district * (DISTRICT_REVEAL * 0.86) + vec3(1.0, 0.68, 0.38) * district * (DISTRICT_WASH * 0.82);
     c += pow(min(spill, vec3(1.0)), vec3(2.2)) * f.look.z * f.look.w;
     // Moonlight (lighting.ts moonlightAt, in up.w): a clear night's skyglow with no moon (0.25, the
     // constant this was), up to four times that under a full, high moon.
@@ -555,12 +561,12 @@ fn facade_tint(color: vec3<f32>, roof: bool) -> vec3<f32> {
         if h < 0.8 { return vec3(0.75, 0.45, 0.34); }
         return vec3(0.34, 0.35, 0.37);
     }
-    // Concrete, sand render, pale paint, brick, glass.
-    if h < 0.3 { return vec3(0.8, 0.79, 0.76) * (0.85 + 0.3 * k); }
-    if h < 0.55 { return vec3(0.95, 0.85, 0.68); }
-    if h < 0.75 { return vec3(1.0, 0.98, 0.94); }
-    if h < 0.88 { return vec3(0.72, 0.47, 0.37); }
-    return vec3(0.42, 0.52, 0.64);
+    // Architectural concrete, travertine limestone, crisp white facade, warm terracotta brick, cool curtain-wall glass (no yellow!).
+    if h < 0.30 { return vec3(0.80, 0.80, 0.79) * (0.86 + 0.28 * k); }
+    if h < 0.55 { return vec3(0.89, 0.87, 0.84); }
+    if h < 0.75 { return vec3(0.98, 0.98, 0.97); }
+    if h < 0.87 { return vec3(0.74, 0.52, 0.44); }
+    return vec3(0.46, 0.57, 0.70);
 }
 
 @vertex
@@ -589,8 +595,11 @@ fn building_fs(in: BuildingOut) -> @location(0) vec4<f32> {
     // Level 1 (38 m a texel): one colour a roof, and no shimmer from the image's fine grain.
     let cu = (vec2(in.world.x, -in.world.z) - f.close.xy) * f.close.z;
     if f.eye.w > 0.5 && f.close.w > 0.5 && all(cu > vec2(0.0)) && all(cu < vec2(1.0)) {
-        let seen = textureSampleLevel(close_img, wrap_samp, cu, 1.0).rgb;
-        albedo = mix(seen * 1.15, mix(seen, albedo, 0.5), f32(abs(n0.y) < 0.5));
+        let raw_seen = textureSampleLevel(close_img, wrap_samp, cu, 1.0).rgb;
+        let seen_l = dot(raw_seen, vec3(0.2126, 0.7152, 0.0722));
+        // Neutralise yellow soil tint bleeding onto 3D building roofs & walls!
+        let seen = mix(raw_seen, vec3(seen_l * 1.0, seen_l * 1.0, seen_l * 1.03), 0.48);
+        albedo = mix(seen * 1.08, mix(seen, albedo, 0.58), f32(abs(n0.y) < 0.5));
     }
     var c = albedo * (max(dot(n, sun), 0.0) * sun_color(sun) * 1.5 * f.air.x + vec3(0.32, 0.38, 0.48) * 0.5 * mix(0.8, 1.0, f.air.x)) * occl * (1.0 - night);
     c += textureSample(rooms, wrap_samp, in.uv).rgb * f.look.z * mix(1.0, 2.5, f.look.w);

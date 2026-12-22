@@ -697,7 +697,7 @@ pub fn default_wall_json(version: u64) -> String {
         "seatSpread": null,
         "gains": { "street": null, "building": null, "far": null, "haze": null, "glow": null, "volume": null, "ambience": null },
         "look": { "filter": "natural", "exposure": 1.0, "contrast": 1.0, "saturation": 1.0, "warmth": 0.0, "clarity": 1.0, "vignette": 1.0, "underClouds": "auto", "cloudFloor": 3300, "cloudDensity": 1.0 },
-        "autoRandomMin": null,
+        "autoRandomMin": 22.5,
         "media": { "audio": [], "video": null },
         "mode": null
     })
@@ -1669,55 +1669,139 @@ const ADMIN_HTML: &str = r##"<!doctype html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
-<title>Aero Window · Cabin &amp; Appliance Settings</title>
+<title>Aero Window · Settings</title>
 <style>
-  :root { color-scheme: dark; --bg: #080b11; --card: #121722; --card2: #171e2c; --line: #232c3d; --txt: #eef2f9; --sub: #8b96ab; --acc: #4da3ff; --ok: #34d399; --warn: #f97316; --err: #f87171; }
+  :root {
+    color-scheme: dark;
+    --bg: #070a10;
+    --card: #101520;
+    --card2: #161d2b;
+    --line: rgba(148, 163, 184, 0.16);
+    --line-hi: rgba(96, 165, 250, 0.55);
+    --txt: #f1f5f9;
+    --sub: #94a3b8;
+    --acc: #4da3ff;
+    --ok: #34d399;
+    --warn: #fb923c;
+    --err: #f87171;
+  }
   * { box-sizing: border-box; }
-  body { margin: 0; font: 14px/1.45 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: var(--bg); color: var(--txt); padding: 14px 14px 64px; max-width: 800px; margin-inline: auto; }
-  header { display: flex; justify-content: space-between; align-items: center; gap: 10px; margin-bottom: 10px; flex-wrap: wrap; }
-  h1 { font-size: 17px; margin: 0; font-weight: 650; letter-spacing: -0.015em; }
+  body {
+    margin: 0;
+    font: 14px/1.45 -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", Roboto, sans-serif;
+    background: radial-gradient(900px 420px at 50% -120px, rgba(56, 128, 255, 0.14), transparent 70%), var(--bg);
+    color: var(--txt);
+    padding: 16px 14px 72px;
+    max-width: 780px;
+    margin-inline: auto;
+  }
+  header { display: flex; justify-content: space-between; align-items: center; gap: 10px; margin-bottom: 12px; flex-wrap: wrap; }
+  .brand { display: flex; align-items: center; gap: 9px; }
+  .brand-dot { width: 9px; height: 9px; border-radius: 50%; background: var(--ok); box-shadow: 0 0 12px var(--ok); }
+  h1 { font-size: 16.5px; margin: 0; font-weight: 650; letter-spacing: -0.015em; }
   .hdr-right { display: flex; align-items: center; gap: 8px; }
-  .badge { font-size: 12px; color: var(--ok); background: rgba(52,211,153,.12); border: 1px solid rgba(52,211,153,.3); padding: 4px 10px; border-radius: 99px; font-weight: 500; }
-  .lock-btn { font-size: 12px; padding: 4px 10px; border-radius: 99px; background: #192131; border: 1px solid var(--line); color: var(--sub); cursor: pointer; }
+  .badge { font-size: 11.5px; color: var(--ok); background: rgba(52,211,153,.11); border: 1px solid rgba(52,211,153,.28); padding: 4px 10px; border-radius: 99px; font-weight: 550; }
+  .lock-btn { font-size: 12px; padding: 5px 11px; border-radius: 99px; background: var(--card2); border: 1px solid var(--line); color: var(--sub); cursor: pointer; }
   .lock-btn:hover { color: var(--txt); border-color: #3e4d69; }
-  .telemetry { display: grid; grid-template-columns: repeat(auto-fit, minmax(112px, 1fr)); gap: 7px; background: linear-gradient(180deg,#141b29,#101520); border: 1px solid var(--line); border-radius: 13px; padding: 10px 12px; margin-bottom: 10px; }
-  .t-cell small { display: block; font-size: 10.5px; text-transform: uppercase; letter-spacing: .06em; color: var(--sub); }
-  .t-cell strong { font-size: 13px; font-weight: 600; color: #fff; font-variant-numeric: tabular-nums; }
-  .tabs { display: grid; grid-template-columns: repeat(4, 1fr); gap: 6px; background: #0e131d; border: 1px solid var(--line); padding: 5px; border-radius: 13px; margin-bottom: 12px; }
+
+  /* Hero Live Cabin Card */
+  .hero {
+    background: linear-gradient(180deg, rgba(23, 32, 48, 0.92), rgba(14, 20, 31, 0.95));
+    border: 1px solid rgba(148, 163, 184, 0.22);
+    border-radius: 18px;
+    padding: 14px;
+    margin-bottom: 12px;
+    box-shadow: 0 14px 34px rgba(0, 0, 0, 0.32);
+  }
+  .hero-top { display: flex; justify-content: space-between; align-items: baseline; gap: 10px; flex-wrap: wrap; margin-bottom: 11px; }
+  .now-title { font-size: 18px; font-weight: 680; letter-spacing: -0.02em; color: #fff; }
+  .now-meta { font-size: 12.5px; color: var(--sub); font-variant-numeric: tabular-nums; }
+  .prep-pill { font-size: 11.5px; color: #93c5fd; background: rgba(59, 130, 246, 0.13); border: 1px solid rgba(59, 130, 246, 0.3); padding: 3px 10px; border-radius: 99px; }
+
+  .vid-banner {
+    display: none;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    background: rgba(251, 146, 60, 0.13);
+    border: 1px solid rgba(251, 146, 60, 0.42);
+    border-radius: 12px;
+    padding: 9px 12px;
+    margin-bottom: 11px;
+    font-size: 12.5px;
+    color: #fed7aa;
+  }
+  .vid-banner.on { display: flex; flex-wrap: wrap; }
+
+  .hero-actions { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 9px; margin-bottom: 11px; }
+  .hero-btn {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    padding: 12px 14px;
+    border-radius: 13px;
+    background: linear-gradient(180deg, rgba(77,163,255,.24), rgba(77,163,255,.13));
+    border: 1px solid rgba(77,163,255,.52);
+    color: #fff;
+    font-weight: 650;
+    font-size: 14px;
+  }
+  .hero-btn:hover { background: linear-gradient(180deg, rgba(77,163,255,.32), rgba(77,163,255,.18)); }
+  .hero-btn.alt { background: var(--card2); border-color: rgba(148,163,184,.28); }
+  .hero-btn.alt:hover { border-color: var(--acc); }
+  .hero-btn span { font-size: 11.5px; color: #cbd5e1; font-weight: 400; }
+
+  .hero-strip { display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; padding-top: 9px; border-top: 1px solid var(--line); }
+  .strip-group { display: flex; align-items: center; gap: 5px; flex-wrap: wrap; }
+  .strip-lbl { font-size: 11.5px; color: var(--sub); margin-right: 2px; }
+
+  /* Navigation Tabs */
+  .tabs { display: grid; grid-template-columns: repeat(4, 1fr); gap: 5px; background: #0c1018; border: 1px solid var(--line); padding: 4px; border-radius: 13px; margin-bottom: 12px; position: sticky; top: 8px; z-index: 20; backdrop-filter: blur(12px); -webkit-backdrop-filter: blur(12px); }
   .tab-btn { text-align: center; padding: 9px 6px; font-size: 12.5px; font-weight: 600; border-radius: 9px; border: 1px solid transparent; background: transparent; color: var(--sub); cursor: pointer; }
   .tab-btn.active { background: rgba(77,163,255,.18); border-color: rgba(77,163,255,.45); color: #fff; }
   .tab-pane { display: none; }
   .tab-pane.active { display: block; }
-  section { background: var(--card); border: 1px solid var(--line); border-radius: 14px; padding: 13px; margin-bottom: 12px; }
-  h2 { font-size: 11px; text-transform: uppercase; letter-spacing: 0.08em; color: var(--sub); margin: 0 0 10px; display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; }
+
+  section { background: var(--card); border: 1px solid var(--line); border-radius: 15px; padding: 14px; margin-bottom: 11px; }
+  h2 { font-size: 11.5px; text-transform: uppercase; letter-spacing: 0.07em; color: var(--sub); margin: 0 0 10px; display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; font-weight: 650; }
   .hint { font-size: 11.5px; color: var(--sub); font-weight: 400; text-transform: none; letter-spacing: 0; }
-  .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(154px, 1fr)); gap: 8px; }
-  .chips { display: flex; flex-wrap: wrap; gap: 7px; }
-  button, .file-btn { appearance: none; border: 1px solid var(--line); background: var(--card2); color: var(--txt); padding: 9px 12px; border-radius: 10px; font: inherit; font-size: 13px; cursor: pointer; text-align: left; transition: .12s; display: inline-block; user-select: none; }
-  button:hover, .file-btn:hover { border-color: #3b4963; }
-  button.active { background: rgba(77,163,255,.2); border-color: var(--acc); color: #fff; box-shadow: 0 0 0 1px rgba(77,163,255,.25) inset; }
-  button.blind-btn { font-weight: 600; padding: 10px 14px; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(156px, 1fr)); gap: 8px; }
+  .chips { display: flex; flex-wrap: wrap; gap: 6px; }
+  button, .file-btn { appearance: none; border: 1px solid var(--line); background: var(--card2); color: var(--txt); padding: 8px 12px; border-radius: 10px; font: inherit; font-size: 13px; cursor: pointer; text-align: left; transition: .12s; display: inline-block; user-select: none; }
+  button.sm { padding: 6px 10px; font-size: 12px; border-radius: 8px; }
+  button:hover, .file-btn:hover { border-color: #41516e; }
+  button.active { background: rgba(77,163,255,.20); border-color: var(--acc); color: #fff; box-shadow: 0 0 0 1px rgba(77,163,255,.22) inset; }
   button.primary { background: rgba(77,163,255,.22); border-color: var(--acc); color: #fff; font-weight: 600; }
-  button.stop { background: rgba(249,115,22,.16); border-color: rgba(249,115,22,.5); color: #ffd7ba; font-weight: 600; }
+  button.stop { background: rgba(251,146,60,.2); border-color: rgba(251,146,60,.55); color: #ffedd5; font-weight: 600; }
   button.danger { border-color: rgba(248,113,113,.35); color: #fecaca; }
   button small { display: block; font-size: 11px; color: var(--sub); margin-top: 2px; font-weight: 400; }
+
+  details.drawer { background: var(--card); border: 1px solid var(--line); border-radius: 15px; margin-bottom: 11px; overflow: hidden; }
+  details.drawer > summary { list-style: none; cursor: pointer; padding: 13px 15px; font-size: 13px; font-weight: 600; color: #dbeafe; display: flex; justify-content: space-between; align-items: center; user-select: none; }
+  details.drawer > summary::-webkit-details-marker { display: none; }
+  details.drawer > summary::after { content: "▾"; color: var(--sub); transition: transform .15s; }
+  details.drawer[open] > summary::after { transform: rotate(180deg); }
+  details.drawer .drawer-body { padding: 2px 14px 14px; border-top: 1px solid var(--line); }
+  .sub-h { font-size: 11px; text-transform: uppercase; letter-spacing: .06em; color: var(--sub); margin: 12px 0 7px; font-weight: 650; }
+
   .url-row { display: flex; gap: 7px; margin-top: 8px; flex-wrap: wrap; }
-  input[type=url], input[type=text], input[type=password], select { flex: 1; background: #0c1018; border: 1px solid var(--line); color: var(--txt); padding: 9px 11px; border-radius: 10px; font: inherit; font-size: 13px; min-width: 140px; }
+  input[type=url], input[type=text], input[type=password], select { flex: 1; background: #0a0e16; border: 1px solid var(--line); color: var(--txt); padding: 9px 11px; border-radius: 10px; font: inherit; font-size: 13px; min-width: 150px; }
+  input:focus { outline: none; border-color: var(--acc); }
   .row { display: flex; align-items: center; gap: 10px; margin: 8px 0; }
-  .row label { width: 118px; font-size: 12.5px; color: var(--sub); flex-shrink: 0; }
+  .row label { width: 114px; font-size: 12.5px; color: var(--sub); flex-shrink: 0; }
   .row input[type=range] { flex: 1; accent-color: var(--acc); }
-  .row span { width: 70px; text-align: right; font-variant-numeric: tabular-nums; font-size: 12.5px; }
+  .row span { width: 72px; text-align: right; font-variant-numeric: tabular-nums; font-size: 12.5px; }
   .lib { display: flex; flex-direction: column; gap: 6px; margin-top: 9px; }
-  .lib-item { display: flex; align-items: center; justify-content: space-between; gap: 8px; background: #0e131d; border: 1px solid var(--line); border-radius: 10px; padding: 7px 10px; font-size: 12.5px; }
+  .lib-item { display: flex; align-items: center; justify-content: space-between; gap: 8px; background: #0c1018; border: 1px solid var(--line); border-radius: 10px; padding: 7px 10px; font-size: 12.5px; }
   .lib-item span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .panes { display: flex; gap: 8px; flex-wrap: wrap; font-size: 12px; color: var(--sub); }
-  .pane { background: #0e131d; border: 1px solid var(--line); border-radius: 9px; padding: 6px 10px; }
-  .kv-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(155px, 1fr)); gap: 8px; margin-bottom: 10px; }
-  .kv { background: #0e131d; border: 1px solid var(--line); border-radius: 10px; padding: 8px 10px; }
+  .pane { background: #0c1018; border: 1px solid var(--line); border-radius: 9px; padding: 6px 10px; }
+  .kv-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 8px; margin-bottom: 10px; }
+  .kv { background: #0c1018; border: 1px solid var(--line); border-radius: 10px; padding: 8px 10px; }
   .kv small { display: block; font-size: 10.5px; color: var(--sub); text-transform: uppercase; letter-spacing: .05em; }
   .kv strong { font-size: 13.5px; font-variant-numeric: tabular-nums; }
-  .status-box { background: #0c1018; border: 1px solid var(--line); border-radius: 10px; padding: 9px 11px; font-size: 12.5px; color: #cbd5e1; margin-top: 8px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
-  .toast { position: fixed; bottom: 16px; left: 50%; transform: translateX(-50%); background: var(--acc); color: #06101e; font-weight: 600; padding: 8px 16px; border-radius: 99px; font-size: 13px; opacity: 0; pointer-events: none; transition: opacity .2s; z-index: 40; box-shadow: 0 8px 24px rgba(0,0,0,.45); }
+  .status-box { background: #0a0e16; border: 1px solid var(--line); border-radius: 10px; padding: 9px 11px; font-size: 12.5px; color: #cbd5e1; margin-top: 8px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+  .toast { position: fixed; bottom: 18px; left: 50%; transform: translateX(-50%); background: #eef6ff; color: #06101e; font-weight: 650; padding: 9px 18px; border-radius: 99px; font-size: 13px; opacity: 0; pointer-events: none; transition: opacity .2s; z-index: 40; box-shadow: 0 10px 28px rgba(0,0,0,.55); }
   .toast.on { opacity: 1; }
   .pin-overlay { position: fixed; inset: 0; background: rgba(6,9,15,.84); backdrop-filter: blur(12px); -webkit-backdrop-filter: blur(12px); display: none; align-items: center; justify-content: center; z-index: 50; padding: 16px; }
   .pin-overlay.open { display: flex; }
@@ -1732,173 +1816,204 @@ const ADMIN_HTML: &str = r##"<!doctype html>
   .pin-pad button { text-align: center; font-size: 19px; font-weight: 600; padding: 13px 0; border-radius: 12px; background: #1b2334; border: 1px solid #2a354b; }
   .pin-pad button:active { background: rgba(77,163,255,.25); border-color: var(--acc); }
   .pin-msg { min-height: 18px; margin-top: 11px; font-size: 12px; color: var(--err); }
+  @media (max-width: 520px) {
+    .tabs { grid-template-columns: repeat(2, 1fr); }
+  }
 </style>
 </head>
 <body>
 <header>
-  <h1>✈ Aero Window · Cabin &amp; Appliance Console</h1>
+  <div class="brand">
+    <span class="brand-dot"></span>
+    <h1>Aero Window · Cabin Console</h1>
+  </div>
   <div class="hdr-right">
     <span class="badge" id="ver">Connecting…</span>
     <button class="lock-btn" id="btn-lock" onclick="lockPin()" style="display:none">🔒 Lock</button>
   </div>
 </header>
 
-<div class="telemetry">
-  <div class="t-cell"><small>Destination</small><strong id="t-place">—</strong></div>
-  <div class="t-cell"><small>Weather</small><strong id="t-weather">—</strong></div>
-  <div class="t-cell"><small>Solar Clock</small><strong id="t-clock">—</strong></div>
-  <div class="t-cell"><small>Cruise Alt</small><strong id="t-alt">—</strong></div>
-  <div class="t-cell"><small>Effective Speed</small><strong id="t-speed">—</strong></div>
-  <div class="t-cell"><small>Window Shade</small><strong id="t-blind">Open</strong></div>
+<div class="hero">
+  <div class="hero-top">
+    <div>
+      <div class="now-title" id="t-place">Loading…</div>
+      <div class="now-meta"><span id="t-weather">—</span> · <span id="t-clock">—</span> · Alt <span id="t-alt">—</span> · Speed <span id="t-speed">—</span> · Shade <span id="t-blind">Open</span></div>
+    </div>
+    <span class="prep-pill" id="prep-note">Preparing next space…</span>
+  </div>
+
+  <div class="vid-banner" id="hero-vid-banner">
+    <span id="hero-vid-label">🎬 In-Glass Video Streaming Active</span>
+    <button class="stop sm" onclick="stopVideo()">⏹ Stop Video · Return to 3D Flight</button>
+  </div>
+
+  <div class="hero-actions">
+    <button class="hero-btn" onclick="blindDownNewPlace()" id="btn-next-city">
+      ⬇ Blind Down → New Space
+      <span>Lowers shade, arrives at next prepared space &amp; opens</span>
+    </button>
+    <button class="hero-btn alt" onclick="randomiseExperience()">
+      🎲 Surprise Me (Randomise)
+      <span>Fresh space, sky mood, altitude &amp; optical glass</span>
+    </button>
+  </div>
+
+  <div class="hero-strip">
+    <div class="strip-group">
+      <span class="strip-lbl">Auto New Space:</span>
+      <button class="sm" onclick="setAutoRandom(22.5)" id="ar-auto">15–30m Auto</button>
+      <button class="sm" onclick="setAutoRandom(15)" id="ar-15">15m</button>
+      <button class="sm" onclick="setAutoRandom(30)" id="ar-30">30m</button>
+      <button class="sm" onclick="setAutoRandom(5)" id="ar-5">5m</button>
+      <button class="sm" onclick="setAutoRandom(0)" id="ar-off">Hold Space</button>
+    </div>
+    <div class="strip-group">
+      <span class="strip-lbl">Shade:</span>
+      <button class="sm" onclick="setBlind(false)" id="blind-up">⬆ Open</button>
+      <button class="sm" onclick="setBlind(true)" id="blind-down">🔒 Hold Closed</button>
+    </div>
+  </div>
 </div>
 
 <nav class="tabs">
-  <button class="tab-btn active" onclick="switchTab('flight',this)">✈ Cabin &amp; Flight</button>
-  <button class="tab-btn" onclick="switchTab('media',this)">🎵 Sound &amp; Video</button>
+  <button class="tab-btn active" onclick="switchTab('flight',this)">✈ Flight &amp; Look</button>
+  <button class="tab-btn" onclick="switchTab('media',this)">🎬 Video &amp; Sound</button>
   <button class="tab-btn" onclick="switchTab('wall',this)">🪟 Wall &amp; Schedule</button>
-  <button class="tab-btn" onclick="switchTab('sys',this)">⚙️ System &amp; Updates</button>
+  <button class="tab-btn" onclick="switchTab('sys',this)">⚙️ System</button>
 </nav>
 
-<!-- TAB 1: CABIN & FLIGHT -->
+<!-- TAB 1: FLIGHT & LOOK -->
 <div class="tab-pane active" id="tab-flight">
   <section>
-    <h2>Window Blind, Departure &amp; Experience Randomisation <span class="hint" id="prep-note">Smooth live glide</span></h2>
-    <div class="chips" style="margin-bottom:9px">
-      <button class="blind-btn primary" onclick="blindDownNewPlace()" id="btn-next-city">⬇ Blind Down → New Place</button>
-      <button class="blind-btn primary" onclick="randomiseExperience()">🎲 Randomise Experience</button>
-      <button class="blind-btn" onclick="setBlind(false)" id="blind-up">⬆ Blind Up (Open)</button>
-      <button class="blind-btn" onclick="setBlind(true)" id="blind-down">🔒 Park Shade Closed</button>
-    </div>
-    <div class="chips" style="margin-bottom:9px">
-      <span style="font-size:12px;color:var(--sub);align-self:center;margin-right:4px">Randomise Scope:</span>
-      <button onclick="toggleRandOpt('time')" id="ro-time" class="active">✓ Time of Day</button>
-      <button onclick="toggleRandOpt('weather')" id="ro-weather" class="active">✓ Weather</button>
-      <button onclick="toggleRandOpt('alt')" id="ro-alt" class="active">✓ Alt &amp; Cloud Sea</button>
-      <button onclick="toggleRandOpt('filter')" id="ro-filter" class="active">✓ Optical Filter</button>
-    </div>
-    <div class="chips" style="margin-bottom:9px">
-      <span style="font-size:12px;color:var(--sub);align-self:center;margin-right:4px">Auto-Randomise Timer:</span>
-      <button onclick="setAutoRandom(null)" id="ar-off">Off</button>
-      <button onclick="setAutoRandom(2)" id="ar-2">Every 2m</button>
-      <button onclick="setAutoRandom(5)" id="ar-5">Every 5m</button>
-      <button onclick="setAutoRandom(10)" id="ar-10">Every 10m</button>
-      <button onclick="setAutoRandom(20)" id="ar-20">Every 20m</button>
-    </div>
-    <div class="chips">
-      <button onclick="setDisplaySurface(null)" id="mode-fly">✈ Cabin Window (Bezel)</button>
-      <button onclick="setDisplaySurface('projection')" id="mode-proj">📽 Projection Surface (Borderless)</button>
-      <button onclick="setMode('standby')" id="mode-standby">🌙 Standby Blackout</button>
-    </div>
-  </section>
-
-  <section>
-    <h2>✈️ Pushable 3D Sky Traffic &amp; Flying Elements <span class="hint">Synced across all 3 windows</span></h2>
-    <div class="chips" style="margin-bottom:8px" id="flybys"></div>
-    <div class="chips">
-      <button class="primary" onclick="triggerFlyby()">✨ Push 3D Fly-By Now</button>
-    </div>
-  </section>
-
-  <section>
-    <h2>🎨 Filters, Colour Grade &amp; Cloud Sea Below Plane <span class="hint">Instant 0 ms live GPU grade</span></h2>
-    <div class="chips" id="filters" style="margin-bottom:10px"></div>
-    <div class="row"><label>Exposure</label><input type="range" id="lk-exp" min="0.55" max="1.65" step="0.05" value="1.0" oninput="onLookSlide()"><span id="lk-exp-v">1.00×</span></div>
-    <div class="row"><label>Contrast</label><input type="range" id="lk-con" min="0.3" max="1.8" step="0.05" value="1.0" oninput="onLookSlide()"><span id="lk-con-v">1.00×</span></div>
-    <div class="row"><label>Saturation</label><input type="range" id="lk-sat" min="0.0" max="1.8" step="0.05" value="1.0" oninput="onLookSlide()"><span id="lk-sat-v">1.00×</span></div>
-    <div class="row"><label>Warmth / Tint</label><input type="range" id="lk-warm" min="-1.0" max="1.0" step="0.05" value="0.0" oninput="onLookSlide()"><span id="lk-warm-v">0.00</span></div>
-    <div class="row"><label>Air Clarity</label><input type="range" id="lk-clar" min="0.4" max="1.8" step="0.05" value="1.0" oninput="onLookSlide()"><span id="lk-clar-v">1.00×</span></div>
-    <div class="row"><label>Glass Vignette</label><input type="range" id="lk-vig" min="0.0" max="1.5" step="0.05" value="1.0" oninput="onLookSlide()"><span id="lk-vig-v">100%</span></div>
-    <div style="border-top:1px solid var(--line);margin:10px 0;padding-top:10px">
-      <div class="chips" style="margin-bottom:8px">
-        <span style="font-size:12px;color:var(--sub);align-self:center;margin-right:4px">Clouds Below Plane:</span>
-        <button onclick="setUnderClouds('auto')" id="uc-auto">☁️ Auto (Above Alt)</button>
-        <button onclick="setUnderClouds('on')" id="uc-on">Always Below</button>
-        <button onclick="setUnderClouds('off')" id="uc-off">Off</button>
-      </div>
-      <div class="row"><label>Cloud Deck Alt</label><input type="range" id="lk-floor" min="2000" max="7500" step="100" value="3300" oninput="onLookSlide()"><span id="lk-floor-v">3.3 km</span></div>
-      <div class="row"><label>Cloud Density</label><input type="range" id="lk-cden" min="0.0" max="1.8" step="0.05" value="1.0" oninput="onLookSlide()"><span id="lk-cden-v">100%</span></div>
-    </div>
-    <div class="chips">
-      <button onclick="resetLook()">↺ Reset Look &amp; Clouds</button>
-    </div>
-  </section>
-
-  <section>
-    <h2>Curated Flight Experiences</h2>
-    <div class="grid" id="presets"></div>
-  </section>
-
-  <section>
-    <h2>Destination &amp; Weather</h2>
+    <h2>Spaces &amp; Weather</h2>
     <div class="chips" id="places" style="margin-bottom:9px"></div>
     <div class="chips" id="weathers"></div>
   </section>
 
   <section>
-    <h2>Direction, Altitude-Coupled Speed &amp; Aircraft <span class="hint" id="alt-spd-note">Slower near ground · faster high in sky</span></h2>
-    <div class="chips" style="margin-bottom:10px">
-      <button onclick="setDir(null)" id="dir-auto">Auto Orbit Direction</button>
-      <button onclick="setDir('right')" id="dir-right">← Fly Left (Right Window)</button>
-      <button onclick="setDir('left')" id="dir-left">Fly Right → (Left Window)</button>
-    </div>
-    <div class="chips" style="margin-bottom:8px">
-      <button onclick="setSpeed(0.65)" id="sp-065">0.65× Calm Glide</button>
-      <button onclick="setSpeed(1.15)" id="sp-115">1.15× Jet Cruise</button>
-      <button onclick="setSpeed(1.65)" id="sp-165">1.65× Brisk</button>
-      <button onclick="setSpeed(2.30)" id="sp-230">2.30× Fast Flyover</button>
-    </div>
-    <div class="row">
-      <label>Base Speed</label>
-      <input type="range" id="speed-range" min="0.3" max="3.0" step="0.05" value="1.15" oninput="onSpeedSlide(this.value)">
-      <span id="speed-val">1.15×</span>
-    </div>
-    <div class="chips" style="margin:10px 0 6px">
-      <button onclick="setAlt(null)" id="alt-auto">Auto Cruise Band</button>
-      <button onclick="stepAlt(-350)">⬇ -350 m</button>
-      <button onclick="stepAlt(350)">⬆ +350 m</button>
-      <button onclick="setAlt(1850)">Low 1.85 km (Slow)</button>
-      <button onclick="setAlt(2800)">Mid 2.8 km (Cruise)</button>
-      <button onclick="setAlt(5600)">High 5.6 km (Fast)</button>
-      <button onclick="setAlt(8500)">Sky 8.5 km (Jet)</button>
-    </div>
-    <div class="row">
-      <label>Altitude AGL</label>
-      <input type="range" id="alt-range" min="1100" max="9800" step="100" value="2600" oninput="onAltSlide(this.value)">
-      <span id="alt-val">Auto</span>
-    </div>
-    <div class="chips" style="margin-top:10px">
-      <button onclick="toggleWing()" id="btn-wing">✈ 737 Wing: ON</button>
-      <button onclick="toggleRide()" id="btn-ride">〰 Banking &amp; Turbulence: ON</button>
-    </div>
-  </section>
-
-  <section>
-    <h2>Solar Time &amp; Ephemeris</h2>
-    <div class="chips" style="margin-bottom:10px">
+    <h2>Time of Day</h2>
+    <div class="chips" style="margin-bottom:9px">
       <button onclick="setClock(null)" id="clk-live">Live Solar Time</button>
-      <button onclick="setClock(6.4)">Dawn 06:24</button>
-      <button onclick="setClock(12.0)">Noon 12:00</button>
-      <button onclick="setClock(17.7)">Golden 17:42</button>
-      <button onclick="setClock(22.5)">Starry Night 22:30</button>
+      <button onclick="setClock(6.4)">🌅 Dawn</button>
+      <button onclick="setClock(15.4)">☀️ Afternoon</button>
+      <button onclick="setClock(17.7)">🌇 Sunset</button>
+      <button onclick="setClock(22.5)">✨ Starry Night</button>
     </div>
     <div class="row">
       <label>Solar Hour</label>
-      <input type="range" id="clock" min="0" max="23.9" step="0.1" value="17.7" oninput="onClockSlide(this.value)">
+      <input type="range" id="clock" min="0" max="23.9" step="0.1" value="15.4" oninput="onClockSlide(this.value)">
       <span id="clock-val">Live</span>
     </div>
   </section>
+
+  <section>
+    <h2>Optical Glass Filter &amp; Cloud Sea <span class="hint">Instant 0 ms GPU grade</span></h2>
+    <div class="chips" id="filters" style="margin-bottom:10px"></div>
+    <div class="chips" style="margin-bottom:10px">
+      <span class="strip-lbl" style="align-self:center">Clouds Below Plane:</span>
+      <button class="sm" onclick="setUnderClouds('auto')" id="uc-auto">☁️ Auto (Above 3.3 km)</button>
+      <button class="sm" onclick="setUnderClouds('on')" id="uc-on">Always Below</button>
+      <button class="sm" onclick="setUnderClouds('off')" id="uc-off">Off</button>
+    </div>
+    <div class="chips">
+      <span class="strip-lbl" style="align-self:center">3D Sky Traffic:</span>
+      <button class="sm primary" onclick="triggerFlyby()">✨ Send Fly-By Now</button>
+      <div class="chips" id="flybys"></div>
+    </div>
+  </section>
+
+  <section>
+    <h2>Curated Flight Scenes</h2>
+    <div class="grid" id="presets"></div>
+  </section>
+
+  <details class="drawer">
+    <summary>🎛 Fine-Tune Altitude, Speed, Colour Grade &amp; Randomise Scope</summary>
+    <div class="drawer-body">
+      <div class="sub-h">Altitude &amp; Cruise Speed <span class="hint" id="alt-spd-note" style="float:right"></span></div>
+      <div class="chips" style="margin-bottom:8px">
+        <button class="sm" onclick="setAlt(null)" id="alt-auto">Auto Band</button>
+        <button class="sm" onclick="stepAlt(-350)">⬇ -350 m</button>
+        <button class="sm" onclick="stepAlt(350)">⬆ +350 m</button>
+        <button class="sm" onclick="setAlt(2100)">City 2.1 km</button>
+        <button class="sm" onclick="setAlt(4600)">Above Clouds 4.6 km</button>
+        <button class="sm" onclick="setAlt(7800)">High Jet 7.8 km</button>
+      </div>
+      <div class="row">
+        <label>Altitude AGL</label>
+        <input type="range" id="alt-range" min="1100" max="9800" step="100" value="2600" oninput="onAltSlide(this.value)">
+        <span id="alt-val">Auto</span>
+      </div>
+      <div class="chips" style="margin:8px 0">
+        <button class="sm" onclick="setSpeed(0.65)" id="sp-065">0.65× Calm</button>
+        <button class="sm" onclick="setSpeed(1.15)" id="sp-115">1.15× Cruise</button>
+        <button class="sm" onclick="setSpeed(1.65)" id="sp-165">1.65× Brisk</button>
+        <button class="sm" onclick="setSpeed(2.30)" id="sp-230">2.30× Fast</button>
+      </div>
+      <div class="row">
+        <label>Cruise Speed</label>
+        <input type="range" id="speed-range" min="0.3" max="3.0" step="0.05" value="1.15" oninput="onSpeedSlide(this.value)">
+        <span id="speed-val">1.15×</span>
+      </div>
+      <div class="chips" style="margin-top:8px">
+        <button class="sm" onclick="setDir(null)" id="dir-auto">Auto Orbit</button>
+        <button class="sm" onclick="setDir('right')" id="dir-right">← Fly Left</button>
+        <button class="sm" onclick="setDir('left')" id="dir-left">Fly Right →</button>
+        <button class="sm" onclick="toggleWing()" id="btn-wing">✈ 737 Wing: ON</button>
+        <button class="sm" onclick="toggleRide()" id="btn-ride">〰 Banking: ON</button>
+      </div>
+
+      <div class="sub-h">Custom Colour &amp; Cloud Deck Sliders</div>
+      <div class="row"><label>Exposure</label><input type="range" id="lk-exp" min="0.55" max="1.65" step="0.05" value="1.0" oninput="onLookSlide()"><span id="lk-exp-v">1.00×</span></div>
+      <div class="row"><label>Contrast</label><input type="range" id="lk-con" min="0.3" max="1.8" step="0.05" value="1.0" oninput="onLookSlide()"><span id="lk-con-v">1.00×</span></div>
+      <div class="row"><label>Saturation</label><input type="range" id="lk-sat" min="0.0" max="1.8" step="0.05" value="1.0" oninput="onLookSlide()"><span id="lk-sat-v">1.00×</span></div>
+      <div class="row"><label>Warmth / Cool</label><input type="range" id="lk-warm" min="-1.0" max="1.0" step="0.05" value="0.0" oninput="onLookSlide()"><span id="lk-warm-v">0.00</span></div>
+      <div class="row"><label>Air Clarity</label><input type="range" id="lk-clar" min="0.4" max="1.8" step="0.05" value="1.0" oninput="onLookSlide()"><span id="lk-clar-v">1.00×</span></div>
+      <div class="row"><label>Glass Vignette</label><input type="range" id="lk-vig" min="0.0" max="1.5" step="0.05" value="1.0" oninput="onLookSlide()"><span id="lk-vig-v">100%</span></div>
+      <div class="row"><label>Cloud Deck Alt</label><input type="range" id="lk-floor" min="2000" max="7500" step="100" value="3300" oninput="onLookSlide()"><span id="lk-floor-v">3.3 km</span></div>
+      <div class="row"><label>Cloud Density</label><input type="range" id="lk-cden" min="0.0" max="1.8" step="0.05" value="1.0" oninput="onLookSlide()"><span id="lk-cden-v">100%</span></div>
+      <div class="chips" style="margin-top:8px">
+        <button class="sm" onclick="resetLook()">↺ Reset Look &amp; Clouds</button>
+      </div>
+
+      <div class="sub-h">What "Surprise Me" Randomises</div>
+      <div class="chips">
+        <button class="sm active" onclick="toggleRandOpt('time')" id="ro-time">✓ Time of Day</button>
+        <button class="sm active" onclick="toggleRandOpt('weather')" id="ro-weather">✓ Weather</button>
+        <button class="sm active" onclick="toggleRandOpt('alt')" id="ro-alt">✓ Alt &amp; Cloud Sea</button>
+        <button class="sm active" onclick="toggleRandOpt('filter')" id="ro-filter">✓ Optical Filter</button>
+      </div>
+    </div>
+  </details>
 </div>
 
-<!-- TAB 2: SOUND & VIDEO -->
+<!-- TAB 2: VIDEO & SOUND -->
 <div class="tab-pane" id="tab-media">
   <section>
-    <h2>Dynamic 24 kHz Cabin Soundscape &amp; Radio Streamer</h2>
-    <div style="font-size:12px;color:var(--sub);margin-bottom:9px">
-      Live stereo synth responds to altitude, climb turbine spool, banking wind, rain on glass, storm thunder &amp; arrival chimes.
+    <h2>🎬 In-Glass &amp; 3-Window HD Video Streamer <span class="hint">Plays across all cabin windows</span></h2>
+    <div class="chips" style="margin-bottom:9px">
+      <button class="stop" onclick="stopVideo()" id="btn-stop-vid" style="display:none">⏹ Stop Video · Return to 3D Flight</button>
+      <button onclick="playVideoRef('https://demo.unified-streaming.com/k8s/features/stable/video/tears-of-steel/tears-of-steel.ism/.m3u8')">▶ Cinema Sci-Fi HD</button>
+      <button onclick="playVideoRef('https://test-streams.mux.dev/x36xhzz/x36xhzz.m3u8')">▶ Big Buck Bunny HD</button>
+      <button onclick="playVideoRef('https://interactive-examples.mdn.mozilla.net/media/cc0-videos/flower.mp4')">▶ Nature Bloom MP4</button>
+      <button onclick="playVideoRef('builtin-cabin-test')">▶ Offline 3-Window Test</button>
     </div>
-    <div class="chips" id="radios"></div>
     <div class="url-row">
-      <input type="url" id="audio-url" placeholder="Paste MP3 / Radio / HLS .m3u8 / YouTube URL…">
+      <input type="url" id="video-url" placeholder="Paste .mp4 / Live .m3u8 / YouTube URL and press Enter…" onkeydown="if(event.key==='Enter'){event.preventDefault();playVideoUrl();}">
+      <button class="primary" onclick="playVideoUrl()">Stream In-Glass</button>
+    </div>
+    <div style="margin-top:10px;display:flex;align-items:center;gap:10px;flex-wrap:wrap">
+      <label class="file-btn">📤 Upload Video from Phone / Mac<input type="file" accept="video/*" hidden onchange="uploadFile(this,'video')"></label>
+      <span id="up-video-st" style="font-size:12px;color:var(--sub)">MP4, MOV, WebM (up to 150 MB)</span>
+    </div>
+    <div class="lib" id="video-lib"></div>
+  </section>
+
+  <section>
+    <h2>🎵 24 kHz Cabin Soundscape &amp; Radio Streamer</h2>
+    <div class="chips" id="radios" style="margin-bottom:8px"></div>
+    <div class="url-row">
+      <input type="url" id="audio-url" placeholder="Paste MP3 / Radio / HLS .m3u8 / YouTube URL…" onkeydown="if(event.key==='Enter'){event.preventDefault();playAudioUrl();}">
       <button onclick="playAudioUrl()">Stream Audio</button>
     </div>
     <div class="row" style="margin-top:10px">
@@ -1907,71 +2022,32 @@ const ADMIN_HTML: &str = r##"<!doctype html>
       <span id="volume-v">65%</span>
     </div>
     <div class="row">
-      <label>Cabin Mix</label>
+      <label>Cabin Engine Mix</label>
       <input type="range" id="ambience" min="0" max="1" step="0.05" value="0.25" oninput="pushGains()">
       <span id="ambience-v">25%</span>
     </div>
     <div style="margin-top:8px;display:flex;align-items:center;gap:10px;flex-wrap:wrap">
-      <label class="file-btn">Upload Audio File<input type="file" accept="audio/*" hidden onchange="uploadFile(this,'audio')"></label>
-      <button onclick="applyUsbUpdate()">🔌 Import from USB Pendrive</button>
+      <label class="file-btn">📤 Upload Audio File<input type="file" accept="audio/*" hidden onchange="uploadFile(this,'audio')"></label>
+      <button onclick="applyUsbUpdate()">🔌 Import from USB</button>
       <span id="up-audio-st" style="font-size:12px;color:var(--sub)">MP3, M4A, WAV, FLAC, OGG</span>
     </div>
     <div class="lib" id="audio-lib"></div>
   </section>
-
-  <section>
-    <h2>In-Glass &amp; 3-Window HD Video Streamer</h2>
-    <div style="font-size:12px;color:var(--sub);margin-bottom:9px">
-      Streams HD video directly inside the cabin window glass, across all 3 displays, or borderless in Projection Surface mode.
-    </div>
-    <div class="chips" style="margin-bottom:8px">
-      <button class="stop" onclick="stopVideo()" id="btn-stop-vid" style="display:none">⏹ Stop Video · Return to 3D Flight</button>
-      <button onclick="playVideoRef('https://commondatastorage.googleapis.com/gtv-videos-bucket/sample/ForBiggerEscapes.mp4')">▶ Aerial Escape HD</button>
-      <button onclick="playVideoRef('https://commondatastorage.googleapis.com/gtv-videos-bucket/sample/ForBiggerJoyrides.mp4')">▶ Coastal Joyride HD</button>
-      <button onclick="playVideoRef('https://commondatastorage.googleapis.com/gtv-videos-bucket/sample/ForBiggerBlazes.mp4')">▶ Cinema Test Clip</button>
-    </div>
-    <div class="url-row">
-      <input type="url" id="video-url" placeholder="Paste .mp4 / Live .m3u8 / YouTube video URL…">
-      <button onclick="playVideoUrl()">Stream In-Glass</button>
-    </div>
-    <div style="margin-top:9px;display:flex;align-items:center;gap:10px;flex-wrap:wrap">
-      <label class="file-btn">Upload Video from Phone<input type="file" accept="video/*" hidden onchange="uploadFile(this,'video')"></label>
-      <span id="up-video-st" style="font-size:12px;color:var(--sub)">MP4, MOV, WebM (up to 150 MB)</span>
-    </div>
-    <div class="lib" id="video-lib"></div>
-  </section>
 </div>
 
-<!-- TAB 3: WALL FRAMING, LIGHTING & OPERATING SCHEDULE -->
+<!-- TAB 3: WALL FRAMING, LIGHTING & SCHEDULE -->
 <div class="tab-pane" id="tab-wall">
   <section>
-    <h2>Automatic Daily Sleep &amp; Wake Schedule <span class="hint">Saves display backlight life</span></h2>
-    <div style="font-size:12px;color:var(--sub);margin-bottom:10px">
-      Automatically lowers the window blind or enters display standby after office/evening hours, and wakes the wall every morning.
+    <h2>Display Mode &amp; 3-Window Wall Framing (Left · Center · Right)</h2>
+    <div class="chips" style="margin-bottom:10px">
+      <button onclick="setDisplaySurface(null)" id="mode-fly">✈ Cabin Window (Bezel)</button>
+      <button onclick="setDisplaySurface('projection')" id="mode-proj">📽 Projection Surface (Borderless)</button>
+      <button onclick="setMode('standby')" id="mode-standby">🌙 Standby Blackout</button>
     </div>
     <div class="chips" style="margin-bottom:10px">
-      <button onclick="toggleSchedule()" id="btn-sched">⏰ Auto Schedule: OFF</button>
-      <button onclick="setSchedMode('blind')" id="sch-blind">Night Action: Close Window Blind</button>
-      <button onclick="setSchedMode('standby')" id="sch-standby">Night Action: Standby Blackout</button>
-    </div>
-    <div class="row">
-      <label>Sleep At (Night)</label>
-      <input type="range" id="sch-sleep" min="0" max="23.5" step="0.5" value="22.5" oninput="onSchedSlide()">
-      <span id="sch-sleep-v">22:30</span>
-    </div>
-    <div class="row">
-      <label>Wake At (Morn)</label>
-      <input type="range" id="sch-wake" min="0" max="23.5" step="0.5" value="6.5" oninput="onSchedSlide()">
-      <span id="sch-wake-v">06:30</span>
-    </div>
-  </section>
-
-  <section>
-    <h2>3-Window Cabin Wall Framing (Left · Center · Right)</h2>
-    <div class="chips" style="margin-bottom:10px">
-      <button onclick="setParallax(20,1.0)">✈ Full 3-Window Wing (Span 20 · Mid)</button>
-      <button onclick="setParallax(18,0.45)">Aft Wing &amp; Engine (0.45)</button>
-      <button onclick="setParallax(22,1.65)">Forward Clear Sky (1.65)</button>
+      <button class="sm" onclick="setParallax(20,1.0)">Full 3-Window Wing (20°)</button>
+      <button class="sm" onclick="setParallax(18,0.45)">Aft Wing &amp; Engine</button>
+      <button class="sm" onclick="setParallax(22,1.65)">Forward Clear Sky</button>
     </div>
     <div class="row">
       <label>Wall FOV Span</label>
@@ -1984,21 +2060,42 @@ const ADMIN_HTML: &str = r##"<!doctype html>
       <span id="seat-v">1.00×</span>
     </div>
     <div class="chips" style="margin-top:10px">
-      <button onclick="setScale(1.0)" id="sc-1">1.0× Native HD</button>
-      <button onclick="setScale(1.5)" id="sc-15">1.5× Balanced</button>
-      <button onclick="setScale(2.0)" id="sc-2">2.0× Thermal Eco</button>
+      <button class="sm" onclick="setScale(1.0)" id="sc-1">1.0× Native HD</button>
+      <button class="sm" onclick="setScale(1.5)" id="sc-15">1.5× Balanced</button>
+      <button class="sm" onclick="setScale(2.0)" id="sc-2">2.0× Thermal Eco</button>
     </div>
   </section>
 
   <section>
-    <h2>Night City Lighting, Haze &amp; Bloom Gains</h2>
-    <div class="row"><label>Street Lamps</label><input type="range" id="g-street" min="0" max="2" step="0.05" value="1" oninput="onLightGain()"><span id="g-street-v">1.00×</span></div>
-    <div class="row"><label>Lit Windows</label><input type="range" id="g-building" min="0" max="2" step="0.05" value="1" oninput="onLightGain()"><span id="g-building-v">1.00×</span></div>
-    <div class="row"><label>Far Towns</label><input type="range" id="g-far" min="0" max="2" step="0.05" value="1" oninput="onLightGain()"><span id="g-far-v">1.00×</span></div>
-    <div class="row"><label>City Haze</label><input type="range" id="g-haze" min="0" max="0.6" step="0.02" value="0.12" oninput="onLightGain()"><span id="g-haze-v">0.12</span></div>
-    <div class="row"><label>Night Bloom</label><input type="range" id="g-glow" min="0" max="1" step="0.05" value="0.35" oninput="onLightGain()"><span id="g-glow-v">0.35</span></div>
-    <button onclick="resetLightGains()" style="margin-top:6px">Reset Night Gains to Default</button>
+    <h2>Automatic Daily Sleep &amp; Wake Schedule <span class="hint">Saves display backlight life</span></h2>
+    <div class="chips" style="margin-bottom:10px">
+      <button onclick="toggleSchedule()" id="btn-sched">⏰ Auto Schedule: OFF</button>
+      <button onclick="setSchedMode('blind')" id="sch-blind">Night: Close Window Blind</button>
+      <button onclick="setSchedMode('standby')" id="sch-standby">Night: Standby Blackout</button>
+    </div>
+    <div class="row">
+      <label>Sleep At</label>
+      <input type="range" id="sch-sleep" min="0" max="23.5" step="0.5" value="22.5" oninput="onSchedSlide()">
+      <span id="sch-sleep-v">22:30</span>
+    </div>
+    <div class="row">
+      <label>Wake At</label>
+      <input type="range" id="sch-wake" min="0" max="23.5" step="0.5" value="6.5" oninput="onSchedSlide()">
+      <span id="sch-wake-v">06:30</span>
+    </div>
   </section>
+
+  <details class="drawer">
+    <summary>🌃 Night City Lighting, Haze &amp; Bloom Gains</summary>
+    <div class="drawer-body">
+      <div class="row"><label>Street Lamps</label><input type="range" id="g-street" min="0" max="2" step="0.05" value="1" oninput="onLightGain()"><span id="g-street-v">1.00×</span></div>
+      <div class="row"><label>Lit Windows</label><input type="range" id="g-building" min="0" max="2" step="0.05" value="1" oninput="onLightGain()"><span id="g-building-v">1.00×</span></div>
+      <div class="row"><label>Far Towns</label><input type="range" id="g-far" min="0" max="2" step="0.05" value="1" oninput="onLightGain()"><span id="g-far-v">1.00×</span></div>
+      <div class="row"><label>City Haze</label><input type="range" id="g-haze" min="0" max="0.6" step="0.02" value="0.12" oninput="onLightGain()"><span id="g-haze-v">0.12</span></div>
+      <div class="row"><label>Night Bloom</label><input type="range" id="g-glow" min="0" max="1" step="0.05" value="0.35" oninput="onLightGain()"><span id="g-glow-v">0.35</span></div>
+      <button class="sm" onclick="resetLightGains()" style="margin-top:6px">↺ Reset Night Gains</button>
+    </div>
+  </details>
 </div>
 
 <!-- TAB 4: SYSTEM, FIRMWARE UPDATES & APPLIANCE MAINTENANCE -->
@@ -2124,7 +2221,7 @@ const FLYBYS = [
   ["off","Off"]
 ];
 
-let state = { place:null, weather:null, clock:null, alt:null, speed:null, dir:null, wing:null, ride:null, scale:null, yawDeg:null, seatSpread:null, mode:null, autoRandomMin:null, flyby:"auto", flybySeq:null, gains:{street:null,building:null,far:null,haze:null,glow:null,volume:null,ambience:null}, look:{filter:"natural",exposure:1.0,contrast:1.0,saturation:1.0,warmth:0.0,clarity:1.0,vignette:1.0,underClouds:"auto",cloudFloor:3800,cloudDensity:1.0}, media:{audio:[],video:null} };
+let state = { place:null, weather:null, clock:null, alt:null, speed:null, dir:null, wing:null, ride:null, scale:null, yawDeg:null, seatSpread:null, mode:null, autoRandomMin:22.5, flyby:"auto", flybySeq:null, gains:{street:null,building:null,far:null,haze:null,glow:null,volume:null,ambience:null}, look:{filter:"natural",exposure:1.0,contrast:1.0,saturation:1.0,warmth:0.0,clarity:1.0,vignette:1.0,underClouds:"auto",cloudFloor:3300,cloudDensity:1.0}, media:{audio:[],video:null} };
 let preparedNext = null;
 let sched = { enabled:false, sleepHour:22.5, wakeHour:6.5, mode:"blind" };
 let mediaLib = [];
@@ -2279,7 +2376,7 @@ function hydrateFromWall(w) {
     cloudFloor: lk.cloudFloor ?? w.cloudFloor ?? 3300,
     cloudDensity: lk.cloudDensity ?? w.cloudDensity ?? 1.0
   };
-  state.autoRandomMin = (w.autoRandomMin === null || w.autoRandomMin === undefined || w.autoRandomMin <= 0) ? null : w.autoRandomMin;
+  state.autoRandomMin = (w.autoRandomMin === null || w.autoRandomMin === undefined) ? 22.5 : w.autoRandomMin;
   state.flyby = w.flyby || "auto";
   state.flybySeq = (w.flybySeq === null || w.flybySeq === undefined) ? null : w.flybySeq;
   const m = w.media || {};
@@ -2320,7 +2417,14 @@ function renderUI() {
   document.getElementById("radios").innerHTML = RADIOS.map(([url,label]) =>
     `<button class="${curAudio===url?'active':''}" onclick="setAudio(${url===null?'null':`'${url}'`})">${label}</button>`
   ).join("");
-  document.getElementById("btn-stop-vid").style.display = state.media.video ? "inline-block" : "none";
+  const hasVid = !!state.media.video;
+  document.getElementById("btn-stop-vid").style.display = hasVid ? "inline-block" : "none";
+  const heroVid = document.getElementById("hero-vid-banner");
+  heroVid.classList.toggle("on", hasVid);
+  if (hasVid) {
+    const shortV = state.media.video.length > 48 ? state.media.video.slice(0, 45) + "…" : state.media.video;
+    document.getElementById("hero-vid-label").textContent = "🎬 In-Glass Video Active: " + shortV;
+  }
   document.getElementById("presets").innerHTML = PRESETS.map((x,i) =>
     `<button onclick="applyPreset(${i})"><strong>${x.name}</strong><small>${x.sub}</small></button>`
   ).join("");
@@ -2337,7 +2441,7 @@ function renderUI() {
   ).join("");
   const curFlyby = state.flyby || "auto";
   document.getElementById("flybys").innerHTML = FLYBYS.map(([id,label]) =>
-    `<button class="${curFlyby===id?'active':''}" onclick="setFlyby('${id}')">${label}</button>`
+    `<button class="sm ${curFlyby===id?'active':''}" onclick="setFlyby('${id}')">${label}</button>`
   ).join("");
   const setL = (id, val, fmtFn) => {
     document.getElementById("lk-" + id).value = val;
@@ -2352,15 +2456,15 @@ function renderUI() {
   setL("floor", lk.cloudFloor ?? 3300, v => (v / 1000).toFixed(1) + " km");
   setL("cden", lk.cloudDensity ?? 1.0, v => Math.round(v * 100) + "%");
   const uc = lk.underClouds || "auto";
-  document.getElementById("uc-auto").className = uc === "auto" ? "active" : "";
-  document.getElementById("uc-on").className = uc === "on" ? "active" : "";
-  document.getElementById("uc-off").className = uc === "off" ? "active" : "";
+  document.getElementById("uc-auto").className = "sm" + (uc === "auto" ? " active" : "");
+  document.getElementById("uc-on").className = "sm" + (uc === "on" ? " active" : "");
+  document.getElementById("uc-off").className = "sm" + (uc === "off" ? " active" : "");
   const arm = state.autoRandomMin;
-  document.getElementById("ar-off").className = !arm ? "active" : "";
-  document.getElementById("ar-2").className = arm === 2 ? "active" : "";
-  document.getElementById("ar-5").className = arm === 5 ? "active" : "";
-  document.getElementById("ar-10").className = arm === 10 ? "active" : "";
-  document.getElementById("ar-20").className = arm === 20 ? "active" : "";
+  document.getElementById("ar-off").className = "sm" + (arm !== null && arm <= 0.1 ? " active" : "");
+  document.getElementById("ar-auto").className = "sm" + (arm === null || Math.abs(arm - 22.5) < 0.3 ? " active" : "");
+  document.getElementById("ar-15").className = "sm" + (arm === 15 ? " active" : "");
+  document.getElementById("ar-30").className = "sm" + (arm === 30 ? " active" : "");
+  document.getElementById("ar-5").className = "sm" + (arm === 5 ? " active" : "");
   document.getElementById("clk-live").className = state.clock === null ? "active" : "";
   document.getElementById("clock-val").textContent = fmtClock(state.clock);
   if (state.clock !== null) document.getElementById("clock").value = state.clock;
@@ -2417,8 +2521,8 @@ function renderUI() {
   setG("glow", state.gains.glow, 0.35, "");
 
   const isBlind = state.mode === "blind";
-  document.getElementById("blind-up").className = "blind-btn" + (!isBlind && state.mode !== "standby" ? " active" : "");
-  document.getElementById("blind-down").className = "blind-btn" + (isBlind ? " active" : "");
+  document.getElementById("blind-up").className = "sm" + (!isBlind && state.mode !== "standby" ? " active" : "");
+  document.getElementById("blind-down").className = "sm" + (isBlind ? " active" : "");
   document.getElementById("mode-fly").className = state.mode === null ? "active" : "";
   document.getElementById("mode-proj").className = state.mode === "projection" ? "active" : "";
   document.getElementById("mode-standby").className = state.mode === "standby" ? "active" : "";
@@ -2460,9 +2564,12 @@ async function push(note) {
   if (r.ok) {
     const w = await r.json();
     syncedVer = w.version;
-    document.getElementById("ver").textContent = "Wall v" + w.version + " · Live";
+    document.getElementById("ver").textContent = "Wall v" + w.version + (state.media && state.media.video ? " · 🎬 Video" : " · ✈ Live");
     toast(note || "Applied live to Aero Window");
   } else {
+    const errTxt = await r.text().catch(() => "");
+    toast("⚠️ Could not push setting" + (errTxt ? ": " + errTxt.slice(0, 48) : ""));
+  }
     toast("⚠️ Invalid URL or out-of-range value");
   }
 }
@@ -2570,7 +2677,8 @@ function randomiseExperience() {
 }
 function setAutoRandom(mins) {
   state.autoRandomMin = mins;
-  push(mins ? `🔀 Auto-randomise every ${mins} min` : "Auto-randomise OFF");
+  const msg = mins <= 0 ? "Holding current space (Auto OFF)" : (Math.abs(mins - 22.5) < 0.3 ? "🔀 Auto new space every 15–30 min" : `🔀 Auto new space every ${mins} min`);
+  push(msg);
 }
 function setFilter(f) {
   state.look = Object.assign({}, state.look, { filter: f });
@@ -2601,10 +2709,22 @@ function resetLook() {
   state.look = { filter:"natural", exposure:1.0, contrast:1.0, saturation:1.0, warmth:0.0, clarity:1.0, vignette:1.0, underClouds:"auto", cloudFloor:3300, cloudDensity:1.0 };
   push("↺ Reset look & cloud settings");
 }
-function setAudio(ref) { state.media.video = null; state.media.audio = ref ? [ref] : []; push(ref ? "Playing audio stream" : "Cabin synth active"); }
-function playAudioUrl() { const u = document.getElementById("audio-url").value.trim(); if (u) setAudio(u); }
-function playVideoRef(ref) { state.media.video = ref; push("Launching in-glass video…"); }
-function playVideoUrl() { const u = document.getElementById("video-url").value.trim(); if (u) playVideoRef(u); }
+function normalizeStreamRef(raw) {
+  let u = (raw || "").trim();
+  if (!u) return "";
+  if (!/^https?:\/\//i.test(u) && /^[A-Za-z0-9.-]+\.[A-Za-z]{2,}\//.test(u)) {
+    u = "https://" + u;
+  }
+  return u;
+}
+function setAudio(ref) { state.media.video = null; state.media.audio = ref ? [ref] : []; push(ref ? "🎵 Streaming audio" : "✈ Cabin synth active"); }
+function playAudioUrl() { const u = normalizeStreamRef(document.getElementById("audio-url").value); if (u) setAudio(u); else toast("Paste an audio URL first"); }
+function playVideoRef(ref) {
+  if (state.mode === "blind" || state.mode === "standby") state.mode = lastSurfaceMode;
+  state.media.video = ref;
+  push("🎬 Streaming video in cabin glass…");
+}
+function playVideoUrl() { const u = normalizeStreamRef(document.getElementById("video-url").value); if (u) playVideoRef(u); else toast("Paste a video URL first"); }
 function stopVideo() { state.media.video = null; push("Returning to 3D flight"); }
 function applyPreset(i) { state.media.video = null; lastSurfaceMode = null; Object.assign(state, PRESETS[i].p); push("Flying " + PRESETS[i].name); }
 function setField(k, v) {
@@ -2943,11 +3063,11 @@ async function poll() {
       preparedNext = d.preparedNext;
       const pName = (PLACES.find(p => p[0] === d.preparedNext.place) || [null, d.preparedNext.place])[1];
       document.getElementById("prep-note").textContent = d.preparedNext.ready
-        ? `⚡ Next Prepared: ${pName} (0.0s Ready)`
-        : `⏳ Pre-warming next: ${pName}…`;
+        ? `⚡ Next Ready: ${pName}`
+        : `⏳ Preparing: ${pName}…`;
     } else {
       preparedNext = null;
-      document.getElementById("prep-note").textContent = "Smooth live glide";
+      document.getElementById("prep-note").textContent = "15–30m Auto Space";
     }
     if (d.lanUrl) {
       document.getElementById("conn-urls").innerHTML =

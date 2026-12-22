@@ -143,9 +143,23 @@ struct Args {
 const DEFAULT_SPEED: f64 = 1.15;
 const DEFAULT_PIN: &str = "1234";
 const DEFAULT_CLOUD_FLOOR_M: f64 = 3_300.0;
+/// Sentinel value (`22.5` min) representing automatic 15-to-30-minute randomized space rotation!
+const DEFAULT_AUTO_RANDOM_MIN: f64 = 22.5;
 const SPLASH_PNG: &[u8] = include_bytes!("../../deploy/pi/branding/aero-splash.png");
 const BOOT_MIN_SPLASH_SEC: f64 = 1.15;
 const BOOT_DISSOLVE_SEC: f32 = 1.10;
+
+/// Compute the next automatic space-rotation dwell duration in seconds:
+/// - `22.5` ("15–30m Auto" default): picks uniformly in `15.0 ..= 30.0` minutes (`900 ..= 1800 s`).
+/// - Any other positive minute value `m`: exact `m * 60.0` seconds.
+fn pick_auto_dwell_sec(auto_random_min: f64, salt: u64) -> f64 {
+    if (auto_random_min - DEFAULT_AUTO_RANDOM_MIN).abs() < 0.2 {
+        let u = flight::hash((entropy_seed(salt) & 0x7fff_ffff) as f64 + 509.0);
+        (15.0 + u * 15.0) * 60.0
+    } else {
+        (auto_random_min.max(0.5)) * 60.0
+    }
+}
 
 /// Global serialization gate around `Scene::load` so even if a superseded background `JoinHandle<Scene>`
 /// was detached mid-flight, two concurrent `Scene::load` threads never double-allocate ~400 MB of
@@ -413,7 +427,12 @@ fn args() -> Args {
         under_clouds: rand_exp.as_ref().map_or_else(|| "auto".into(), |r| r.under_clouds.clone()),
         cloud_floor: num("--cloud-floor").unwrap_or(DEFAULT_CLOUD_FLOOR_M).clamp(1_800.0, 8_500.0),
         cloud_density: 1.0,
-        auto_random_min: num("--auto-random").unwrap_or(0.0).clamp(0.0, 120.0),
+        auto_random_min: {
+            let bench = get("--look").as_deref() == Some("aero3") || num("--seconds").is_some() || get("--csv").is_some() || get("--shot").is_some();
+            num("--auto-random")
+                .unwrap_or(if bench { 0.0 } else { DEFAULT_AUTO_RANDOM_MIN })
+                .clamp(0.0, 120.0)
+        },
         flyby,
         flyby_seq,
     }
@@ -465,7 +484,7 @@ impl Args {
                 "cloudFloor": Some(self.cloud_floor),
                 "cloudDensity": Some(self.cloud_density),
             },
-            "autoRandomMin": if self.auto_random_min > 0.0 { Some(self.auto_random_min) } else { None },
+            "autoRandomMin": Some(self.auto_random_min),
             "flyby": Some(self.flyby.as_str()),
             "flybySeq": if self.flyby_seq > 0 { Some(self.flyby_seq as f64) } else { None },
             "media": {
@@ -527,7 +546,7 @@ impl Args {
             under_clouds: w.under_clouds.clone().unwrap_or_else(|| if pushed { "auto".into() } else { self.under_clouds.clone() }),
             cloud_floor: w.cloud_floor.unwrap_or(if pushed { DEFAULT_CLOUD_FLOOR_M } else { self.cloud_floor }).clamp(1_800.0, 8_500.0),
             cloud_density: w.cloud_density.unwrap_or(if pushed { 1.0 } else { self.cloud_density }).clamp(0.0, 1.8),
-            auto_random_min: w.auto_random_min.unwrap_or(if pushed { 0.0 } else { self.auto_random_min }).clamp(0.0, 120.0),
+            auto_random_min: w.auto_random_min.unwrap_or(self.auto_random_min).clamp(0.0, 120.0),
             flyby: w.flyby.clone().unwrap_or_else(|| if pushed { "auto".into() } else { self.flyby.clone() }),
             flyby_seq: w.flyby_seq.map_or(if pushed { 0 } else { self.flyby_seq }, |v| v.round().max(0.0) as u32),
             ..self.clone()
@@ -2582,6 +2601,7 @@ struct App {
     wall_covering: bool,
     wall_hold_triggered: bool,
     auto_random_at: Instant,
+    next_auto_dwell_sec: f64,
     random_salt: u64,
     /// Authentic `AERO WINDOW · ZYETA × SWA` startup boot screen + async cold-boot scene loader.
     splash_gpu: Option<BootSplashGpu>,
@@ -2738,6 +2758,9 @@ impl App {
 
     fn press(&mut self) {
         self.wall_hold_triggered = false;
+        if self.scene.is_none() || self.boot_loader.is_some() {
+            return;
+        }
         if !self.touch.departing {
             self.touch.press = Some((Instant::now(), self.touch.at));
             self.touch.press_blind = self.touch.blind;
@@ -2747,7 +2770,7 @@ impl App {
 
     fn moved(&mut self, x: f64, y: f64) {
         self.touch.at = (x, y);
-        if self.is_follower_only() {
+        if self.is_follower_only() || self.scene.is_none() || self.boot_loader.is_some() {
             return;
         }
         let (Some((_, (x0, y0))), Some(cfg)) = (self.touch.press, self.config.as_ref()) else { return };
@@ -2849,6 +2872,7 @@ impl App {
         self.random_salt = self.random_salt.wrapping_add(1);
         let mut r = pick_random_experience(entropy_seed(self.random_salt), Some(&self.args.place));
         self.auto_random_at = Instant::now();
+        self.next_auto_dwell_sec = pick_auto_dwell_sec(self.args.auto_random_min, self.random_salt);
         // On a 3-Pi physical wall Lead (`--role center`), broadcast via `ServerHandle::broadcast_push`
         // (`3.5 s` lead) so Left, Center, and Right Pis ALL lower their blinds and swap in unison!
         if self.args.wall_locked && self.server_handle.is_some() {
@@ -3073,6 +3097,8 @@ impl App {
             return;
         }
         self.touch.departed = Some(Instant::now());
+        self.auto_random_at = Instant::now();
+        self.next_auto_dwell_sec = pick_auto_dwell_sec(self.args.auto_random_min, self.random_salt.wrapping_add(17));
         self.touch.flyby_index = self.touch.flyby_index.wrapping_add(1);
         let place = self.deck.pop_next(&self.args.place, &mut self.random_salt);
         // On a physical 3-Pi Center Lead (`--role center`), broadcast via `/api/wall` (`3.5 s` lead)
@@ -3266,6 +3292,15 @@ impl App {
             if let Some(live_origin) = self.wall.as_ref().and_then(wall::WallSync::current_origin) {
                 a.wall = Some(live_origin);
             }
+            // If an operator pushes an in-glass video stream, raise any closed shade/standby automatically so the video is visible!
+            if a.video.is_some() && a.video != self.args.video {
+                a.blind_mode = false;
+                a.blank = false;
+            }
+            if (a.auto_random_min - self.args.auto_random_min).abs() > 0.05 {
+                self.auto_random_at = Instant::now();
+                self.next_auto_dwell_sec = pick_auto_dwell_sec(a.auto_random_min, self.random_salt.wrapping_add(31));
+            }
             (self.slot, self.last_wall) = (flight::slot_at(due), Some(w.clone()));
             // Start or stop in-glass video stream and music playlist; dynamic cabin synth stays warm & live!
             let prev_tracks = self.args.tracks.clone();
@@ -3430,16 +3465,17 @@ impl App {
                 self.next = Some((due, std::thread::spawn(move || Scene::load(&a))));
             }
         }
-        // Periodic auto-randomise experience timer when enabled from CLI (`--auto-random <min>`) or Settings
-        // (runs on standalone, `--triptych`, AND the Center Lead Pi which broadcasts to Left & Right Pis!).
+        // Periodic auto-randomise experience timer (default: every 15 to 30 minutes -> moves to a new space!).
+        // Pauses automatically while an in-glass video is streaming, while in standby, or when set to `0` ("Hold Space").
         if self.args.auto_random_min >= 0.5
             && !self.is_follower_only()
+            && self.video.is_none()
             && !self.touch.departing
             && !self.wall_covering
             && !self.args.blank
             && !self.args.blind_mode
             && self.next.is_none()
-            && self.auto_random_at.elapsed().as_secs_f64() >= self.args.auto_random_min * 60.0
+            && self.auto_random_at.elapsed().as_secs_f64() >= self.next_auto_dwell_sec
         {
             self.depart_random();
         }
@@ -3674,7 +3710,11 @@ impl ApplicationHandler for App {
             // Standalone/windowed preview shortcuts (disabled on wall-synced kiosk panes).
             WindowEvent::KeyboardInput { event: KeyEvent { logical_key, state: ElementState::Pressed, .. }, .. } if !self.args.wall_locked => match logical_key {
                 Key::Named(NamedKey::Space) if !self.touch.departing => {
-                    self.toggle_blind();
+                    if self.args.blind_mode || self.touch.target > 0.5 {
+                        self.set_blind_closed(false);
+                    } else {
+                        self.depart_next();
+                    }
                 }
                 Key::Named(NamedKey::ArrowLeft) => {
                     if let Some(s) = self.scene.as_mut() {
@@ -4285,6 +4325,7 @@ fn main() {
     let init_blind = if a.blind_mode { 1.0 } else { 0.0 };
     let init_ver = last_wall.as_ref().map_or(0.0, |w| w.version);
     let init_place = a.place.clone();
+    let init_dwell_sec = pick_auto_dwell_sec(a.auto_random_min, 1);
     let mut app = App {
         args: a,
         scene: None,
@@ -4322,6 +4363,7 @@ fn main() {
         wall_covering: false,
         wall_hold_triggered: false,
         auto_random_at: Instant::now(),
+        next_auto_dwell_sec: init_dwell_sec,
         random_salt: 1,
         splash_gpu: None,
         boot_loader: None,

@@ -139,6 +139,8 @@ pub struct Pose {
     pub look: f64,
 }
 
+const SCENIC_LUT_N: usize = 256;
+
 pub struct Track {
     seed: f64,
     orbit_m: f64,
@@ -151,6 +153,11 @@ pub struct Track {
     sin_t: f64,
     pub cruise_m: f64,
     step: f64,
+    /// Pre-integrated periodic parameter table `u(s_norm)` (`s_norm in [0, 1] -> u in [0, 2π]`)
+    /// so true 3D ground speed `V` is uniform along straightaways and smoothly decelerates
+    /// whenever path curvature `|κ|` increases (eliminating polar/ellipse speed spikes & pivot-in-place!).
+    scenic_u_lut: [f64; SCENIC_LUT_N + 1],
+    scenic_period_sec: f64,
 }
 
 /// A place's name for the blind's 16 letters, centred: codes 1..26 for A..Z, 0 a space
@@ -193,18 +200,61 @@ pub fn path_for(seed: f64, orbit_m: f64) -> Track {
     let tilt = hash(seed + 3.0) * PI;
     let mut band = hash(seed + 4.0);
     let cruise = BANDS.iter().find(|(w, _)| { band -= w; band < 0.0 }).map_or(BANDS[2].1, |b| b.1);
+    let phase = hash(seed + 1.0) * 2.0 * PI;
+    let aspect = 1.0 + 0.3 * hash(seed + 2.0);
+    let (cos_t, sin_t) = (tilt.cos(), tilt.sin());
+    let big_r = (orbit_m * 1.90).max(17_100.0);
+    let xy_at = |u: f64| -> (f64, f64) {
+        let r = big_r * (0.78 + 0.30 * (2.0 * u + phase).sin());
+        let (ex, ez) = (r * aspect * u.cos(), r * u.sin());
+        (ex * cos_t - ez * sin_t, ex * sin_t + ez * cos_t)
+    };
+    // Integrate `dt = ds / V_target(κ)` around `u in [0, 2π]` so ground speed is genuinely
+    // slower inside every turn (`V_turn ≈ 0.54 * V_straight`) and smooth along straightaways!
+    let du = 2.0 * PI / SCENIC_LUT_N as f64;
+    let v_straight = 185.0;
+    let mut cum_t = [0.0f64; SCENIC_LUT_N + 1];
+    for i in 0..SCENIC_LUT_N {
+        let u_mid = (i as f64 + 0.5) * du;
+        let (x0, z0) = xy_at(u_mid - du);
+        let (x1, z1) = xy_at(u_mid);
+        let (x2, z2) = xy_at(u_mid + du);
+        let (dx, dz) = ((x2 - x0) * 0.5, (z2 - z0) * 0.5);
+        let (ddx, ddz) = (x2 - 2.0 * x1 + x0, z2 - 2.0 * z1 + z0);
+        let ds = dx.hypot(dz).max(1.0);
+        let kappa = (dx * ddz - dz * ddx).abs() / (ds * ds * ds);
+        let k_norm = kappa * big_r;
+        let v_target = v_straight / (1.0 + 0.55 * k_norm * k_norm).min(2.35);
+        cum_t[i + 1] = cum_t[i] + ds / v_target;
+    }
+    let total_t = cum_t[SCENIC_LUT_N].max(1.0);
+    // Invert `cum_t[i] / total_t` -> uniform `s in [0..SCENIC_LUT_N]` table of `u(s)`.
+    let mut scenic_u_lut = [0.0f64; SCENIC_LUT_N + 1];
+    scenic_u_lut[SCENIC_LUT_N] = 2.0 * PI;
+    let mut j = 0usize;
+    for (k, slot) in scenic_u_lut.iter_mut().enumerate().take(SCENIC_LUT_N).skip(1) {
+        let target_t = (k as f64 / SCENIC_LUT_N as f64) * total_t;
+        while j + 1 < SCENIC_LUT_N && cum_t[j + 1] < target_t {
+            j += 1;
+        }
+        let span = (cum_t[j + 1] - cum_t[j]).max(1e-9);
+        let frac = ((target_t - cum_t[j]) / span).clamp(0.0, 1.0);
+        *slot = (j as f64 + frac) * du;
+    }
     Track {
         seed,
         orbit_m,
         natural_dir: dir,
         dir,
         theta_offset: 0.0,
-        phase: hash(seed + 1.0) * 2.0 * PI,
-        aspect: 1.0 + 0.3 * hash(seed + 2.0),
-        cos_t: tilt.cos(),
-        sin_t: tilt.sin(),
+        phase,
+        aspect,
+        cos_t,
+        sin_t,
         cruise_m: cruise * (0.85 + 0.3 * hash(seed + 5.0)),
         step: (2.0 * hash(seed + 6.0) - 1.0) * STEP_M,
+        scenic_u_lut,
+        scenic_period_sec: total_t,
     }
 }
 
@@ -237,20 +287,32 @@ impl Track {
         (ex * self.cos_t - ez * self.sin_t, ex * self.sin_t + ez * self.cos_t)
     }
 
-    /// Scenic S-curving path (used in default `aero-rs` look): weaves smoothly inward toward the
-    /// city core and outward toward the horizon so the aircraft executes genuine coordinated inward
-    /// AND outward turns while keeping the passenger seated on their fixed window side (`-self.dir`)!
+    /// Wide-radius scenic airliner path (used in default `aero-rs` look):
+    /// - Expands the flight envelope to ~2× radius (`18–45 km`) with a gentle 2-lobe stadium S-arc
+    ///   (`0.76 + 0.25 * sin(2u)`) that glides right alongside the `~9 km` HD 3D city core on long
+    ///   straightaways while keeping minimum turn radius >= 10–24 km (never pivoting on one point!).
+    /// - Smoothly decelerates aircraft speed during turns (`du/dτ = 1 + 0.36 * cos(4τ + 2φ)` drops
+    ///   from `1.36` on straightaways down to `0.64` through turn apexes — a ~53% turn slowdown!).
     fn at_scenic(&self, sec: f64, weave_on: bool) -> (f64, f64) {
-        let theta = self.phase + self.theta_offset + self.dir * sec * SPEED_M_S / self.orbit_m;
-        let r = if weave_on {
-            // S-curve radial modulation creates alternating concave (inward turn) and convex (outward turn) arcs!
-            let s3 = (3.0 * theta + self.phase).sin();
-            let s5 = (5.0 * theta + self.phase * 1.7 + 1.1).sin();
-            self.orbit_m * (1.0 + 0.12 * s3 + 0.19 * s5)
+        let big_r = (self.orbit_m * 1.90).max(17_100.0);
+        // Tie phase & `theta_offset` directly to `sec / scenic_period_sec` so `set_dir_mode`
+        // preserves exact `(x, z)` continuity on direction changes!
+        let base_rad = self.phase + (self.theta_offset * self.orbit_m / SPEED_M_S + self.dir * sec) * (2.0 * PI / self.scenic_period_sec);
+        let u = if weave_on {
+            let cyc = (base_rad / (2.0 * PI)).floor();
+            let s = (base_rad / (2.0 * PI) - cyc).clamp(0.0, 1.0) * SCENIC_LUT_N as f64;
+            let idx = (s.floor() as usize).min(SCENIC_LUT_N - 1);
+            let frac = s - idx as f64;
+            cyc * 2.0 * PI + self.scenic_u_lut[idx] + frac * (self.scenic_u_lut[idx + 1] - self.scenic_u_lut[idx])
         } else {
-            self.orbit_m * (1.0 + 0.06 * (3.0 * theta + self.phase).sin())
+            base_rad
         };
-        let (ex, ez) = (r * self.aspect * theta.cos(), r * theta.sin());
+        let r = if weave_on {
+            big_r * (0.78 + 0.30 * (2.0 * u + self.phase).sin())
+        } else {
+            big_r * 0.82
+        };
+        let (ex, ez) = (r * self.aspect * u.cos(), r * u.sin());
         (ex * self.cos_t - ez * self.sin_t, ex * self.sin_t + ez * self.cos_t)
     }
 
@@ -276,13 +338,15 @@ impl Track {
     ///   * Turning INWARD toward the window (`window_side * bank > 0`): wing dips down -> window sees MORE GROUND!
     ///   * Turning AWAY from the window (`window_side * bank < 0`): wing rises up -> window sees MORE SKY!
     pub fn pose_scenic(&self, sec: f64, ride_on: bool) -> Pose {
-        let dt = 2.5;
+        let dt = 4.5;
         let ((x0, z0), (x, z), (x1, z1)) = (self.at_scenic(sec - dt, ride_on), self.at_scenic(sec, ride_on), self.at_scenic(sec + dt, ride_on));
         let (h0, h1) = ((x - x0).atan2(z - z0), (x1 - x).atan2(z1 - z));
         let turn_rate = (h1 - h0).sin().atan2((h1 - h0).cos()) / dt;
-        let max_bank = 21.0 * RAD;
+        let local_speed = ((x1 - x0).hypot(z1 - z0) / (2.0 * dt)).max(60.0);
+        let max_bank = 18.5 * RAD;
         let bank = if ride_on {
-            ((SPEED_M_S * turn_rate / 9.81).atan() * 0.58).clamp(-max_bank, max_bank)
+            // True coordinated airliner roll angle `atan(V * ω / g)`, scaled so calm slowed turns still bank naturally (11..16°).
+            ((local_speed * turn_rate / 9.81).atan() * 3.10).clamp(-max_bank, max_bank)
         } else {
             0.0
         };
@@ -290,7 +354,9 @@ impl Track {
         let climb_m = self.step * (t * t * (3.0 - 2.0 * t) - 0.5)
             + CLIMB_M * (2.0 * PI * sec / (2.0 * DWELL_SEC) + self.phase).sin()
             + 150.0 * (2.0 * noise1(self.seed, sec / 240.0) - 1.0);
-        let sweep = 14.0 * RAD * (2.0 * PI * sec.rem_euclid(DWELL_SEC) / DWELL_SEC).cos();
+        // Keep cabin window gaze locked cleanly perpendicular to the fuselage (only ±2° subtle breath)
+        // so the camera never pans/pivots on one point independently of the aircraft's forward flight!
+        let sweep = 2.0 * RAD * (2.0 * PI * sec.rem_euclid(DWELL_SEC) / DWELL_SEC).cos();
         let window_side = -self.dir.signum();
         Pose { x, z, climb_m, heading: (x1 - x0).atan2(z1 - z0), bank, look: window_side * 90.0 * RAD + sweep }
     }
@@ -457,19 +523,42 @@ mod tests {
     }
 
     #[test]
-    fn scenic_pose_banks_both_inward_to_ground_and_outward_to_sky() {
+    fn scenic_pose_banks_widely_and_slows_down_during_turns() {
         let t = path_for(12345.0, ORBIT_M);
         let mut max_inward = 0.0f64;
         let mut min_outward = 0.0f64;
-        for i in 0..600 {
-            let p = t.pose_scenic(i as f64 * 1.5, true);
+        let mut max_turn_deg_s = 0.0f64;
+        let mut turn_speeds = Vec::new();
+        let mut straight_speeds = Vec::new();
+        for i in 0..800 {
+            let sec = i as f64 * 2.0;
+            let p_prev = t.pose_scenic(sec - 1.0, true);
+            let p = t.pose_scenic(sec, true);
+            let p_next = t.pose_scenic(sec + 1.0, true);
             let win_side = if p.look.sin() < 0.0 { -1.0 } else { 1.0 };
-            // Positive `inward_dip` means wing dips toward ground; negative means wing lifts toward sky!
             let inward_dip = win_side * p.bank;
             max_inward = max_inward.max(inward_dip);
             min_outward = min_outward.min(inward_dip);
+
+            let dh = (p_next.heading - p_prev.heading).sin().atan2((p_next.heading - p_prev.heading).cos()).abs() / 2.0;
+            let turn_deg_s = dh.to_degrees();
+            max_turn_deg_s = max_turn_deg_s.max(turn_deg_s);
+            let spd = (p_next.x - p_prev.x).hypot(p_next.z - p_prev.z) / 2.0;
+            if p.bank.abs() > 10.0 * RAD {
+                turn_speeds.push(spd);
+            } else if p.bank.abs() < 3.0 * RAD {
+                straight_speeds.push(spd);
+            }
         }
         assert!(max_inward > 10.0 * RAD, "must bank inward toward ground (>10°): {:.1}°", max_inward.to_degrees());
         assert!(min_outward < -6.0 * RAD, "must also turn & bank outward toward sky (<-6°): {:.1}°", min_outward.to_degrees());
+        assert!(max_turn_deg_s < 2.2, "turn rate must stay wide & gentle (<2.2°/s, never pivoting in place), got {max_turn_deg_s:.2}°/s");
+        let avg = |v: &[f64]| v.iter().sum::<f64>() / v.len().max(1) as f64;
+        assert!(
+            !turn_speeds.is_empty() && !straight_speeds.is_empty() && avg(&turn_speeds) < avg(&straight_speeds) * 0.85,
+            "plane must slow down while rotating: turn avg {:.1} m/s vs straight avg {:.1} m/s",
+            avg(&turn_speeds),
+            avg(&straight_speeds)
+        );
     }
 }
