@@ -74,8 +74,8 @@ command -v zig >/dev/null 2>&1 || {
 	exit 1
 }
 
-echo "==> Cross-building aero-rs for Raspberry Pi 5 (aarch64-unknown-linux-gnu.2.36)..."
-cargo zigbuild --release --target aarch64-unknown-linux-gnu.2.36
+echo "==> Cross-building aero-rs for Raspberry Pi 5 Cortex-A76 (aarch64-unknown-linux-gnu.2.36)..."
+RUSTFLAGS="${RUSTFLAGS:-} -C target-cpu=cortex-a76" cargo zigbuild --release --target aarch64-unknown-linux-gnu.2.36
 
 mkdir -p dist
 REV="$(git rev-parse --short HEAD)$(git status --porcelain -- . | grep -q . && echo +dirty || true)"

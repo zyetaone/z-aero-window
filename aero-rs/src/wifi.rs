@@ -131,26 +131,62 @@ fn run_nmcli(args: &[&str], use_sudo: bool) -> Result<String, String> {
     }
 }
 
+/// Inspect whether `wlan0` is actively associated with an external venue WiFi network (excluding our own hotspot).
+pub fn has_active_venue_wifi() -> bool {
+    if !has_nmcli() {
+        return false;
+    }
+    if let Ok(active) = run_nmcli(&["-t", "-f", "NAME,TYPE,DEVICE", "connection", "show", "--active"], false) {
+        for line in active.lines() {
+            let parts: Vec<&str> = line.split(':').collect();
+            if parts.len() >= 2 {
+                let (name, ctype) = (parts[0], parts[1]);
+                if ctype.contains("wireless") && name != HOTSPOT_CON && name != HOTSPOT_SSID {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Inspect whether `wlan0` is currently hosting the `Aero-Window` (`10.42.0.1`) Cabin WiFi Server.
+pub fn is_hosting_hotspot() -> bool {
+    if !has_nmcli() {
+        return false;
+    }
+    if let Ok(active) = run_nmcli(&["-t", "-f", "NAME,TYPE,DEVICE", "connection", "show", "--active"], false) {
+        for line in active.lines() {
+            let parts: Vec<&str> = line.split(':').collect();
+            if !parts.is_empty() && parts[0] == HOTSPOT_CON {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// Inspect live WiFi / Hotspot / Ethernet state without spawning shell pipelines.
 pub fn current_status() -> WifiStatus {
     let ip = crate::qr::local_lan_ip();
     if !has_nmcli() {
         return WifiStatus { mode: "host", ssid: None, ip, nmcli_available: false };
     }
-    // `nmcli -t -f NAME,TYPE,DEVICE connection show --active`
+    // Check `HOTSPOT_CON` across ALL active NM profiles first so Central hosting `Aero-Window` on `wlan0`
+    // while `eth0` is also plugged in accurately reports `hotspot` (`10.42.0.1`)!
     if let Ok(active) = run_nmcli(&["-t", "-f", "NAME,TYPE,DEVICE", "connection", "show", "--active"], false) {
+        if active.lines().any(|l| l.split(':').next() == Some(HOTSPOT_CON)) || ip.starts_with("10.42.0.") {
+            return WifiStatus {
+                mode: "hotspot",
+                ssid: Some(HOTSPOT_SSID.to_string()),
+                ip: HOTSPOT_IP.to_string(),
+                nmcli_available: true,
+            };
+        }
         for line in active.lines() {
             let parts: Vec<&str> = line.split(':').collect();
             if parts.len() >= 2 {
                 let (name, ctype) = (parts[0], parts[1]);
-                if name == HOTSPOT_CON || (ip.starts_with("10.42.0.")) {
-                    return WifiStatus {
-                        mode: "hotspot",
-                        ssid: Some(HOTSPOT_SSID.to_string()),
-                        ip: HOTSPOT_IP.to_string(),
-                        nmcli_available: true,
-                    };
-                }
                 if ctype.contains("wireless") {
                     return WifiStatus {
                         mode: "lan",
@@ -344,31 +380,97 @@ pub fn ensure_follower_mesh_fallback() {
     }
 }
 
-/// Background boot WiFi Assist (never blocks 60 FPS startup):
-/// - Follower Pis (`left`, `right`): seeds the `Aero-Window` fallback client profile.
-/// - Center / Solo Lead Pi: waits 25 s for any saved Venue WiFi or Ethernet to come up; if still
-///   offline, automatically launches the `Aero-Window` (`10.42.0.1`) hotspot!
-pub fn spawn_boot_assist(is_lead: bool) {
+/// Actively connect a follower Pi (`left` / `right`) to Central's `Aero-Window` (`10.42.0.1`) WiFi Server
+/// whenever the follower has no active network connection!
+pub fn try_join_central_mesh() {
     if !has_nmcli() {
         return;
     }
+    // Never run hotspot on a follower Pi!
+    if is_hosting_hotspot() {
+        let _ = run_nmcli(&["connection", "down", HOTSPOT_CON], true);
+        let _ = run_nmcli(&["connection", "delete", HOTSPOT_CON], true);
+    }
+    ensure_follower_mesh_fallback();
+    let st = current_status();
+    if st.mode == "offline" {
+        let _ = run_nmcli(&["dev", "wifi", "rescan", "ifname", "wlan0"], true);
+        std::thread::sleep(Duration::from_millis(900));
+        if run_nmcli(&["--wait", "12", "connection", "up", MESH_CLIENT_CON], true).is_ok() {
+            eprintln!("aero-rs: follower auto-joined Central WiFi server '{HOTSPOT_SSID}' (10.42.0.1)");
+        }
+    }
+}
+
+/// Apply WiFi role transitions live when `screenPosition` changes in `/settings`:
+/// - `"center"`: creates Central's `Aero-Window` (`10.42.0.1`) WiFi Server on `wlan0` if not on a venue WiFi!
+/// - `"left"` | `"right"`: tears down any local hotspot and auto-finds Central's `Aero-Window` WiFi Server!
+pub fn apply_role_network(role: &str) {
+    if !has_nmcli() {
+        return;
+    }
+    let role_s = role.to_string();
     std::thread::spawn(move || {
-        if !is_lead {
-            ensure_follower_mesh_fallback();
-            return;
-        }
-        let deadline = Instant::now() + Duration::from_secs(25);
-        while Instant::now() < deadline {
-            let st = current_status();
-            if st.mode == "lan" || st.mode == "hotspot" {
-                return;
+        match role_s.as_str() {
+            "center" if !has_active_venue_wifi() && !is_hosting_hotspot() => {
+                eprintln!("aero-rs: Central screen position active — starting '{HOTSPOT_SSID}' WiFi server (10.42.0.1)…");
+                let _ = start_own_hotspot();
             }
-            std::thread::sleep(Duration::from_secs(2));
+            "left" | "right" => {
+                try_join_central_mesh();
+            }
+            _ => {}
         }
-        let st = current_status();
-        if st.mode == "offline" {
-            eprintln!("aero-rs: no venue network after 25s — activating '{HOTSPOT_SSID}' cabin hotspot…");
-            let _ = start_own_hotspot();
+    });
+}
+
+/// Background boot WiFi Assist & 3-Pi Auto-Mesh (never blocks 60 FPS startup):
+/// - **Central Pi (`role == "center"`)**: waits 8 s for any saved Venue WiFi on `wlan0`; if `wlan0` is free
+///   (even if `eth0` wired LAN is connected!), automatically creates the `Aero-Window` (`10.42.0.1:3000`)
+///   Cabin WiFi Server so Left & Right Pis auto-discover and connect wirelessly with zero router!
+/// - **Left / Right Follower Pis (`"left" | "right"`)**: continuously auto-finds & joins Central's `Aero-Window`
+///   server whenever disconnected from LAN/WiFi!
+/// - **Solo Pi (`"solo"`)**: waits 22 s and starts `Aero-Window` hotspot only if completely offline.
+pub fn spawn_boot_assist(role: &str) {
+    if !has_nmcli() {
+        return;
+    }
+    let role_s = role.to_string();
+    std::thread::spawn(move || {
+        match role_s.as_str() {
+            "left" | "right" => {
+                loop {
+                    try_join_central_mesh();
+                    std::thread::sleep(Duration::from_secs(14));
+                }
+            }
+            "center" => {
+                let deadline = Instant::now() + Duration::from_secs(8);
+                while Instant::now() < deadline {
+                    if has_active_venue_wifi() || is_hosting_hotspot() {
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_secs(2));
+                }
+                if !has_active_venue_wifi() && !is_hosting_hotspot() {
+                    eprintln!("aero-rs: Central Pi wlan0 free after 8s — creating '{HOTSPOT_SSID}' WiFi server (http://{HOTSPOT_IP}:3000)…");
+                    let _ = start_own_hotspot();
+                }
+            }
+            _ => {
+                let deadline = Instant::now() + Duration::from_secs(22);
+                while Instant::now() < deadline {
+                    let st = current_status();
+                    if st.mode == "lan" || st.mode == "hotspot" {
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_secs(2));
+                }
+                if current_status().mode == "offline" {
+                    eprintln!("aero-rs: solo Pi offline after 22s — activating '{HOTSPOT_SSID}' hotspot…");
+                    let _ = start_own_hotspot();
+                }
+            }
         }
     });
 }

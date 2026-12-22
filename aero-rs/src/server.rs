@@ -56,6 +56,8 @@ impl Drop for ConnGuard {
 #[derive(Clone, Default)]
 struct PaneHealth {
     fps: f64,
+    role: Option<String>,
+    host: Option<String>,
     last_seen: u64,
     last_error: Option<String>,
 }
@@ -64,6 +66,8 @@ struct PaneHealth {
 struct ApplianceSettings {
     pin: Option<String>,
     update_url: String,
+    /// Optional persisted screen position override (`"left"` | `"center"` | `"right"` | `"solo"`).
+    screen_position: Option<String>,
     schedule_enabled: bool,
     sleep_hour: f64,
     wake_hour: f64,
@@ -77,6 +81,7 @@ impl Default for ApplianceSettings {
         Self {
             pin: Some("1234".into()),
             update_url: std::env::var("AERO_UPDATE_URL").unwrap_or_default(),
+            screen_position: None,
             schedule_enabled: false,
             sleep_hour: 22.5,
             wake_hour: 6.5,
@@ -92,6 +97,7 @@ impl ApplianceSettings {
         json!({
             "pin": self.pin,
             "updateUrl": self.update_url,
+            "screenPosition": self.screen_position,
             "schedule": {
                 "enabled": self.schedule_enabled,
                 "sleepHour": self.sleep_hour,
@@ -112,6 +118,9 @@ impl ApplianceSettings {
         }
         if let Some(u) = v.get("updateUrl").and_then(Value::as_str).filter(|u| !u.is_empty()) {
             s.update_url = u.to_string();
+        }
+        if let Some(pos) = v.get("screenPosition").and_then(Value::as_str).filter(|p| matches!(*p, "left" | "center" | "right" | "solo")) {
+            s.screen_position = Some(pos.to_string());
         }
         if let Some(sc) = v.get("schedule").and_then(Value::as_object) {
             if let Some(en) = sc.get("enabled").and_then(Value::as_bool) {
@@ -198,6 +207,8 @@ struct State {
     /// follower Pis hop networks ~3 s before Center switches — never persisted to disk!
     pending_wifi: Option<(u64, String, Option<String>, Instant)>,
     wifi_seq: u64,
+    active_screen_pos: String,
+    pending_screen_pos: Option<String>,
 }
 
 /// Handle to the in-process HTTP `/admin` & `/api/wall` server so local keyboard/mouse controls,
@@ -249,6 +260,18 @@ impl ServerHandle {
     pub fn set_prepared_next(&self, next: Option<(&str, bool)>) {
         if let Ok(mut g) = self.state.lock() {
             g.prepared_next = next.map(|(p, r)| (p.to_string(), r));
+        }
+    }
+
+    /// Pop a newly configured Screen Position (`"left"` | `"center"` | `"right"` | `"solo"`) chosen in `/settings`.
+    pub fn take_screen_position(&self) -> Option<String> {
+        self.state.lock().ok()?.pending_screen_pos.take()
+    }
+
+    /// Record the currently running Screen Position so `/settings` highlights this screen's slot.
+    pub fn set_active_screen_position(&self, pos: &str) {
+        if let Ok(mut g) = self.state.lock() {
+            g.active_screen_pos = pos.to_string();
         }
     }
 
@@ -708,6 +731,12 @@ pub fn default_wall_json(version: u64) -> String {
     .to_string()
 }
 
+/// Read any persisted `screenPosition` (`"left"` | `"center"` | `"right"` | `"solo"`) saved from `/settings`.
+pub fn load_persisted_screen_position() -> Option<String> {
+    let path = default_media_dir().join(".appliance.json");
+    ApplianceSettings::load(&path, None).screen_position
+}
+
 /// Start the HTTP controller on `preferred_port` (probing up to +10 ports if busy).
 /// Loads persisted `wall-config.json` & `appliance.json` when present.
 pub fn start(preferred_port: u16, boot_seed_json: Option<String>, load_persisted: bool, pin: Option<String>) -> Option<ServerHandle> {
@@ -732,7 +761,8 @@ pub fn start(preferred_port: u16, boot_seed_json: Option<String>, load_persisted
         (default_wall_json(1), 1u64)
     };
     let mdns_host = crate::qr::local_mdns_host();
-    let state = Arc::new(Mutex::new(State {
+        let init_screen_pos = appliance.screen_position.clone().unwrap_or_else(|| "solo".into());
+        let state = Arc::new(Mutex::new(State {
         wall_json: initial,
         version: init_ver,
         live_push: None,
@@ -750,6 +780,8 @@ pub fn start(preferred_port: u16, boot_seed_json: Option<String>, load_persisted
         prepared_next: None,
         pending_wifi: None,
         wifi_seq: 0,
+        active_screen_pos: init_screen_pos,
+        pending_screen_pos: None,
     }));
     let active_conns = Arc::new(AtomicUsize::new(0));
     let bg_state = Arc::clone(&state);
@@ -1263,6 +1295,7 @@ fn handle(mut s: TcpStream, state: &Arc<Mutex<State>>) {
                     "appliance": {
                         "pinEnabled": g.appliance.pin.is_some(),
                         "updateUrl": g.appliance.update_url,
+                        "screenPosition": g.active_screen_pos,
                         "schedule": {
                             "enabled": g.appliance.schedule_enabled,
                             "sleepHour": g.appliance.sleep_hour,
@@ -1698,6 +1731,40 @@ fn handle(mut s: TcpStream, state: &Arc<Mutex<State>>) {
             .to_string();
             respond(&mut s, "200 OK", "application/json", resp.as_bytes())
         }
+        ("POST", "/api/system/screen-position") => {
+            if !check_pin(&head, expected_pin.as_deref()) {
+                return respond(&mut s, "401 Unauthorized", "application/json", br#"{"error":"pin_required"}"#);
+            }
+            let pos = serde_json::from_str::<Value>(&body_str)
+                .ok()
+                .and_then(|v| v.get("position").and_then(Value::as_str).map(str::to_owned))
+                .filter(|p| matches!(p.as_str(), "left" | "center" | "right" | "solo"));
+            let Some(pos) = pos else {
+                return respond(&mut s, "400 Bad Request", "application/json", br#"{"error":"position must be left, center, right, or solo"}"#);
+            };
+            if let Ok(mut g) = state.lock() {
+                g.appliance.screen_position = Some(pos.clone());
+                g.active_screen_pos = pos.clone();
+                g.pending_screen_pos = Some(pos.clone());
+                let path = g.appliance_path.clone();
+                let data = g.appliance.to_json().to_string();
+                drop(g);
+                save_persisted_config(&path, &data);
+            }
+            crate::wifi::apply_role_network(&pos);
+            let resp = json!({
+                "ok": true,
+                "position": pos,
+                "note": match pos.as_str() {
+                    "center" => "Set to Center Window (Central Server · hosts Aero-Window 10.42.0.1 mesh & audio)",
+                    "left" => "Set to Left Window (auto-finds & syncs with Central Server)",
+                    "right" => "Set to Right Window (auto-finds & syncs with Central Server)",
+                    _ => "Set to Solo Single Cabin Window",
+                }
+            })
+            .to_string();
+            respond(&mut s, "200 OK", "application/json", resp.as_bytes())
+        }
         ("POST", "/api/system/service") => {
             if !check_pin(&head, expected_pin.as_deref()) {
                 return respond(&mut s, "401 Unauthorized", "application/json", br#"{"error":"pin_required"}"#);
@@ -1743,7 +1810,18 @@ fn handle(mut s: TcpStream, state: &Arc<Mutex<State>>) {
             respond(&mut s, "200 OK", "text/plain", b"ok");
         }
         ("POST", "/api/fps") => {
-            if let (Ok(fps), Ok(mut g)) = (body_str.trim().parse::<f64>(), state.lock()) {
+            let trimmed = body_str.trim();
+            let parsed: Option<(f64, Option<String>, Option<String>)> = if trimmed.starts_with('{') {
+                serde_json::from_str::<Value>(trimmed).ok().and_then(|v| {
+                    let fps = v.get("fps")?.as_f64()?;
+                    let role = v.get("role").and_then(Value::as_str).map(str::to_owned);
+                    let host = v.get("host").and_then(Value::as_str).map(str::to_owned);
+                    Some((fps, role, host))
+                })
+            } else {
+                trimmed.parse::<f64>().ok().map(|fps| (fps, None, None))
+            };
+            if let (Some((fps, role, host)), Ok(mut g)) = (parsed, state.lock()) {
                 if !g.panes.contains_key(&peer_ip) && g.panes.len() >= 16
                     && let Some(oldest_key) = g.panes.iter().min_by_key(|(_, v)| v.last_seen).map(|(k, _)| k.clone())
                 {
@@ -1751,6 +1829,12 @@ fn handle(mut s: TcpStream, state: &Arc<Mutex<State>>) {
                 }
                 let entry = g.panes.entry(peer_ip).or_default();
                 entry.fps = fps;
+                if role.is_some() {
+                    entry.role = role;
+                }
+                if host.is_some() {
+                    entry.host = host;
+                }
                 entry.last_seen = now_u;
             }
             respond(&mut s, "200 OK", "text/plain", b"ok");
@@ -1779,6 +1863,8 @@ fn handle(mut s: TcpStream, state: &Arc<Mutex<State>>) {
                         json!({
                             "ip": ip,
                             "fps": p.fps,
+                            "role": p.role,
+                            "host": p.host,
                             "ageSec": now_u.saturating_sub(p.last_seen),
                             "error": p.last_error,
                         })
@@ -1788,9 +1874,11 @@ fn handle(mut s: TcpStream, state: &Arc<Mutex<State>>) {
                 let mdns_url = g.mdns_host.as_ref().map(|h| format!("http://{h}:{}", g.port));
                 let pin_req = g.appliance.pin.is_some();
                 let prep = g.prepared_next.as_ref().map(|(p, r)| json!({ "place": p, "ready": r }));
+                let screen_pos = g.active_screen_pos.clone();
                 json!({
                     "wall": wall_val,
                     "panes": panes,
+                    "screenPosition": screen_pos,
                     "lanUrl": lan_url,
                     "mdnsUrl": mdns_url,
                     "pinRequired": pin_req,
@@ -1963,6 +2051,28 @@ const ADMIN_HTML: &str = r##"<!doctype html>
   .kv { background: #0c1018; border: 1px solid var(--line); border-radius: 10px; padding: 8px 10px; }
   .kv small { display: block; font-size: 10.5px; color: var(--sub); text-transform: uppercase; letter-spacing: .05em; }
   .kv strong { font-size: 13.5px; font-variant-numeric: tabular-nums; }
+  .wall-diagram { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; margin: 10px 0 12px; }
+  .win-slot {
+    background: linear-gradient(180deg, #121a28, #0b1019);
+    border: 1.5px solid #26334a;
+    border-radius: 22px;
+    padding: 12px 10px;
+    text-align: center;
+    cursor: pointer;
+    transition: .16s;
+    position: relative;
+  }
+  .win-slot:hover { border-color: #4b6289; transform: translateY(-1px); }
+  .win-slot.active {
+    background: linear-gradient(180deg, rgba(77,163,255,.22), rgba(18,28,46,.92));
+    border-color: var(--acc);
+    box-shadow: 0 0 0 1px rgba(77,163,255,.3) inset, 0 8px 22px rgba(0,0,0,.35);
+  }
+  .win-slot .win-title { font-size: 13px; font-weight: 680; color: #fff; margin-bottom: 3px; }
+  .win-slot .win-role { font-size: 10.5px; text-transform: uppercase; letter-spacing: .06em; color: #93c5fd; }
+  .win-slot .win-live { font-size: 11px; color: var(--sub); margin-top: 6px; font-variant-numeric: tabular-nums; }
+  .win-dot { display: inline-block; width: 7px; height: 7px; border-radius: 50%; background: #475569; margin-right: 4px; vertical-align: middle; }
+  .win-dot.ok { background: #34d399; box-shadow: 0 0 8px #34d399; }
   .status-box { background: #0a0e16; border: 1px solid var(--line); border-radius: 10px; padding: 9px 11px; font-size: 12.5px; color: #cbd5e1; margin-top: 8px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
   .toast { position: fixed; bottom: 18px; left: 50%; transform: translateX(-50%); background: #eef6ff; color: #06101e; font-weight: 650; padding: 9px 18px; border-radius: 99px; font-size: 13px; opacity: 0; pointer-events: none; transition: opacity .2s; z-index: 40; box-shadow: 0 10px 28px rgba(0,0,0,.55); }
   .toast.on { opacity: 1; }
@@ -1991,6 +2101,7 @@ const ADMIN_HTML: &str = r##"<!doctype html>
     <h1>Aero Window · Cabin Console</h1>
   </div>
   <div class="hdr-right">
+    <span class="badge" id="hdr-pos" onclick="switchTab('wall',document.querySelectorAll('.tab-btn')[2])" style="cursor:pointer" title="Configure Screen Position">🪟 Center</span>
     <span class="badge" id="ver">Connecting…</span>
     <button class="lock-btn" id="btn-lock" onclick="lockPin()" style="display:none">🔒 Lock</button>
   </div>
@@ -2204,7 +2315,35 @@ const ADMIN_HTML: &str = r##"<!doctype html>
 <!-- TAB 3: WALL FRAMING, LIGHTING & SCHEDULE -->
 <div class="tab-pane" id="tab-wall">
   <section>
-    <h2>Display Mode &amp; 3-Window Wall Framing (Left · Center · Right)</h2>
+    <h2>🪟 3-Pi Cabin Wall Topology &amp; This Display's Screen Position <span class="hint" id="pos-note">Saved in config</span></h2>
+    <div style="font-size:12px;color:var(--sub);margin-bottom:8px">
+      <strong>Zero-Router 3-Pi Auto-Connect:</strong> Set the middle Pi to <strong>Center (Central Server)</strong> first — it creates the <code>Aero-Window</code> (<code>10.42.0.1:3000</code>) WiFi server &amp; UDP beacon. Set outer Pis to <strong>Left</strong> and <strong>Right</strong> — they auto-find &amp; sync with Central automatically!
+    </div>
+    <div class="wall-diagram">
+      <div class="win-slot" id="pos-left" onclick="setScreenPosition('left')">
+        <div class="win-role">Port / Outer</div>
+        <div class="win-title">◀ Left Window</div>
+        <div class="win-live" id="slot-left-st"><span class="win-dot"></span>Auto-Find Central</div>
+      </div>
+      <div class="win-slot" id="pos-center" onclick="setScreenPosition('center')">
+        <div class="win-role">Central Server</div>
+        <div class="win-title">● Center Window</div>
+        <div class="win-live" id="slot-center-st"><span class="win-dot ok"></span>10.42.0.1 · Audio</div>
+      </div>
+      <div class="win-slot" id="pos-right" onclick="setScreenPosition('right')">
+        <div class="win-role">Starboard / Outer</div>
+        <div class="win-title">Right Window ▶</div>
+        <div class="win-live" id="slot-right-st"><span class="win-dot"></span>Auto-Find Central</div>
+      </div>
+    </div>
+    <div class="chips" style="justify-content:space-between;align-items:center">
+      <button class="sm" id="pos-solo" onclick="setScreenPosition('solo')">▢ Solo Single Window Mode</button>
+      <button class="sm primary" onclick="startOwnHotspot()">📡 Host Central WiFi Server (Aero-Window)</button>
+    </div>
+  </section>
+
+  <section>
+    <h2>Display Surface, 3-Window Parallax &amp; GPU Render Scale</h2>
     <div class="chips" style="margin-bottom:10px">
       <button onclick="setDisplaySurface(null)" id="mode-fly">✈ Cabin Window (Bezel)</button>
       <button onclick="setDisplaySurface('projection')" id="mode-proj">📽 Projection Surface (Borderless)</button>
@@ -2227,8 +2366,8 @@ const ADMIN_HTML: &str = r##"<!doctype html>
     </div>
     <div class="chips" style="margin-top:10px">
       <button class="sm" onclick="setScale(1.0)" id="sc-1">1.0× Native HD</button>
-      <button class="sm" onclick="setScale(1.5)" id="sc-15">1.5× Balanced</button>
-      <button class="sm" onclick="setScale(2.0)" id="sc-2">2.0× Thermal Eco</button>
+      <button class="sm" onclick="setScale(1.65)" id="sc-15">1.65× Pi 5 Optimal</button>
+      <button class="sm" onclick="setScale(2.0)" id="sc-2">2.0× High-FPS Eco</button>
     </div>
   </section>
 
@@ -2686,10 +2825,10 @@ function renderUI() {
   const btnR = document.getElementById("btn-ride");
   btnR.textContent = "〰 Banking & Turbulence: " + (rideOn ? "ON" : "OFF");
   btnR.className = rideOn ? "active" : "";
-  const sc = state.scale ?? 1.0;
-  document.getElementById("sc-1").className = Math.abs(sc - 1.0) < 0.1 ? "active" : "";
-  document.getElementById("sc-15").className = Math.abs(sc - 1.5) < 0.1 ? "active" : "";
-  document.getElementById("sc-2").className = Math.abs(sc - 2.0) < 0.1 ? "active" : "";
+  const sc = state.scale ?? 1.65;
+  document.getElementById("sc-1").className = "sm" + (Math.abs(sc - 1.0) < 0.12 ? " active" : "");
+  document.getElementById("sc-15").className = "sm" + (Math.abs(sc - 1.65) < 0.2 ? " active" : "");
+  document.getElementById("sc-2").className = "sm" + (Math.abs(sc - 2.0) < 0.15 ? " active" : "");
   const yv = state.yawDeg ?? 20;
   const sv = state.seatSpread ?? 1.0;
   document.getElementById("yaw-deg").value = yv;
@@ -3335,6 +3474,57 @@ async function loadMedia() {
   } catch {}
 }
 
+let curScreenPos = "center";
+function renderScreenPosUI(pos, panes) {
+  if (pos) curScreenPos = pos;
+  ["left","center","right"].forEach(k => {
+    const el = document.getElementById("pos-" + k);
+    if (el) el.classList.toggle("active", curScreenPos === k);
+  });
+  const soloBtn = document.getElementById("pos-solo");
+  if (soloBtn) soloBtn.classList.toggle("active", curScreenPos === "solo");
+  const names = { left:"◀ Left", center:"● Center", right:"Right ▶", solo:"▢ Solo" };
+  const hdr = document.getElementById("hdr-pos");
+  if (hdr) hdr.textContent = "🪟 " + (names[curScreenPos] || curScreenPos);
+  const note = document.getElementById("pos-note");
+  if (note) note.textContent = "This Display: " + (names[curScreenPos] || curScreenPos);
+
+  if (Array.isArray(panes)) {
+    const byRole = {};
+    panes.forEach(p => { if (p.role) byRole[p.role] = p; });
+    if (!byRole[curScreenPos] && panes[0]) byRole[curScreenPos] = panes[0];
+    [["left","slot-left-st","Auto-Find Central"],["center","slot-center-st","Central Server"],["right","slot-right-st","Auto-Find Central"]].forEach(([r,id,defTxt]) => {
+      const el = document.getElementById(id);
+      if (!el) return;
+      const p = byRole[r];
+      if (p && p.ageSec < 75) {
+        el.innerHTML = `<span class="win-dot ok"></span>${p.fps.toFixed(1)} fps · ${p.ip}`;
+      } else if (curScreenPos === r) {
+        el.innerHTML = `<span class="win-dot ok"></span>This Display`;
+      } else {
+        el.innerHTML = `<span class="win-dot"></span>${defTxt}`;
+      }
+    });
+  }
+}
+
+async function setScreenPosition(position) {
+  const r = await fetch("/api/system/screen-position", {
+    method: "POST",
+    headers: authHeaders({"Content-Type":"application/json"}),
+    body: JSON.stringify({ position })
+  });
+  if (r.status === 401) { showPinModal("Enter PIN to set screen position"); return; }
+  const d = await r.json().catch(() => ({}));
+  if (r.ok) {
+    renderScreenPosUI(d.position || position);
+    toast("🪟 " + (d.note || ("Screen position: " + position)));
+    setTimeout(poll, 800);
+  } else {
+    toast("⚠️ " + (d.error || "Could not set screen position"));
+  }
+}
+
 async function poll() {
   try {
     const r = await fetch("/api/status");
@@ -3342,11 +3532,15 @@ async function poll() {
     if (typeof d.pinRequired === "boolean") {
       pinRequired = d.pinRequired;
     }
+    if (d.screenPosition) {
+      renderScreenPosUI(d.screenPosition, d.panes || []);
+    }
     if (d.wall) {
       if (!hydrated || (d.wall.version !== syncedVer && Date.now() - lastEditMs > 1500)) {
         hydrateFromWall(d.wall);
       }
-      document.getElementById("ver").textContent = "Wall v" + d.wall.version + (d.wall.media && d.wall.media.video ? " · 🎬 Video" : " · ✈ Live");
+      const leadFps = (d.panes && d.panes[0] && d.panes[0].fps) ? ` · ${d.panes[0].fps.toFixed(1)} fps` : "";
+      document.getElementById("ver").textContent = "Wall v" + d.wall.version + leadFps + (d.wall.media && d.wall.media.video ? " · 🎬 Video" : " · ✈ Live");
     }
     if (d.preparedNext && d.preparedNext.place) {
       preparedNext = d.preparedNext;
@@ -3364,9 +3558,11 @@ async function poll() {
         + ` · Fleet Firmware URL: <code>${d.lanUrl}/api/firmware/manifest.json</code>`;
     }
     if (d.panes && d.panes.length) {
-      document.getElementById("panes").innerHTML = d.panes.map(p =>
-        `<div class="pane"><strong>${p.ip}</strong> · ${p.fps.toFixed(1)} fps · ${p.ageSec}s ago${p.error ? ' · ⚠️ '+p.error : ''}</div>`
-      ).join("");
+      document.getElementById("panes").innerHTML = d.panes.map(p => {
+        const roleTag = p.role ? `[${p.role.toUpperCase()}] ` : "";
+        const hostTag = p.host ? ` (${p.host})` : "";
+        return `<div class="pane"><strong>${roleTag}${p.ip}${hostTag}</strong> · ${p.fps.toFixed(1)} fps · ${p.ageSec}s ago${p.error ? ' · ⚠️ '+p.error : ''}</div>`;
+      }).join("");
     }
   } catch {}
 }

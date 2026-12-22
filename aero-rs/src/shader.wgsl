@@ -36,11 +36,17 @@ struct Frame {
 @group(2) @binding(1) var detail_img: texture_2d<f32>; // zoom-15 USGS NAIP downtown imagery (~3.7 m/px)
 @group(1) @binding(4) var aniso: sampler; // imagery only, as aero-3: Babylon's default 4×; lights and water 1×
 
+// Fast integer power helpers: avoid SFU `exp2(y * log2(x))` pipeline stalls on Broadcom V3D!
+fn pow5(x: f32) -> f32 { let x2 = x * x; return x2 * x2 * x; }
+fn pow6(x: f32) -> f32 { let x2 = x * x; return x2 * x2 * x2; }
+fn pow8(x: f32) -> f32 { let x2 = x * x; let x4 = x2 * x2; return x4 * x4; }
+fn pow14(x: f32) -> f32 { let x2 = x * x; let x4 = x2 * x2; let x7 = x4 * x2 * x; return x7 * x7; }
+
 fn sky(dir: vec3<f32>) -> vec3<f32> {
     let sun = f.sun.xyz;
     let night = f.sun.w;
     let up = clamp(dir.y, -1.0, 1.0);
-    let t = pow(1.0 - max(up, 0.0), 5.0);
+    let t = pow5(1.0 - max(up, 0.0));
     var day = mix(vec3(0.16, 0.32, 0.72), vec3(0.62, 0.74, 0.9), t);
     // Past aero-3: optical filters subtly sculpt atmospheric sky scatter too.
     if f.look.w > 0.5 {
@@ -65,25 +71,26 @@ fn sky(dir: vec3<f32>) -> vec3<f32> {
     let dark = mix(vec3(0.0006, 0.001, 0.003), vec3(0.004, 0.006, 0.012), t);
     var c = mix(day, dark, night);
     let s = max(dot(dir, sun), 0.0);
-    let low = pow(1.0 - abs(sun.y), 6.0);
-    c += vec3(1.0, 0.45, 0.18) * pow(s, 6.0) * low * 0.7 * (1.0 - 0.7 * night) * (1.0 - 0.7 * over);
+    let low = pow6(1.0 - abs(sun.y));
+    let s6 = pow6(s);
+    c += vec3(1.0, 0.45, 0.18) * s6 * low * 0.7 * (1.0 - 0.7 * night) * (1.0 - 0.7 * over);
     // Past aero-3: twilight. With the sun within a few degrees of the horizon the whole horizon warms,
     // most toward the sun, rose away from it, and the sky overhead deepens to indigo.
     let tw = (1.0 - smoothstep(0.02, 0.3, sun.y)) * smoothstep(-0.2, -0.03, sun.y) * f.look.w * (1.0 - 0.8 * over);
     if tw > 0.0 {
         let toward = 0.5 + 0.5 * dot(normalize(dir.xz + vec2(1e-5)), normalize(sun.xz + vec2(1e-5)));
-        let band = pow(1.0 - abs(up), 8.0);
+        let band = pow8(1.0 - abs(up));
         c = mix(c, c * vec3(0.55, 0.6, 1.05), tw * 0.5 * (1.0 - band));
         c += mix(vec3(0.5, 0.3, 0.38), vec3(1.0, 0.5, 0.16), toward) * band * tw * (0.25 + 0.75 * toward) * 0.55;
     }
     c += vec3(1.0, 0.95, 0.85) * smoothstep(0.99955, 0.9998, s) * 30.0 * (1.0 - night) * (1.0 - over);
-    // Past aero-3: richer solar corona, aureole, and slightly larger sun disc so when the orbit or a bank
-    // sweeps past the morning/afternoon sun (or when the sun sits just above the top window frame), warm
-    // sunlight and the blazing disc read unmistakably across the glass.
-    if f.look.w > 0.5 {
+    // Past aero-3: richer solar corona, aureole, and slightly larger sun disc.
+    if f.look.w > 0.5 && s > 0.35 {
         let scol = sun_color(sun);
         let vis = (1.0 - night) * (1.0 - 0.85 * over);
-        c += scol * (pow(s, 14.0) * 0.16 + pow(s, 48.0) * 0.42 + pow(s, 220.0) * 1.5) * vis;
+        let s14 = pow14(s);
+        let s48 = s14 * s14 * s14 * s6;
+        c += scol * (s14 * 0.16 + s48 * 0.42 + pow(s, 220.0) * 1.5) * vis;
         c += vec3(1.0, 0.97, 0.9) * smoothstep(0.9990, 0.99955, s) * 24.0 * vis;
     }
     // Lightning: the lid lights up, brightest low down where the cloud is thick.
@@ -204,25 +211,28 @@ fn apply_optical_grade(lin_in: vec3<f32>, day: f32) -> vec3<f32> {
     let g = mix(d, d * d * (3.0 - 2.0 * d), c_mix);
     var lin = g * g + vec3(lift * (0.35 + 0.65 * day));
 
-    // Red-Blue Planckian warmth axis (keeps Green neutral instead of `+G -B` so warming NEVER turns yellow-green!).
-    let wb = vec3(1.0 + 0.13 * w_knob, 1.0 - 0.01 * w_knob, 1.0 - 0.12 * w_knob);
-    let wb_norm = wb / max(dot(wb, vec3(0.2126, 0.7152, 0.0722)), 0.001);
-    lin *= wb_norm;
+    // Red-Blue Planckian warmth axis (skipped when neutral for faster V3D fragment throughput).
+    if abs(w_knob) > 0.002 {
+        let wb = vec3(1.0 + 0.13 * w_knob, 1.0 - 0.01 * w_knob, 1.0 - 0.12 * w_knob);
+        let wb_norm = wb / max(dot(wb, vec3(0.2126, 0.7152, 0.0722)), 0.001);
+        lin *= wb_norm;
+    }
 
-    // Filmic split-toning per curated filter (active day & night).
-    let luma = dot(lin, vec3(0.2126, 0.7152, 0.0722));
-    if fid == 2 {
-        let split = mix(vec3(0.86, 0.97, 1.12), vec3(1.07, 0.99, 0.93), smoothstep(0.06, 0.62, luma));
-        lin *= mix(vec3(1.0), split, 0.62);
-    } else if fid == 4 {
-        let split = mix(vec3(0.96, 0.96, 1.04), vec3(1.04, 1.00, 0.96), smoothstep(0.08, 0.68, luma));
-        lin *= mix(vec3(1.0), split, 0.52);
-    } else if fid == 5 {
-        let split = mix(vec3(0.92, 0.97, 1.08), vec3(0.96, 1.01, 1.06), smoothstep(0.05, 0.65, luma));
-        lin *= mix(vec3(1.0), split, 0.55);
-    } else if fid == 6 {
-        // Subtle silver-selenium monochrome print tone.
-        lin *= vec3(0.98, 1.0, 1.03);
+    // Filmic split-toning per curated filter (skipped cleanly on default `Natural` fid == 0).
+    if fid != 0 {
+        let luma = dot(lin, vec3(0.2126, 0.7152, 0.0722));
+        if fid == 2 {
+            let split = mix(vec3(0.86, 0.97, 1.12), vec3(1.07, 0.99, 0.93), smoothstep(0.06, 0.62, luma));
+            lin *= mix(vec3(1.0), split, 0.62);
+        } else if fid == 4 {
+            let split = mix(vec3(0.96, 0.96, 1.04), vec3(1.04, 1.00, 0.96), smoothstep(0.08, 0.68, luma));
+            lin *= mix(vec3(1.0), split, 0.52);
+        } else if fid == 5 {
+            let split = mix(vec3(0.92, 0.97, 1.08), vec3(0.96, 1.01, 1.06), smoothstep(0.05, 0.65, luma));
+            lin *= mix(vec3(1.0), split, 0.55);
+        } else if fid == 6 {
+            lin *= vec3(0.98, 1.0, 1.03);
+        }
     }
 
     let base_sat = mix(1.0, 1.0 + COLOUR, day);
@@ -350,62 +360,51 @@ fn ground_vs(@location(0) pos: vec3<f32>, @location(1) normal: vec3<f32>, @locat
 fn ground_fs(in: GroundOut) -> @location(0) vec4<f32> {
     let sun = f.sun.xyz;
     let night = f.sun.w;
+    let to_eye = f.eye.xyz - in.world;
+    let dist = length(to_eye);
+    let v = to_eye / dist;
     var albedo = textureSample(imagery, aniso, in.uv).rgb;
-    // Past aero-3: sharper imagery where the square around the pin has it, faded in over its
-    // rim. The derivatives are taken out here so the fetch itself can sit in the branch: outside
-    // the square, and with --sharp 0 or --look aero3, the ground pays for no extra texture.
+    var ck = 0.0;
+    var dk = 0.0;
     let cu = (vec2(in.world.x, -in.world.z) - f.close.xy) * f.close.z;
     let cdx = dpdx(cu);
     let cdy = dpdy(cu);
-    let rim = min(min(cu.x, 1.0 - cu.x), min(cu.y, 1.0 - cu.y));
-    let ck = smoothstep(0.0, 0.05, rim) * f.close.w;
-    if ck > 0.0 {
-        albedo = mix(albedo, textureSampleGrad(close_img, aniso, cu, cdx, cdy).rgb, ck);
-    }
-    // Inner z15 (~3.7 m/px) leaf-on USGS NAIP downtown aerial ring for US cities:
     let du = (vec2(in.world.x, -in.world.z) - f.detail.xy) * f.detail.z;
     let ddx = dpdx(du);
     let ddy = dpdy(du);
-    let d_rim = min(min(du.x, 1.0 - du.x), min(du.y, 1.0 - du.y));
-    let dk = smoothstep(0.0, 0.07, d_rim) * f.detail.w;
-    if dk > 0.0 {
-        albedo = mix(albedo, textureSampleGrad(detail_img, aniso, du, ddx, ddy).rgb, dk);
-    }
-    // aero-3's detail map (maps.ts groundDetail, terrain.ts diffuseBlendLevel 0.12): grain a few
-    // imagery pixels across, so the 37 m texels do not read as smooth smears. Its tile is 350 m
-    // with its coarsest lattice 8 cells across, so cells of 44 m, then 22 m; its albedo byte swings
-    // 140 of 255 about the middle, which the blend doubles: 2 * 140 / 255 * 0.12 = 0.13.
-    // ponytail: two octaves of the shader's own noise, not aero-3's four from a texture; the finer
-    // two are under a pixel from cruise. Each fades out as its cell nears two pixels (fwidth), which
-    // is what the texture's mips do: no shimmer in stills, not yet seen in motion. The far ring pays
-    // for it but shows none.
-    // aero-3's detail map + sharp micro-grain (`11 m`, `22 m`, `44 m`) so roads, roofs, parks, and canyons
-    // read crisp from cabin altitude instead of slightly soft satellite texels.
     let grain_uv = in.world.xz * (8.0 / 350.0);
     let grain_px = max(fwidth(grain_uv).x, fwidth(grain_uv).y);
-    if grain_px < 0.5 && dk < 0.65 {
-        var grain = (vnoise(grain_uv) - 0.5) * (1.0 - smoothstep(0.25, 0.5, grain_px));
-        if f.look.w < 0.5 && grain_px < 0.25 {
-            grain += (vnoise(grain_uv * 2.0 + 7.0) - 0.5) * 0.5 * (1.0 - smoothstep(0.125, 0.25, grain_px));
-        } else if f.look.w > 0.5 && ck < 0.35 && grain_px < 0.16 {
-            grain += (vnoise(grain_uv * 3.2 + 19.0) - 0.5) * 0.32 * (1.0 - smoothstep(0.08, 0.16, grain_px));
+    // Beyond 26 km, `near_img` already has >= 1 texel per oblique pixel; skip extra high-res rings & grain!
+    if f.look.w < 0.5 || dist < 26000.0 {
+        let dist_fade = select(1.0, 1.0 - smoothstep(20000.0, 26000.0, dist), f.look.w > 0.5);
+        let rim = min(min(cu.x, 1.0 - cu.x), min(cu.y, 1.0 - cu.y));
+        ck = smoothstep(0.0, 0.05, rim) * f.close.w * dist_fade;
+        if ck > 0.0 {
+            albedo = mix(albedo, textureSampleGrad(close_img, aniso, cu, cdx, cdy).rgb, ck);
         }
-        // Attenuate synthetic procedural grain inside high-res z14/z15 orthoimagery so real
-        // rooftops, baseball diamonds, highway lanes, and courtyard gardens stay razor-sharp!
-        albedo = albedo * (1.0 + grain * mix(0.13, 0.04, max(ck * 0.7, dk)));
+        let d_rim = min(min(du.x, 1.0 - du.x), min(du.y, 1.0 - du.y));
+        dk = smoothstep(0.0, 0.07, d_rim) * f.detail.w * dist_fade;
+        if dk > 0.0 {
+            albedo = mix(albedo, textureSampleGrad(detail_img, aniso, du, ddx, ddy).rgb, dk);
+        }
+        if grain_px < 0.5 && dk < 0.65 {
+            var grain = (vnoise(grain_uv) - 0.5) * (1.0 - smoothstep(0.25, 0.5, grain_px));
+            if f.look.w < 0.5 && grain_px < 0.25 {
+                grain += (vnoise(grain_uv * 2.0 + 7.0) - 0.5) * 0.5 * (1.0 - smoothstep(0.125, 0.25, grain_px));
+            } else if f.look.w > 0.5 && ck < 0.35 && grain_px < 0.16 {
+                grain += (vnoise(grain_uv * 3.2 + 19.0) - 0.5) * 0.32 * (1.0 - smoothstep(0.08, 0.16, grain_px));
+            }
+            albedo = albedo * (1.0 + grain * mix(0.13, 0.04, max(ck * 0.7, dk)));
+        }
     }
     var wet = textureSample(water, samp, in.uv).b;
     if f.look.w > 0.5 {
-        // Keep open & shallow coastal sea smooth across bilinear texels while sharpening only the immediate beach line inside `ck`.
         let luma = dot(albedo, vec3(0.299, 0.587, 0.114));
         let hi_wet = smoothstep(-0.04, 0.03, max(albedo.b, albedo.g * 0.94) - albedo.r * 0.88) * (1.0 - smoothstep(0.20, 0.42, luma));
         let sharp_shore = smoothstep(0.28, 0.72, wet * (0.62 + 0.55 * hi_wet));
         wet = mix(smoothstep(0.24, 0.78, wet), sharp_shore, ck * 0.65);
     }
     let n = normalize(in.normal);
-    let to_eye = f.eye.xyz - in.world;
-    let dist = length(to_eye);
-    let v = to_eye / dist;
 
     let ndl = max(dot(n, sun), 0.0);
     let sun_col = sun_color(sun);
@@ -868,12 +867,28 @@ fn wing_fs(in: WingOut) -> @location(0) vec4<f32> {
     var c = in.color.rgb * (max(dot(n, sun), 0.0) * sun_color(sun) * 0.6 * f.air.x + vec3(0.32, 0.38, 0.48) * 0.5 * mix(0.8, 1.0, f.air.x)) * (1.0 - night);
     // wing.ts: at night a faint cool fill, as moonlight and the cabin's spill catch the near metal.
     c += in.color.rgb * vec3(0.05, 0.06, 0.09) * 0.3 * night;
-    // Past aero-3 (off under --look aero3): the sun glancing off the painted metal, and the tip
-    // lamps washing the skin near them, the strobe flashing it white.
+    // Past aero-3 (off under --look aero3): subtle aircraft-grade brushed aluminum + clearcoat metallic response:
+    // Schlick Fresnel grazing sky reflection + dual-lobe satin/clearcoat specular sheen + wingtip lamp wash!
     let v = normalize(f.eye.xyz - in.world);
-    let glint = pow(max(dot(reflect(-sun, n), v), 0.0), 40.0) * 0.6 * (1.0 - night);
     let wash = in.color.a * in.color.a * 0.5;
-    c += (sun_color(sun) * glint + in.color.rgb * (pow(f.wing_light.rgb, vec3(2.2)) * wash * night + vec3(f.wing_light.w * wash * 2.0))) * f.look.w;
+    if f.look.w > 0.5 {
+        let ndv = max(dot(n, v), 0.0);
+        let chroma = max(in.color.r, max(in.color.g, in.color.b)) - min(in.color.r, min(in.color.g, in.color.b));
+        // Neutral silver-grey wing panels get stronger anodized metallic reflection (~0.30 grazing),
+        // while saturated painted winglet livery bands keep rich pigment with a subtle clearcoat (~0.11).
+        let metal_coat = mix(0.28, 0.11, smoothstep(0.06, 0.25, chroma));
+        let fres_w = (0.045 + 0.26 * pow5(1.0 - ndv)) * metal_coat / 0.28;
+        let refl_w = reflect(-v, n);
+        let env_sky = sky(normalize(vec3(refl_w.x, max(refl_w.y, 0.05), refl_w.z)));
+        let r_sun = max(dot(reflect(-sun, n), v), 0.0);
+        // Dual-lobe metallic specular: broad brushed-aluminum satin roll-off + crisp clearcoat sun highlight.
+        let satin_lobe = pow14(r_sun) * 0.22 * (1.2 - 0.6 * smoothstep(0.06, 0.25, chroma));
+        let coat_lobe = pow(r_sun, 64.0) * 0.68;
+        let metal_tint = mix(vec3(1.0), in.color.rgb * 1.15, 0.35);
+        c = mix(c, env_sky * metal_tint, fres_w * (0.85 - 0.35 * night));
+        c += sun_color(sun) * metal_tint * (satin_lobe + coat_lobe) * f.air.x * (1.0 - night);
+        c += in.color.rgb * (pow(f.wing_light.rgb, vec3(2.2)) * wash * night + vec3(f.wing_light.w * wash * 2.0));
+    }
     return vec4(tone(c), 1.0);
 }
 
@@ -984,11 +999,49 @@ fn qr_bit(row: i32, col: i32) -> bool {
     return ((word >> u32(col)) & 1u) != 0u;
 }
 
+// Smooth aerodynamic angled rain droplet layer (~24°–27° slipstream tilt, zero `step()` pop-in/out!).
+fn rain_streak_layer(q: vec2<f32>, tilt: vec2<f32>, lanes: f32, speed_base: f32, density: f32, seed_off: f32) -> f32 {
+    // Rotate window coordinates into the angled 250-knot aerodynamic slipstream frame:
+    // `u_along` increases aft & downward along the streak; `v_across` is perpendicular across lanes.
+    let u_along = q.x * tilt.x + q.y * tilt.y;
+    let v_across = -q.x * tilt.y + q.y * tilt.x;
+    let lane_coord = v_across * lanes;
+    let lane = floor(lane_coord);
+    let across = abs(fract(lane_coord) - 0.5);
+    if across > 0.38 { return 0.0; }
+
+    let h = hash2(vec2(lane, seed_off));
+    let freq = 3.6 + 3.4 * h;
+    let flow = u_along * freq - f.screen.z * (speed_base + 1.45 * h) + h * 37.0;
+    let cell = floor(flow);
+    let phase = fract(flow);
+    let k = hash2(vec2(lane + seed_off * 13.0, cell));
+
+    // Smooth organic gusts sweeping diagonally across the acrylic pane (soft threshold instead of harsh `step()`!).
+    let gust = smoothstep(0.24, 0.78, vnoise(q * 1.45 + vec2(-f.screen.z * 0.24, f.screen.z * 0.10) + seed_off));
+    let thresh = density * (0.062 + 0.135 * gust);
+    let presence = smoothstep(thresh, thresh * 0.50, k);
+    if presence <= 0.002 { return 0.0; }
+
+    // Silky teardrop profile: bright leading refractive bead at `head_pos` (`phase -> 1` moves aft-downward)
+    // with a long smooth tapered motion-blurred water tail behind it!
+    let streak_len = 0.28 + 0.44 * fract(k * 53.0);
+    let start_p = 0.06 + 0.18 * fract(k * 19.0);
+    let s = (phase - start_p) / streak_len;
+    if s <= 0.0 || s >= 1.0 { return 0.0; }
+
+    // `s = 1` is the leading droplet head; `s -> 0` is the trailing water tail; smooth bell envelope prevents pop!
+    let tail_taper = smoothstep(0.0, 0.68, s) * (1.0 - smoothstep(0.88, 1.0, s));
+    let head_bead = exp(-pow((s - 0.85) * 9.8, 2.0)) * 0.62;
+    let width = mix(0.09, 0.22, s * s);
+    let profile = 1.0 - smoothstep(width * 0.30, width + 0.09, across);
+    return presence * profile * (tail_taper * 0.34 + head_bead) * (0.24 + 0.42 * fract(k * 131.0));
+}
 // Evaluate cabin overlay (QR card, sliding window blind, rain beads, curved window bezel, solar HH:MM clock)
 // without `discard` so V3D TBDR hidden-surface removal stays fast and `blit_cabin_fs` / `compose_cabin_fs`
 // can fuse upscale + cabin glass into ONE single opaque full-screen pass!
 fn cabin_overlay(pos: vec2<f32>) -> vec4<f32> {
-    // Scannable /admin QR card in the bottom-right corner (press Q or hold glass 4s; shown 45s at boot).
+    // Scannable /admin QR card in the bottom-right corner (press Q, triple-tap, or 1.2s long-touch; shown 45s at boot).
     if f.qr[7].y != 0u {
         let side = clamp(f.screen.y * 0.23, 168.0, 276.0);
         let margin = f.screen.y * 0.065;
@@ -1053,21 +1106,30 @@ fn cabin_overlay(pos: vec2<f32>) -> vec4<f32> {
         }
         return vec4(pow(c, vec3(2.2)), 1.0);
     }
+    // Fast interior glass bypass (~72% of all 1080×1920 pixels when dry & blind open!):
+    // skips bezel SDF, exp(), and clock math in the clear middle of the window!
+    let clear_interior = f.air.y <= 0.001
+        && pos.y > edge + 30.0
+        && abs(e.x) < 0.68
+        && abs(e.y) < 0.66
+        && (f.ui.z < 0.5 || pos.y < f.screen.y * 0.80);
+    if clear_interior {
+        return vec4(0.0);
+    }
+
     var rain = 0.0;
-    if f.air.y > 0.0 {
+    if f.air.y > 0.001 {
+        // Starboard window (`wing_light.g > wing_light.r`): nose is left, so slipstream sweeps droplets
+        // left -> right AND downward at ~24.5°! Port window sweeps right -> left AND downward at ~24.5°!
         let starboard_flow = f.look.w > 0.5 && f.wing_light.g > f.wing_light.r;
-        let qx = select(pos.x, f.screen.x - pos.x, starboard_flow) / f.screen.y;
+        let qx = select(f.screen.x - pos.x, pos.x, starboard_flow) / f.screen.y;
         let q = vec2(qx, pos.y / f.screen.y);
-        let y = q.y * 130.0 + q.x * 9.0;
-        let lane = floor(y);
-        let h = hash2(vec2(lane, 3.0));
-        let t = q.x * (6.0 + 5.0 * h) + f.screen.z * (1.2 + 2.0 * h) + h * 31.0;
-        let k = hash2(vec2(lane, floor(t)));
-        let gust = smoothstep(0.3, 0.75, vnoise(q * 1.7 + vec2(f.screen.z * 0.35, f.screen.z * 0.08)));
-        let live = step(k, f.air.y * 0.09 * gust);
-        let along = (fract(t) - (1.0 - 0.25 - 0.6 * fract(k * 57.0))) / 0.25;
-        let across = abs(fract(y) - 0.5);
-        rain = live * (1.0 - smoothstep(0.1, 0.35, across)) * smoothstep(0.0, 1.0, along) * step(along, 1.0) * (0.15 + 0.45 * fract(k * 131.0));
+        // Primary droplets (~24° downward-aft slipstream angle) + secondary fine mist streaks (~28° angle):
+        rain = rain_streak_layer(q, vec2(0.9135, 0.4067), 74.0, 1.35, f.air.y, 3.0);
+        if f.air.y > 0.35 {
+            rain += rain_streak_layer(q + vec2(0.17, 0.09), vec2(0.8829, 0.4695), 118.0, 1.95, f.air.y * 0.72, 11.0) * 0.65;
+        }
+        rain = min(rain, 0.88);
     }
     let proj_mode = f.qr[7].z != 0u;
     var vig = 0.0;

@@ -288,34 +288,75 @@ pub fn origin_port(origin: &str) -> u16 {
     host.rsplit_once(':').and_then(|(_, p)| p.parse::<u16>().ok()).unwrap_or(80)
 }
 
-/// Lead Pi beacon: broadcasts `AERO-WALL <port>` on LAN UDP every 3 s so outer panes (`--wall auto`)
-/// find this Pi automatically even if DHCP reassigns its IP.
+/// Lead Pi beacon: broadcasts `AERO-WALL <port>` on both LAN (`255.255.255.255`) and Central's
+/// `Aero-Window` Cabin WiFi subnet (`10.42.0.255`) every 3 s so Left & Right Pis (`--wall auto`)
+/// find Central automatically!
 pub fn broadcast_beacon(port: u16) {
     std::thread::spawn(move || {
         let payload = format!("{BEACON_MAGIC} {port}\n");
-        let target = format!("255.255.255.255:{BEACON_PORT}");
+        let targets = [format!("255.255.255.255:{BEACON_PORT}"), format!("10.42.0.255:{BEACON_PORT}")];
         loop {
             if let Ok(sock) = UdpSocket::bind("0.0.0.0:0") {
                 let _ = sock.set_broadcast(true);
-                let _ = sock.send_to(payload.as_bytes(), &target);
+                for t in &targets {
+                    let _ = sock.send_to(payload.as_bytes(), t);
+                }
             }
             std::thread::sleep(BEACON_INTERVAL);
         }
     });
 }
 
-/// Listen on UDP `BEACON_PORT` for up to `timeout` for a lead Pi's LAN beacon.
+/// Fast 350 ms HTTP probe testing whether `origin` is a live Central `aero-rs` wall server.
+fn probe_wall_origin(origin: &str) -> bool {
+    let Some(host) = origin.strip_prefix("http://").map(|s| s.trim_end_matches('/')) else {
+        return false;
+    };
+    let addr_str = if host.contains(':') { host.to_string() } else { format!("{host}:80") };
+    let Ok(mut addrs) = addr_str.to_socket_addrs() else { return false };
+    let Some(sock_addr) = addrs.next() else { return false };
+    let fast = Duration::from_millis(380);
+    let Ok(mut s) = TcpStream::connect_timeout(&sock_addr, fast) else { return false };
+    let _ = s.set_read_timeout(Some(fast));
+    let _ = s.set_write_timeout(Some(fast));
+    if write!(s, "GET /api/wall HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n").is_err() {
+        return false;
+    }
+    let mut buf = String::new();
+    if s.take(8 * 1024).read_to_string(&mut buf).is_err() {
+        return false;
+    }
+    buf.split_once("\r\n\r\n").is_some_and(|(h, b)| h.contains(" 200 ") && parse(b).is_some())
+}
+
+/// Multi-path Central Server Auto-Discovery for Left & Right Pis:
+/// 1. Direct probe of Central's `Aero-Window` pseudo-WiFi server gateway (`http://10.42.0.1:3000`) — < 15 ms when joined!
+/// 2. UDP LAN/WiFi broadcast beacon on `BEACON_PORT` (`udp/43809`).
+/// 3. mDNS hostnames (`http://aero-center.local:3000`, `http://aero-display-00.local:3000`).
 pub fn discover(timeout: Duration) -> Option<String> {
-    let sock = UdpSocket::bind(("0.0.0.0", BEACON_PORT)).ok()?;
-    sock.set_read_timeout(Some(Duration::from_millis(500))).ok()?;
-    let deadline = Instant::now() + timeout;
-    let mut buf = [0u8; 128];
-    while Instant::now() < deadline {
-        if let Ok((n, addr)) = sock.recv_from(&mut buf)
-            && let Ok(text) = std::str::from_utf8(&buf[..n])
-            && let Some(origin) = parse_beacon(text, addr.ip())
-        {
-            return Some(origin);
+    let my_ip = crate::qr::local_lan_ip();
+    // 1. Instant check of Central's `Aero-Window` pseudo-WiFi gateway (`10.42.0.1:3000`) if we aren't 10.42.0.1 ourselves!
+    if my_ip != "10.42.0.1" && probe_wall_origin("http://10.42.0.1:3000") {
+        return Some("http://10.42.0.1:3000".into());
+    }
+    // 2. Listen for Central's UDP broadcast beacon (`AERO-WALL <port>`).
+    if let Ok(sock) = UdpSocket::bind(("0.0.0.0", BEACON_PORT)) {
+        let _ = sock.set_read_timeout(Some(Duration::from_millis(450)));
+        let deadline = Instant::now() + timeout;
+        let mut buf = [0u8; 128];
+        while Instant::now() < deadline {
+            if let Ok((n, addr)) = sock.recv_from(&mut buf)
+                && let Ok(text) = std::str::from_utf8(&buf[..n])
+                && let Some(origin) = parse_beacon(text, addr.ip())
+            {
+                return Some(origin);
+            }
+        }
+    }
+    // 3. Fallback probe of Central mDNS names & common subnet gateways.
+    for cand in ["http://10.42.0.1:3000", "http://aero-center.local:3000", "http://aero-display-00.local:3000"] {
+        if !cand.contains(&my_ip) && probe_wall_origin(cand) {
+            return Some(cand.to_string());
         }
     }
     None

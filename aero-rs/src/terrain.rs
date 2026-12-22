@@ -548,78 +548,94 @@ impl Ground {
             my0,
             m_per_merc,
         };
-        // On Raspberry Pi 5 (`linux` + `aarch64`) in scenic mode (`density == true`), use `2048×2048`
-        // mosaic rings instead of `4096×4096` (`104 MB` vs `417 MB` ground VRAM -> 4× faster city swaps
-        // and hot V3D TMU L2 cache hits while keeping full 3.7 m/px z15 downtown sharpness!).
+        // Parallel multi-core tile decode & road painting across Pi 5's 4 Cortex-A76 cores (`std::thread::scope`):
+        // Core A decodes `near_img`, Core B decodes `far_img` + VIIRS `near_lights` + `far_lights`,
+        // and Core C decodes high-res `close` (z14) + `detail` (z15 NAIP)!
         let pi_v3d_fast = density && cfg!(all(target_os = "linux", target_arch = "aarch64"));
         let near_out_z = if pi_v3d_fast { 11 } else { 12 };
-        let mut near_img = mosaic_layers(&img_layers, "jpg", near, near_out_z, &[11, 12], bg, true);
-        let mut far_img = mosaic(&dirs.imagery, "jpg", far, 8, &[7, 8], bg, true);
-        // terrain.ts: one sea across both patches (the far ring's two imagery sources disagree on water).
-        let sea = sea_colour(&near_img, near, &g.near_h);
+        let focus_mx = merc_x(lon) + focus_offset_m.0 / m_per_merc;
+        let focus_my = merc_y(lat) - focus_offset_m.1 / m_per_merc;
+        let near_h_ref = &g.near_h;
+        let far_h_ref = &g.far_h;
+        let (mut near_img, (mut far_img, near_lights, far_lights), sharp_rings) = std::thread::scope(|s| {
+            let h_near = s.spawn(|| mosaic_layers(&img_layers, "jpg", near, near_out_z, &[11, 12], bg, true));
+            let h_far_lights = s.spawn(|| {
+                let fi = mosaic(&dirs.imagery, "jpg", far, 8, &[7, 8], bg, true);
+                let mut nl = mosaic(&dirs.lights, "png", near, near_out_z, &[8], [0, 0, 0, 255], false);
+                let mut fl = mosaic(&dirs.lights, "png", far, 8, &[8], [0, 0, 0, 255], false);
+                road_alpha(&mut nl, near, roads, m_per_merc, density);
+                road_alpha(&mut fl, far, &[], m_per_merc, false);
+                (fi, nl, fl)
+            });
+            let h_sharp = s.spawn(|| {
+                if !sharp {
+                    return (None, None);
+                }
+                let grid_div = 4096.0;
+                let c = Grid {
+                    z: 12,
+                    x0: (focus_mx * grid_div).round() as i64 - 2,
+                    y0: (focus_my * grid_div).round() as i64 - 2,
+                    span: 4,
+                };
+                let close_out_z = if pi_v3d_fast { 13 } else { 14 };
+                let c_img = mosaic_layers(&img_layers, "jpg", c, close_out_z, &[11, 12, 13, 14], bg, true);
+                let d_ring = if use_usa {
+                    let d_div = 8192.0;
+                    let (d_half, d_span, d_out_z) = if pi_v3d_fast { (1, 2, 14) } else { (2, 4, 15) };
+                    let d = Grid {
+                        z: 13,
+                        x0: (focus_mx * d_div).round() as i64 - d_half,
+                        y0: (focus_my * d_div).round() as i64 - d_half,
+                        span: d_span,
+                    };
+                    let d_img = mosaic_layers(&img_layers, "jpg", d, d_out_z, &[12, 13, 14, 15], bg, true);
+                    Some((d, d_div, d_img))
+                } else {
+                    None
+                };
+                (Some((c, grid_div, c_img)), d_ring)
+            });
+            (h_near.join().expect("near_img"), h_far_lights.join().expect("far_lights"), h_sharp.join().expect("sharp_rings"))
+        });
+
+        let sea = sea_colour(&near_img, near, near_h_ref);
         if let Some(sea) = sea {
-            paint_sea(&mut near_img, near, &g.near_h, sea, 0.0);
-            paint_sea(&mut far_img, far, &g.far_h, sea, 0.85);
+            paint_sea(&mut near_img, near, near_h_ref, sea, 0.0);
+            paint_sea(&mut far_img, far, far_h_ref, sea, 0.85);
         }
         paint_roads_gain(&mut near_img, near, roads, m_per_merc, if use_usa { 0.72 } else { 1.0 });
-        if sharp {
-            // Ring 1 (`close`, `4096×4096` desktop / `2048×2048` Pi 5 V3D, `30–37 km` metro square):
-            // Native USGS NAIP `z14` for US cities, native Sentinel-2 `z14` for Mumbai/Dubai, and
-            // Catmull-Rom bicubic-sharpened `z13` for Hyderabad/Himalayas.
-            let focus_mx = merc_x(lon) + focus_offset_m.0 / m_per_merc;
-            let focus_my = merc_y(lat) - focus_offset_m.1 / m_per_merc;
-            let grid_div = 4096.0;
-            let c = Grid {
-                z: 12,
-                x0: (focus_mx * grid_div).round() as i64 - 2,
-                y0: (focus_my * grid_div).round() as i64 - 2,
-                span: 4,
-            };
-            let close_out_z = if pi_v3d_fast { 13 } else { 14 };
-            let mut img = mosaic_layers(&img_layers, "jpg", c, close_out_z, &[11, 12, 13, 14], bg, true);
+        if let Some((c, grid_div, mut img)) = sharp_rings.0 {
             if let Some(sea) = sea {
                 paint_sea(&mut img, c, &g.near_h, sea, 0.0);
             }
-            // On leaf-on USGS NAIP aerial photography, real asphalt highways, bridges, and lane markings
-            // are already razor-sharp, so blend vector road strokes lightly (0.38x) to preserve real detail!
             paint_roads_gain(&mut img, c, roads, m_per_merc, if use_usa { 0.38 } else { 1.0 });
             let side = c.span as f64 / grid_div * m_per_merc;
             let bounds = [((c.x0 as f64 / grid_div - mx0) * m_per_merc) as f32, ((c.y0 as f64 / grid_div - my0) * m_per_merc) as f32, (1.0 / side) as f32, 1.0];
             g.close_bounds = bounds;
             g.close = Some((img, bounds));
-
-            // Ring 2 (`detail`, `~3.7 m/px` native USGS NAIP `z15` downtown ring for all 5 US cities;
-            // `2048×2048` `8×8 km` core on Pi 5 V3D vs `4096×4096` `15×15 km` on desktop — identical 3.7 m/px pitch!):
-            if use_usa {
-                let d_div = 8192.0;
-                let (d_half, d_span, d_out_z) = if pi_v3d_fast { (1, 2, 14) } else { (2, 4, 15) };
-                let d = Grid {
-                    z: 13,
-                    x0: (focus_mx * d_div).round() as i64 - d_half,
-                    y0: (focus_my * d_div).round() as i64 - d_half,
-                    span: d_span,
-                };
-                let mut d_img = mosaic_layers(&img_layers, "jpg", d, d_out_z, &[12, 13, 14, 15], bg, true);
-                if let Some(sea) = sea {
-                    paint_sea(&mut d_img, d, &g.near_h, sea, 0.0);
-                }
-                paint_roads_gain(&mut d_img, d, roads, m_per_merc, 0.22);
-                let d_side = d.span as f64 / d_div * m_per_merc;
-                let d_bounds = [((d.x0 as f64 / d_div - mx0) * m_per_merc) as f32, ((d.y0 as f64 / d_div - my0) * m_per_merc) as f32, (1.0 / d_side) as f32, 1.0];
-                g.detail_bounds = d_bounds;
-                g.detail = Some((d_img, d_bounds));
-            }
         }
-        let mut near_lights = mosaic(&dirs.lights, "png", near, near_out_z, &[8], [0, 0, 0, 255], false);
-        let mut far_lights = mosaic(&dirs.lights, "png", far, 8, &[8], [0, 0, 0, 255], false);
-        // terrain.ts: nightGround takes the road mask on the near patch only.
-        road_alpha(&mut near_lights, near, roads, m_per_merc, density);
-        road_alpha(&mut far_lights, far, &[], m_per_merc, false);
+        if let Some((d, d_div, mut d_img)) = sharp_rings.1 {
+            if let Some(sea) = sea {
+                paint_sea(&mut d_img, d, &g.near_h, sea, 0.0);
+            }
+            paint_roads_gain(&mut d_img, d, roads, m_per_merc, 0.22);
+            let d_side = d.span as f64 / d_div * m_per_merc;
+            let d_bounds = [((d.x0 as f64 / d_div - mx0) * m_per_merc) as f32, ((d.y0 as f64 / d_div - my0) * m_per_merc) as f32, (1.0 / d_side) as f32, 1.0];
+            g.detail_bounds = d_bounds;
+            g.detail = Some((d_img, d_bounds));
+        }
         // Right-sized terrain subdivision: 224/128 on Pi 5 V3D vs 384/160 on desktop (`--look aero3` uses 256/160).
         let near_sub = if pi_v3d_fast { 224 } else if density { 384 } else { 256 };
         let far_sub = if pi_v3d_fast { 128 } else { 160 };
-        g.near = g.patch(near, near_sub, false, near_img, near_lights, density);
-        g.far = g.patch(far, far_sub, true, far_img, far_lights, density);
+        let (near_patch, far_patch) = std::thread::scope(|s| {
+            let g_ref = &g;
+            let hn = s.spawn(move || g_ref.patch(near, near_sub, false, near_img, near_lights, density));
+            let hf = s.spawn(move || g_ref.patch(far, far_sub, true, far_img, far_lights, density));
+            (hn.join().expect("near_patch"), hf.join().expect("far_patch"))
+        });
+        g.near = near_patch;
+        g.far = far_patch;
         g
     }
 

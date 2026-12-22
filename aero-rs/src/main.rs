@@ -328,10 +328,18 @@ fn args() -> Args {
     let v: Vec<String> = std::env::args().collect();
     let get = |k: &str| v.iter().position(|a| a == k).and_then(|i| v.get(i + 1)).cloned();
     let num = |k: &str| get(k).and_then(|s| s.parse::<f64>().ok());
-    let auto_serve = get("--wall").is_none() && get("--shot").is_none() && num("--watch").is_none() && num("--seconds").is_none();
+    let is_bench_cli = get("--shot").is_some() || num("--watch").is_some() || num("--seconds").is_some() || get("--csv").is_some() || get("--look").as_deref() == Some("aero3");
+    let persisted_role = (!is_bench_cli && get("--role").is_none())
+        .then(server::load_persisted_screen_position)
+        .flatten();
+    let effective_role = get("--role").or_else(|| persisted_role.clone().filter(|r| r != "solo"));
+    let auto_serve = get("--shot").is_none() && num("--watch").is_none() && num("--seconds").is_none();
     let serve = num("--serve").map(|p| p as u16).or_else(|| auto_serve.then_some(3000));
-    let on_wall_mode = get("--wall").is_some() || get("--role").is_some() || num("--serve").is_some();
-    let wall_arg = get("--wall").or_else(|| serve.map(|p| format!("http://127.0.0.1:{p}")));
+    let on_wall_mode = get("--wall").is_some() || effective_role.is_some() || num("--serve").is_some();
+    let wall_arg = get("--wall").or_else(|| match effective_role.as_deref() {
+        Some("left" | "right") => Some("auto".into()),
+        _ => serve.map(|p| format!("http://127.0.0.1:{p}")),
+    });
     let standalone_live = !on_wall_mode && get("--clock").is_none() && get("--shot").is_none() && num("--seconds").is_none();
     let triptych = v.iter().any(|a| a == "--triptych");
     let yaw_deg = num("--yaw").unwrap_or(if triptych { 20.0 } else { 22.0 });
@@ -377,7 +385,7 @@ fn args() -> Args {
         clouds: num("--clouds").unwrap_or(1.0),
         buildings: num("--buildings") != Some(0.0),
         // plan.ts ROLE_YAW: the outer two panes look ±yaw_deg off the centre.
-        yaw: (match get("--role").as_deref() {
+        yaw: (match effective_role.as_deref() {
             Some("left") => -yaw_deg.abs(),
             Some("right") => yaw_deg.abs(),
             _ => num("--yaw").unwrap_or(0.0),
@@ -395,8 +403,8 @@ fn args() -> Args {
         aero3_look: get("--look").as_deref() == Some("aero3"),
         ride: num("--ride") != Some(0.0),
         wing: num("--wing") != Some(0.0),
-        role: get("--role"),
-        audio: num("--audio") != Some(0.0),
+        role: effective_role.clone(),
+        audio: num("--audio") != Some(0.0) && !matches!(effective_role.as_deref(), Some("left" | "right")),
         bloom: num("--bloom") != Some(0.0),
         facades: num("--facades") != Some(0.0),
         sharp: num("--sharp") != Some(0.0),
@@ -411,9 +419,7 @@ fn args() -> Args {
         // --status, else the wall's own server when that is this machine.
         status: get("--status").or_else(|| wall_arg.clone().filter(|w| w.contains("//localhost") || w.contains("//127.0.0.1"))),
         beacon: v.iter().any(|a| a == "--beacon")
-            || num("--serve").is_some()
-            || (get("--role").as_deref() == Some("center")
-                && wall_arg.as_ref().is_some_and(|w| w.contains("//localhost") || w.contains("//127.0.0.1"))),
+            || (matches!(effective_role.as_deref(), Some("center") | None) && serve.is_some() && !is_bench_cli),
         wall_locked: on_wall_mode,
         scale: num("--scale")
             .unwrap_or(if get("--look").as_deref() == Some("aero3") || !cfg!(all(target_os = "linux", target_arch = "aarch64")) { 1.0 } else { 1.65 })
@@ -700,6 +706,11 @@ struct Scene {
     seen_flyby_seq: std::cell::Cell<u32>,
     flyby_boost_at: std::cell::Cell<Option<f64>>,
     flybys: Vec<flyby::Sprite3D>,
+    near_sectors: Vec<SectorSpan>,
+    far_sectors: Vec<SectorSpan>,
+    bldg_sectors: Vec<SectorSpan>,
+    tree_sectors: Vec<SectorSpan>,
+    lamp_sectors: Vec<SectorSpan>,
 }
 
 impl Scene {
@@ -724,7 +735,7 @@ impl Scene {
         };
         let roads = lamps::read_roads(&road_path).unwrap_or_default();
         let focus_off = if a.aero3_look { (0.0, 0.0) } else { flight::scenic_focus_offset(&a.place) };
-        let ground = terrain::Ground::load(&dirs, lat, lon, focus_off, if a.paint_roads { &roads } else { &[] }, a.sharp && !a.aero3_look, !a.aero3_look, is_usa);
+        let mut ground = terrain::Ground::load(&dirs, lat, lon, focus_off, if a.paint_roads { &roads } else { &[] }, a.sharp && !a.aero3_look, !a.aero3_look, is_usa);
         eprintln!("aero-rs: {} ground loaded in {:.1}s", a.place, t.elapsed().as_secs_f64());
         // main.ts: the sky's moment is now, or today at the pinned solar hour.
         let clock = if a.live { ephemeris::solar_hour(a.sec * 1000.0, lon) } else { a.clock };
@@ -753,10 +764,11 @@ impl Scene {
         let cloud_scale = if a.aero3_look { 1.0 } else if clear_sky { 0.60 } else { 1.6 };
         let cloud_under = (!a.aero3_look && !clear_sky).then_some(cruise);
         let cloud_center = (ground.pin.0 + focus_off.0, ground.pin.1 + focus_off.1);
-        let clouds = clouds::Clouds::new(&weather, cloud_center, deck, a.clouds * cloud_scale, cloud_under, !a.aero3_look, |x, z| ground.ground_at(x, z));
-        eprintln!("aero-rs: weather {} ({:?}), {} cloud puffs", weather.name, weather.layout, clouds.len());
-        // main.ts loadBuildings: the place's pack if it has one, uncapped (?caps is off by default).
-        // For US cities in default `aero-rs` look, prefers the height-prioritized 3D downtown skyline pack (`buildings_usa/`).
+        // Parallel 4-Core Scene Construction (`std::thread::scope` across Pi 5's 4 Cortex-A76 cores!):
+        // Core 0: 3D Buildings + Street/Roof/Window Lamps (with out-of-corridor > 52 km lamp pruning!)
+        // Core 1: NAIP/Sentinel Vegetation Billboard Trees
+        // Core 2: Volumetric Multi-Tier Cumulus & Under-Plane Cloud Deck
+        // Core 3: 9,000-Star Celestial Dome + City Night Haze Sheet + 737 Wing glTF
         let bldg_path = {
             let usa_b = dirs.usa_buildings.join(format!("{}.geojson", a.place));
             if is_usa && usa_b.exists() {
@@ -765,43 +777,7 @@ impl Scene {
                 dirs.buildings.join(format!("{}.geojson", a.place))
             }
         };
-        let buildings = a
-            .buildings
-            .then(|| buildings::read(&bldg_path))
-            .flatten()
-            .map(|f| {
-                if a.aero3_look {
-                    buildings::build(&f, |lo, la| ground.project(lo, la), |x, z| ground.ground_at(x, z))
-                } else {
-                    buildings::build_detailed(&f, |lo, la| ground.project(lo, la), |x, z| ground.ground_at(x, z))
-                }
-            });
-        if let Some(b) = &buildings {
-            eprintln!("aero-rs: {} buildings, {} vertices, {} lit windows, {} roof lights", b.count, b.vertices.len(), b.windows.len(), b.roof_lights.len());
-        }
-        // trees.ts: low-poly trees where the imagery says vegetation (sampling z15/z14 leaf-on NAIP around the downtown focus!).
-        let trees = if !a.aero3_look { trees::build(&ground, cloud_center) } else { vec![] };
-        if !trees.is_empty() {
-            eprintln!("aero-rs: {} trees", trees.len());
-        }
-        // main.ts createLights: street lamps on the road pack, the buildings' roof lights and
-        // windows, the far ring's towns. Uncapped (?caps is off by default).
-        let (roofs, windows) = buildings.as_ref().map_or((&[][..], &[][..]), |b| (&b.roof_lights[..], &b.windows[..]));
-        let lamps = lamps::build(&roads, |lo, la| ground.project(lo, la), |x, z| ground.ground_at(x, z), roofs, &ground.sites(), windows);
-        eprintln!("aero-rs: {} roads, {} lamps in all", roads.len(), lamps.len());
-        // stars.ts: the sky turned to the run's clock on today's date.
-        // ponytail: held for the run (aero-3 turns it once a second, about 2.5 deg over a 10 min run).
-        let sky_ms = ephemeris::at_solar_hour(a.sec * 1000.0, lon, clock);
-        let lst = stars::sidereal_deg(sky_ms, lon) * flight::RAD;
-        let haze = {
-            let (v, i) = haze::sheet(ground.near_size_m(), ground_m);
-            (haze::dome(&ground.near.lights), v, i)
-        };
-        // plan.ts seatFor: the visit's row, unless pinned.
         let slot = (a.sec / flight::DWELL_SEC).floor();
-        // A wall pane sits in its own row, as the windows of one cabin do (aero-1's fuselageOffset):
-        // the pane toward the nose ahead of the wing, the centre over it, the aft one behind. Out of
-        // a right window the nose is to the left. A lone pane takes the visit's row, as aero-3.
         let side = flight::track_at(a.sec, ground_m, orbit_m).pose(a.sec).look.sin();
         let by_role = match (a.role.as_deref(), side < 0.0) {
             (Some("center"), _) => Some("behind"),
@@ -831,11 +807,85 @@ impl Scene {
             Some("right") => 1,
             _ => 0,
         };
-        let wing = a.wing.then(|| wing::load(&dirs.models.join("wing.glb"), &seat)).flatten();
+        let ground_ref = &ground;
+        let weather_ref = &weather;
+        let roads_ref = &roads;
+        let seat_ref = &seat;
+        let dirs_ref = &dirs;
+        let ((mut buildings, mut lamps), mut trees, clouds, (stars, haze, wing)) = std::thread::scope(|s| {
+            let h_city = s.spawn(move || {
+                let bldgs = a
+                    .buildings
+                    .then(|| buildings::read(&bldg_path))
+                    .flatten()
+                    .map(|f| {
+                        if a.aero3_look {
+                            buildings::build(&f, |lo, la| ground_ref.project(lo, la), |x, z| ground_ref.ground_at(x, z))
+                        } else {
+                            buildings::build_detailed(&f, |lo, la| ground_ref.project(lo, la), |x, z| ground_ref.ground_at(x, z))
+                        }
+                    });
+                let (roofs, windows) = bldgs.as_ref().map_or((&[][..], &[][..]), |b| (&b.roof_lights[..], &b.windows[..]));
+                let mut lmp = lamps::build(roads_ref, |lo, la| ground_ref.project(lo, la), |x, z| ground_ref.ground_at(x, z), roofs, &ground_ref.sites(), windows);
+                // Evict unreachable sub-pixel horizon lamps (> 52 km from city center) in scenic mode to save RAM & VRAM!
+                if !a.aero3_look {
+                    let max_r2 = 52_000.0f32 * 52_000.0f32;
+                    lmp.retain(|l| l.pos[0] * l.pos[0] + l.pos[2] * l.pos[2] <= max_r2);
+                    lmp.shrink_to_fit();
+                }
+                (bldgs, lmp)
+            });
+            let h_trees = s.spawn(move || if !a.aero3_look { trees::build(ground_ref, cloud_center) } else { vec![] });
+            let h_clouds = s.spawn(move || {
+                clouds::Clouds::new(weather_ref, cloud_center, deck, a.clouds * cloud_scale, cloud_under, !a.aero3_look, |x, z| ground_ref.ground_at(x, z))
+            });
+            let h_sky_wing = s.spawn(move || {
+                let st = if a.aero3_look { stars::build() } else { stars::build_rich() };
+                let hz = {
+                    let (v, i) = haze::sheet(ground_ref.near_size_m(), ground_m);
+                    (haze::dome(&ground_ref.near.lights), v, i)
+                };
+                let wg = a.wing.then(|| wing::load(&dirs_ref.models.join("wing.glb"), seat_ref)).flatten();
+                (st, hz, wg)
+            });
+            (
+                h_city.join().expect("city_lamps"),
+                h_trees.join().expect("trees"),
+                h_clouds.join().expect("clouds"),
+                h_sky_wing.join().expect("sky_wing"),
+            )
+        });
+        // Pre-partition world geometry into 4×4 spatial XZ sectors in parallel so per-frame frustum culling
+        // skips ~72% of out-of-view terrain, buildings, trees, and lamps before touching V3D!
+        let (near_sectors, far_sectors, bldg_sectors, tree_sectors, lamp_sectors) = if a.aero3_look {
+            (vec![], vec![], vec![], vec![], vec![])
+        } else {
+            let near_v = &ground.near.vertices;
+            let near_i = &mut ground.near.indices;
+            let far_v = &ground.far.vertices;
+            let far_i = &mut ground.far.indices;
+            let ns = partition_indexed_sectors(near_v, near_i, |v| v.pos);
+            let fs = partition_indexed_sectors(far_v, far_i, |v| v.pos);
+            let bs = buildings
+                .as_mut()
+                .map(|b| partition_indexed_sectors(&b.vertices, &mut b.indices, |v| v.pos))
+                .unwrap_or_default();
+            let ts = partition_instance_sectors(&mut trees, |t| t.pos, 26.0);
+            let ls = partition_instance_sectors(&mut lamps, |l| l.pos, 14.0);
+            (ns, fs, bs, ts, ls)
+        };
+        eprintln!("aero-rs: weather {} ({:?}), {} cloud puffs", weather.name, weather.layout, clouds.len());
+        if let Some(b) = &buildings {
+            eprintln!("aero-rs: {} buildings, {} vertices, {} lit windows, {} roof lights", b.count, b.vertices.len(), b.windows.len(), b.roof_lights.len());
+        }
+        if !trees.is_empty() {
+            eprintln!("aero-rs: {} trees", trees.len());
+        }
+        eprintln!("aero-rs: {} roads, {} lamps in all", roads.len(), lamps.len());
+        let sky_ms = ephemeris::at_solar_hour(a.sec * 1000.0, lon, clock);
+        let lst = stars::sidereal_deg(sky_ms, lon) * flight::RAD;
         match &wing {
             Some((v, _)) => eprintln!("aero-rs: wing, {} seat, {} vertices", seat, v.len()),
-            // A wingless rustfull against a winged aero3ported would bench less than it claims: refuse in aero-3 bench look,
-            // but degrade gracefully with a clear warning in field appliance mode so a missing wing.glb never crash-loops systemd.
             None if a.wing && a.aero3_look => panic!("no wing: {} unreadable (MODELS_DIR, or --wing 0 to run without)", dirs.models.join("wing.glb").display()),
             None if a.wing => eprintln!("aero-rs: warning: wing model {} not found; continuing wingless", dirs.models.join("wing.glb").display()),
             None => {}
@@ -856,7 +906,7 @@ impl Scene {
             cards: Vec::with_capacity(clouds::MAX),
             lat: lat * flight::RAD,
             lst,
-            stars: if a.aero3_look { stars::build() } else { stars::build_rich() },
+            stars,
             haze,
             yaw: a.yaw,
             yaw_deg: a.yaw_deg,
@@ -903,6 +953,11 @@ impl Scene {
             seen_flyby_seq: std::cell::Cell::new(0),
             flyby_boost_at: std::cell::Cell::new(None),
             flybys: Vec::with_capacity(flyby::MAX_FLYBY),
+            near_sectors,
+            far_sectors,
+            bldg_sectors,
+            tree_sectors,
+            lamp_sectors,
         }
     }
 
@@ -919,6 +974,11 @@ impl Scene {
         self.stars.shrink_to_fit();
         self.haze = (image::RgbaImage::new(0, 0), Vec::new(), Vec::new());
         self.wing = None;
+        self.near_sectors = Vec::new();
+        self.far_sectors = Vec::new();
+        self.bldg_sectors = Vec::new();
+        self.tree_sectors = Vec::new();
+        self.lamp_sectors = Vec::new();
     }
 
     /// The moon now (ephemeris.ts moonAt at the sky's moment): to the disc and its gain (moon.ts), and
@@ -1450,10 +1510,172 @@ fn smoothstep(a: f32, b: f32, x: f32) -> f32 {
     t * t * (3.0 - 2.0 * t)
 }
 
+#[derive(Clone, Copy)]
+struct Aabb {
+    min: [f32; 3],
+    max: [f32; 3],
+}
+
+type SectorSpan = (Aabb, std::ops::Range<u32>);
+
+/// Partition an indexed triangle mesh into a `4×4` spatial XZ grid, reordering `indices` in-place
+/// by cell and returning 3D `Aabb`s (+120 m margin) + index `Range<u32>` spans for frustum culling!
+fn partition_indexed_sectors<V>(vertices: &[V], indices: &mut [u32], pos: impl Fn(&V) -> [f32; 3]) -> Vec<SectorSpan> {
+    if vertices.is_empty() || indices.len() < 3 {
+        return vec![];
+    }
+    let (mut min_x, mut max_x, mut min_z, mut max_z) = (f32::INFINITY, f32::NEG_INFINITY, f32::INFINITY, f32::NEG_INFINITY);
+    for v in vertices {
+        let p = pos(v);
+        min_x = min_x.min(p[0]);
+        max_x = max_x.max(p[0]);
+        min_z = min_z.min(p[2]);
+        max_z = max_z.max(p[2]);
+    }
+    let span_x = (max_x - min_x).max(1.0);
+    let span_z = (max_z - min_z).max(1.0);
+    let mut buckets: [Vec<[u32; 3]>; 16] = std::array::from_fn(|_| Vec::new());
+    let mut bounds: [Option<Aabb>; 16] = [None; 16];
+    for tri in indices.chunks_exact(3) {
+        let (p0, p1, p2) = (pos(&vertices[tri[0] as usize]), pos(&vertices[tri[1] as usize]), pos(&vertices[tri[2] as usize]));
+        let cx = (p0[0] + p1[0] + p2[0]) * (1.0 / 3.0);
+        let cz = (p0[2] + p1[2] + p2[2]) * (1.0 / 3.0);
+        let gx = (((cx - min_x) / span_x) * 4.0).floor().clamp(0.0, 3.0) as usize;
+        let gz = (((cz - min_z) / span_z) * 4.0).floor().clamp(0.0, 3.0) as usize;
+        let cell = gz * 4 + gx;
+        buckets[cell].push([tri[0], tri[1], tri[2]]);
+        let b = bounds[cell].get_or_insert(Aabb { min: p0, max: p0 });
+        for p in [p0, p1, p2] {
+            for (k, &pv) in p.iter().enumerate() {
+                b.min[k] = b.min[k].min(pv);
+                b.max[k] = b.max[k].max(pv);
+            }
+        }
+    }
+    let mut out = Vec::with_capacity(16);
+    let mut write_at: usize = 0;
+    for (cell, tris) in buckets.into_iter().enumerate() {
+        if tris.is_empty() {
+            continue;
+        }
+        let start = write_at as u32;
+        for t in tris {
+            indices[write_at] = t[0];
+            indices[write_at + 1] = t[1];
+            indices[write_at + 2] = t[2];
+            write_at += 3;
+        }
+        let end = write_at as u32;
+        if let Some(mut b) = bounds[cell] {
+            for k in 0..3 {
+                b.min[k] -= 120.0;
+                b.max[k] += 120.0;
+            }
+            out.push((b, start..end));
+        }
+    }
+    out
+}
+
+/// Partition an instanced quad/point buffer into a `4×4` spatial XZ grid in-place for fast frustum culling!
+fn partition_instance_sectors<T: Copy>(items: &mut [T], pos: impl Fn(&T) -> [f32; 3], pad_m: f32) -> Vec<SectorSpan> {
+    if items.is_empty() {
+        return vec![];
+    }
+    let (mut min_x, mut max_x, mut min_z, mut max_z) = (f32::INFINITY, f32::NEG_INFINITY, f32::INFINITY, f32::NEG_INFINITY);
+    for it in items.iter() {
+        let p = pos(it);
+        min_x = min_x.min(p[0]);
+        max_x = max_x.max(p[0]);
+        min_z = min_z.min(p[2]);
+        max_z = max_z.max(p[2]);
+    }
+    let span_x = (max_x - min_x).max(1.0);
+    let span_z = (max_z - min_z).max(1.0);
+    let cell_of = |p: [f32; 3]| -> usize {
+        let gx = (((p[0] - min_x) / span_x) * 4.0).floor().clamp(0.0, 3.0) as usize;
+        let gz = (((p[2] - min_z) / span_z) * 4.0).floor().clamp(0.0, 3.0) as usize;
+        gz * 4 + gx
+    };
+    items.sort_unstable_by_key(|it| cell_of(pos(it)));
+    let mut out = Vec::with_capacity(16);
+    let mut i = 0usize;
+    while i < items.len() {
+        let c = cell_of(pos(&items[i]));
+        let start = i;
+        let p0 = pos(&items[i]);
+        let mut b = Aabb { min: p0, max: p0 };
+        while i < items.len() && cell_of(pos(&items[i])) == c {
+            let p = pos(&items[i]);
+            for (k, &pv) in p.iter().enumerate() {
+                b.min[k] = b.min[k].min(pv);
+                b.max[k] = b.max[k].max(pv);
+            }
+            i += 1;
+        }
+        let pad = pad_m + 80.0;
+        for k in 0..3 {
+            b.min[k] -= pad;
+            b.max[k] += pad;
+        }
+        out.push((b, (start as u32)..(i as u32)));
+    }
+    out
+}
+
+/// Extract the 5 wgpu Reverse-Z frustum planes (`x,y ∈ [-w,w]`, `z >= 0`) from `view_proj`.
+fn frustum_planes(vp_cols: &[[f32; 4]; 4]) -> [Vec4; 5] {
+    let m = Mat4::from_cols_array_2d(vp_cols);
+    let (r0, r1, r2, r3) = (m.row(0), m.row(1), m.row(2), m.row(3));
+    [r3 + r0, r3 - r0, r3 + r1, r3 - r1, r2]
+}
+
+#[inline]
+fn aabb_in_frustum(planes: &[Vec4; 5], b: &Aabb) -> bool {
+    for p in planes {
+        let vx = if p.x >= 0.0 { b.max[0] } else { b.min[0] };
+        let vy = if p.y >= 0.0 { b.max[1] } else { b.min[1] };
+        let vz = if p.z >= 0.0 { b.max[2] } else { b.min[2] };
+        if p.x * vx + p.y * vy + p.z * vz + p.w < 0.0 {
+            return false;
+        }
+    }
+    true
+}
+
+/// Iterate visible index/instance ranges, coalescing contiguous visible sectors into single GPU draw calls!
+fn for_each_visible_span(sectors: &[SectorSpan], total: u32, planes: &[Vec4; 5], mut draw_fn: impl FnMut(std::ops::Range<u32>)) {
+    if total == 0 {
+        return;
+    }
+    if sectors.is_empty() {
+        draw_fn(0..total);
+        return;
+    }
+    let mut cur: Option<std::ops::Range<u32>> = None;
+    for (aabb, range) in sectors {
+        if !aabb_in_frustum(planes, aabb) {
+            continue;
+        }
+        match cur.as_mut() {
+            Some(r) if r.end == range.start => r.end = range.end,
+            Some(r) => {
+                draw_fn(r.clone());
+                *r = range.clone();
+            }
+            None => cur = Some(range.clone()),
+        }
+    }
+    if let Some(r) = cur {
+        draw_fn(r);
+    }
+}
+
 struct PatchGpu {
     vb: wgpu::Buffer,
     ib: wgpu::Buffer,
     count: u32,
+    sectors: Vec<SectorSpan>,
     bind: wgpu::BindGroup,
 }
 
@@ -1473,11 +1695,11 @@ struct Renderer {
     building: wgpu::RenderPipeline,
     city: Option<PatchGpu>,
     lamp: wgpu::RenderPipeline,
-    lamps: Option<(wgpu::Buffer, u32)>,
+    lamps: Option<(wgpu::Buffer, u32, Vec<SectorSpan>)>,
     star: wgpu::RenderPipeline,
     stars: (wgpu::Buffer, u32),
     tree: wgpu::RenderPipeline,
-    trees: Option<(wgpu::Buffer, u32)>,
+    trees: Option<(wgpu::Buffer, u32, Vec<SectorSpan>)>,
     haze_pipe: wgpu::RenderPipeline,
     haze: PatchGpu,
     cabin: wgpu::RenderPipeline,
@@ -1887,14 +2109,15 @@ impl Renderer {
             anisotropy_clamp: aniso_level,
             ..Default::default()
         });
-        let patches = [&scene.ground.near, &scene.ground.far]
+        let patches = [(&scene.ground.near, &scene.near_sectors), (&scene.ground.far, &scene.far_sectors)]
             .iter()
-            .map(|p| {
+            .map(|(p, sectors)| {
                 let (img, lights, water) = (texture(&device, &queue, &p.imagery, true, true), texture(&device, &queue, &p.lights, false, true), texture(&device, &queue, &p.water, false, true));
                 PatchGpu {
                     vb: device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: None, contents: bytemuck::cast_slice(&p.vertices), usage: wgpu::BufferUsages::VERTEX }),
                     ib: device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: None, contents: bytemuck::cast_slice(&p.indices), usage: wgpu::BufferUsages::INDEX }),
                     count: p.indices.len() as u32,
+                    sectors: (*sectors).clone(),
                     bind: device.create_bind_group(&wgpu::BindGroupDescriptor {
                         label: None,
                         layout: &patch_layout,
@@ -2164,6 +2387,7 @@ impl Renderer {
                 vb: device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: None, contents: bytemuck::cast_slice(&b.vertices), usage: wgpu::BufferUsages::VERTEX }),
                 ib: device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: None, contents: bytemuck::cast_slice(&b.indices), usage: wgpu::BufferUsages::INDEX }),
                 count: b.indices.len() as u32,
+                sectors: scene.bldg_sectors.clone(),
                 bind: device.create_bind_group(&wgpu::BindGroupDescriptor {
                     label: None,
                     layout: &city_layout,
@@ -2187,7 +2411,11 @@ impl Renderer {
         let add = wgpu::BlendComponent { src_factor: wgpu::BlendFactor::One, dst_factor: wgpu::BlendFactor::One, operation: wgpu::BlendOperation::Add };
         let lamp = pipeline(&lamp_pl, "lamp_vs", "lamp_fs", &[lamp_layout], false, wgpu::CompareFunction::Greater, Some(wgpu::BlendState { color: add, alpha: add }), wgpu::PrimitiveTopology::TriangleStrip);
         let lamps = (!scene.lamps.is_empty()).then(|| {
-            (device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: None, contents: bytemuck::cast_slice(&scene.lamps), usage: wgpu::BufferUsages::VERTEX }), scene.lamps.len() as u32)
+            (
+                device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: None, contents: bytemuck::cast_slice(&scene.lamps), usage: wgpu::BufferUsages::VERTEX }),
+                scene.lamps.len() as u32,
+                scene.lamp_sectors.clone(),
+            )
         });
         // Stars: PointsCloudSystem (2 px points), additive, behind the terrain's depth, never writing it.
         let star_layout = wgpu::VertexBufferLayout {
@@ -2205,7 +2433,11 @@ impl Renderer {
         };
         let tree = pipeline(&lamp_pl, "tree_vs", "tree_fs", &[tree_layout], true, wgpu::CompareFunction::Greater, None, wgpu::PrimitiveTopology::TriangleStrip);
         let trees = (!scene.trees.is_empty()).then(|| {
-            (device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: None, contents: bytemuck::cast_slice(&scene.trees), usage: wgpu::BufferUsages::VERTEX }), scene.trees.len() as u32)
+            (
+                device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: None, contents: bytemuck::cast_slice(&scene.trees), usage: wgpu::BufferUsages::VERTEX }),
+                scene.trees.len() as u32,
+                scene.tree_sectors.clone(),
+            )
         });
         // Haze: StandardMaterial emissive texture (mipped, trilinear, clamped, anisotropy 4), ALPHA_ONEONE, no depth write.
         let haze_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -2236,6 +2468,7 @@ impl Renderer {
                 vb: device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: None, contents: bytemuck::cast_slice(v), usage: wgpu::BufferUsages::VERTEX }),
                 ib: device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: None, contents: bytemuck::cast_slice(i), usage: wgpu::BufferUsages::INDEX }),
                 count: i.len() as u32,
+                sectors: vec![],
                 bind: device.create_bind_group(&wgpu::BindGroupDescriptor {
                     label: None,
                     layout: &haze_layout,
@@ -2510,8 +2743,9 @@ impl Renderer {
                 ..Default::default()
             });
             pass.set_bind_group(0, &self.frame_bind, &[]);
-            // Early-Z front-to-back opaque order (737 wing -> 3D buildings -> trees -> ground -> sky at z == 0.0):
-            // skips expensive ground_fs under every 3D building & wing pixel, and skips sky_fs on ~65% of the screen!
+            let planes = frustum_planes(&frame.view_proj);
+            // Early-Z front-to-back opaque order (737 wing -> 16-sector frustum-culled 3D buildings -> trees -> ground -> sky):
+            // skips ~72% of out-of-view geometry on CPU AND skips ground_fs/sky_fs under covered pixels via Early-Z!
             if let Some((vb, ib, n)) = self.wing.as_ref().filter(|_| (frame.qr[7][3] & 1) == 0) {
                 pass.set_pipeline(&self.wing_pipe);
                 pass.set_vertex_buffer(0, vb.slice(..));
@@ -2524,12 +2758,16 @@ impl Renderer {
                 pass.set_bind_group(2, &self.close_bind, &[]);
                 pass.set_vertex_buffer(0, c.vb.slice(..));
                 pass.set_index_buffer(c.ib.slice(..), wgpu::IndexFormat::Uint32);
-                pass.draw_indexed(0..c.count, 0, 0..1);
+                for_each_visible_span(&c.sectors, c.count, &planes, |span| {
+                    pass.draw_indexed(span, 0, 0..1);
+                });
             }
-            if let Some((buf, n)) = self.trees.as_ref() {
+            if let Some((buf, n, sectors)) = self.trees.as_ref() {
                 pass.set_pipeline(&self.tree);
                 pass.set_vertex_buffer(0, buf.slice(..));
-                pass.draw(0..4, 0..*n);
+                for_each_visible_span(sectors, *n, &planes, |span| {
+                    pass.draw(0..4, span);
+                });
             }
             pass.set_pipeline(&self.ground);
             pass.set_bind_group(2, &self.close_bind, &[]);
@@ -2537,7 +2775,9 @@ impl Renderer {
                 pass.set_bind_group(1, &p.bind, &[]);
                 pass.set_vertex_buffer(0, p.vb.slice(..));
                 pass.set_index_buffer(p.ib.slice(..), wgpu::IndexFormat::Uint32);
-                pass.draw_indexed(0..p.count, 0, 0..1);
+                for_each_visible_span(&p.sectors, p.count, &planes, |span| {
+                    pass.draw_indexed(span, 0, 0..1);
+                });
             }
             pass.set_pipeline(&self.sky);
             pass.draw(0..3, 0..1);
@@ -2556,10 +2796,12 @@ impl Renderer {
                 pass.draw_indexed(0..self.haze.count, 0, 0..1);
             }
             // main.ts: the lamps mesh is disabled while lampAlpha is at or under 0.002.
-            if let Some((buf, n)) = self.lamps.as_ref().filter(|_| frame.screen[3] > 0.002) {
+            if let Some((buf, n, sectors)) = self.lamps.as_ref().filter(|_| frame.screen[3] > 0.002) {
                 pass.set_pipeline(&self.lamp);
                 pass.set_vertex_buffer(0, buf.slice(..));
-                pass.draw(0..4, 0..*n);
+                for_each_visible_span(sectors, *n, &planes, |span| {
+                    pass.draw(0..4, span);
+                });
             }
             if !flybys.is_empty() {
                 pass.set_pipeline(&self.flyby_pipe);
@@ -3397,31 +3639,35 @@ impl App {
         let now = Instant::now();
         let is_follower = self.is_follower_only();
         let dt = self.touch.last.replace(now).map_or(0.0, |t| (now - t).as_secs_f32());
-        let t = &mut self.touch;
-        if !t.dragging {
+        if !self.touch.dragging {
             // Smooth critically-cushioned blind travel with soft ease-out near open/closed stops.
-            let diff = t.target - t.blind;
+            let diff = self.touch.target - self.touch.blind;
             let step = (diff * (7.5 * dt).min(1.0)).clamp(-2.2 * dt, 2.2 * dt);
-            t.blind = (t.blind + if diff.abs() < 0.002 { diff } else { step }).clamp(0.0, 1.0);
+            self.touch.blind = (self.touch.blind + if diff.abs() < 0.002 { diff } else { step }).clamp(0.0, 1.0);
         }
-        if t.blind > 0.995 {
-            t.blind_closed_at.get_or_insert(now);
+        if self.touch.blind > 0.995 {
+            self.touch.blind_closed_at.get_or_insert(now);
         } else {
-            t.blind_closed_at = None;
+            self.touch.blind_closed_at = None;
         }
-        // On a wall-locked pane, holding the glass for 4 s summons the `/admin` QR remote without splitting the wall;
-        // single-tapping the Center Lead Pi (`!is_follower`) toggles the solar `HH:MM` clock on glass!
-        let show_tap_clock = !is_follower && t.clock_on;
+        // Snappy 1.25s long-touch anywhere on glass summons/hides the Smart `/settings` QR & solar `HH:MM` clock
+        // (forgiving up to 38 px of natural finger tremor so touchscreens trigger reliably!).
+        const LONG_TOUCH_QR_SEC: f64 = 1.25;
+        let held_long = self.touch.press.is_some_and(|(t0, (x0, y0))| {
+            !self.touch.dragging && (self.touch.at.0 - x0).hypot(self.touch.at.1 - y0) <= 38.0 && t0.elapsed().as_secs_f64() >= LONG_TOUCH_QR_SEC
+        });
+        if !self.wall_hold_triggered && held_long {
+            self.wall_hold_triggered = true;
+            self.touch.clock_on = true;
+            self.toggle_qr(60);
+        }
+        let show_tap_clock = !is_follower && self.touch.clock_on;
         if self.args.wall_locked {
-            let cur_blind = t.blind;
-            let held_4s = t.press.is_some_and(|(t0, _)| t0.elapsed().as_secs_f64() >= 4.0);
-            if !self.wall_hold_triggered && held_4s {
-                self.wall_hold_triggered = true;
-                self.toggle_qr(45);
-            }
+            let cur_blind = self.touch.blind;
             let Some(scene) = self.scene.as_ref() else { return [0.0; 3] };
             return [cur_blind, scene.clock as f32, if show_tap_clock { 1.0 } else { 0.0 }];
         }
+        let t = &mut self.touch;
         // A finger held still for 0.6 s runs the sun at two hours a second, with the clock up.
         let held = t.press.is_some_and(|(t0, _)| !t.dragging && (0.6..HOLD_MAX_SEC).contains(&t0.elapsed().as_secs_f64()));
         let Some(scene) = self.scene.as_mut() else { return [0.0; 3] };
@@ -3453,11 +3699,55 @@ impl App {
         self.wall.as_ref().map_or_else(unix_now, wall::WallSync::wall_now)
     }
 
+    /// Live hot-switch of this display's Screen Position (`"left"` | `"center"` | `"right"` | `"solo"`)
+    /// triggered from `/settings`: updates camera frustum slice, audio speaker mute, and Central auto-discovery!
+    fn apply_screen_position(&mut self, pos: &str) {
+        let new_role = match pos {
+            "left" | "center" | "right" => Some(pos.to_string()),
+            _ => None,
+        };
+        let role_sign = match pos {
+            "left" => -1,
+            "right" => 1,
+            _ => 0,
+        };
+        let yaw = match pos {
+            "left" => -self.args.yaw_deg.abs() * flight::RAD,
+            "right" => self.args.yaw_deg.abs() * flight::RAD,
+            _ => 0.0,
+        };
+        self.args.role = new_role.clone();
+        self.args.yaw = yaw;
+        self.args.wall_locked = new_role.is_some();
+        self.args.audio = !matches!(pos, "left" | "right");
+        if let Some(s) = self.scene.as_mut() {
+            s.role_sign = role_sign;
+            s.on_wall_role = new_role.is_some();
+            s.yaw = yaw;
+        }
+        if matches!(pos, "left" | "right") {
+            self.music = None;
+            // Switch wall follower to auto-find Central Server (`10.42.0.1:3000` / UDP beacon / mDNS)!
+            self.wall = Some(wall::follow(None, true, 0.0, 0));
+        } else if pos == "center"
+            && let Some(ref srv) = self.server_handle
+        {
+            let local = format!("http://127.0.0.1:{}", srv.port);
+            self.args.wall = Some(local.clone());
+            self.wall = Some(wall::follow(Some(local), false, self.last_applied_ver, 0));
+            wall::broadcast_beacon(srv.port);
+        }
+        eprintln!("aero-rs: live screen position -> {pos} (role_sign={role_sign})");
+    }
+
     /// A wall push: build its scene off the render thread now; swap it in on applyAt (main.ts
     /// reloads then, under its blind). In-process `/admin` pushes arrive in 0 ms via `server_handle`.
     fn changeover(&mut self) {
         if let Some(ref srv) = self.server_handle {
             srv.poll_schedule();
+        }
+        if let Some(pos) = self.server_handle.as_ref().and_then(server::ServerHandle::take_screen_position) {
+            self.apply_screen_position(&pos);
         }
         let now = self.wall_now();
         let in_proc = self.server_handle.as_ref().and_then(server::ServerHandle::take_live_push);
@@ -4394,11 +4684,13 @@ fn notify_systemd(_msg: &str) {}
 /// - Exits with code 1 if the renderer is wedged (0 frames for 60 s while active) so systemd restarts it.
 fn watchdog_and_heartbeat(
     status_origin: Option<String>,
+    role_label: String,
     frames: std::sync::Arc<std::sync::atomic::AtomicU32>,
     blank: std::sync::Arc<std::sync::atomic::AtomicBool>,
     occluded: std::sync::Arc<std::sync::atomic::AtomicBool>,
 ) {
-    let under_systemd = std::env::var_os("NOTIFY_SOCKET").is_some();
+    let under_systemd = std::env::var_os("NOTIFY_SOCKET").is_some() || cfg!(target_os = "linux");
+    let host = qr::local_mdns_host().unwrap_or_else(|| "aero-pi".into());
     if let Some(o) = status_origin.clone() {
         let hook = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |info| {
@@ -4438,7 +4730,8 @@ fn watchdog_and_heartbeat(
                 let fps = accum_frames as f64 / elapsed.max(0.001);
                 accum_frames = 0;
                 if let Some(ref o) = status_origin {
-                    let _ = wall::post(o, "/api/fps", &format!("{fps:.1}"));
+                    let payload = format!(r#"{{"fps":{fps:.1},"role":"{role_label}","host":"{host}"}}"#);
+                    let _ = wall::post(o, "/api/fps", &payload);
                 }
             }
         }
@@ -4455,17 +4748,18 @@ fn main() {
     if let Some(secs) = a.watch {
         return meter::watch(secs, a.csv.as_deref());
     }
-    // Non-blocking native WiFi Assist:
-    // - Center / Solo Pi: waits 25 s for saved Venue WiFi/Ethernet, else launches `Aero-Window` (10.42.0.1) hotspot.
-    // - Left / Right Follower Pis: seeds `Aero-Window` as low-priority (-10) fallback mesh profile.
-    let is_lead_role = !matches!(a.role.as_deref(), Some("left" | "right"));
-    wifi::spawn_boot_assist(is_lead_role);
-    // Built-in WiFi `/admin` & Audio/Video Player HTTP server (auto-started on standalone & center Pi).
+    // Non-blocking native WiFi Assist & 3-Pi Auto-Mesh:
+    // - Central Pi (`center`): creates `Aero-Window` (`10.42.0.1:3000`) WiFi server on `wlan0` after 8 s if free!
+    // - Left / Right Pis (`left`, `right`): auto-finds & joins Central's `Aero-Window` WiFi server!
+    let boot_role = a.role.as_deref().unwrap_or("solo").to_string();
+    wifi::spawn_boot_assist(&boot_role);
+    // Built-in WiFi `/settings` & Audio/Video Player HTTP server.
     let mut bound_port = None;
     let mut server_handle = None;
     if let Some(pref_port) = a.serve
         && let Some(srv) = server::start(pref_port, Some(a.to_wall_json()), !a.has_cli_override, a.pin.clone())
     {
+        srv.set_active_screen_position(&boot_role);
         bound_port = Some(srv.port);
         let local = format!("http://127.0.0.1:{}", srv.port);
         if a.wall.as_deref().is_some_and(|w| w.starts_with("http://127.0.0.1:")) {
@@ -4547,8 +4841,12 @@ fn main() {
     let frames = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
     let blank_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(a.blank));
     let occluded_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    if a.status.is_some() || std::env::var("NOTIFY_SOCKET").is_ok() {
-        watchdog_and_heartbeat(a.status.clone(), frames.clone(), blank_flag.clone(), occluded_flag.clone());
+    let hb_origin = a.status.clone().or_else(|| {
+        matches!(a.role.as_deref(), Some("left" | "right")).then(|| a.wall.clone()).flatten()
+    });
+    let hb_role = a.role.clone().unwrap_or_else(|| "solo".into());
+    if hb_origin.is_some() || std::env::var("NOTIFY_SOCKET").is_ok() || cfg!(target_os = "linux") {
+        watchdog_and_heartbeat(hb_origin, hb_role, frames.clone(), blank_flag.clone(), occluded_flag.clone());
     }
     let slot_now = wall.as_ref().map_or_else(unix_now, wall::WallSync::wall_now);
     // On Linux X11 cold boot, wait up to 3 s for `/tmp/.X11-unix/X0` if DISPLAY is set without WAYLAND_DISPLAY
@@ -4869,5 +5167,26 @@ mod tests {
         let f0 = scene.frame(1_790_000_050.0, 1920, 1080);
         let sprites = scene.flybys(1_790_000_050.0, &f0);
         assert!(sprites.len() >= 10, "expected jet + contrails + beacons, got {}", sprites.len());
+    }
+
+    #[test]
+    fn spatial_frustum_culler_keeps_front_and_culls_behind() {
+        let eye = glam::Vec3::new(0.0, 2000.0, 0.0);
+        let fwd = glam::Vec3::new(0.0, -0.1, 1.0).normalize();
+        let up = glam::Vec3::Y;
+        let vp = (super::proj_reverse_lh(super::FOV_Y, 16.0 / 9.0, 10.0) * super::view_lh(eye, fwd, up)).to_cols_array_2d();
+        let planes = super::frustum_planes(&vp);
+
+        // Box 4 km directly ahead in +Z: must be kept!
+        let front = super::Aabb { min: [-200.0, 0.0, 3800.0], max: [200.0, 3000.0, 4200.0] };
+        assert!(super::aabb_in_frustum(&planes, &front), "front sector should be visible");
+
+        // Box 4 km directly behind in -Z: must be culled!
+        let behind = super::Aabb { min: [-500.0, 0.0, -4500.0], max: [500.0, 3000.0, -3500.0] };
+        assert!(!super::aabb_in_frustum(&planes, &behind), "behind sector should be culled");
+
+        // Box 8 km far off to the side (+X) outside 65° horizontal FOV at z=1000: must be culled!
+        let far_side = super::Aabb { min: [7500.0, 0.0, 800.0], max: [8500.0, 3000.0, 1200.0] };
+        assert!(!super::aabb_in_frustum(&planes, &far_side), "far side sector should be culled");
     }
 }

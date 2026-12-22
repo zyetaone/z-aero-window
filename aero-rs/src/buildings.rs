@@ -78,25 +78,28 @@ pub fn build(features: &[Footprint], project: impl Fn(f64, f64) -> (f64, f64), g
 /// - Adds a sleek recessed rooftop architectural penthouse / setback crown + summit aviation beacons on
 ///   major skyscrapers (`h >= 68 m`) so US downtown towers have realistic multi-tier silhouettes!
 pub fn build_detailed(features: &[Footprint], project: impl Fn(f64, f64) -> (f64, f64), ground_at: impl Fn(f64, f64) -> f64) -> Buildings {
-    // On Raspberry Pi 5 (`linux` + `aarch64`) in scenic mode, prioritize the 10,500 most prominent
-    // buildings (100% of skyscrapers, mid-rises, and orbit-core blocks) so V3D's tile binner isn't
-    // flooded with 38,000 sub-pixel 3 m distant suburban sheds (`--look aero3` uses `build()` uncapped).
-    const PI_MAX_DETAILED: usize = 10_500;
-    if cfg!(all(target_os = "linux", target_arch = "aarch64")) && features.len() > PI_MAX_DETAILED {
-        let mut ranked: Vec<(usize, f64)> = features
-            .iter()
-            .enumerate()
-            .map(|(idx, (coords, h))| {
-                let (px, pz) = coords.first().map_or((0.0, 0.0), |c| project(c[0], c[1]));
-                let dist = px.hypot(pz);
-                // Keep every tall/mid-rise building anywhere + dense low-rise fabric near the flight track.
-                let score = *h * 22.0 - dist * 0.012;
-                (idx, score)
-            })
-            .collect();
-        ranked.select_nth_unstable_by(PI_MAX_DETAILED, |a, b| b.1.total_cmp(&a.1));
-        ranked.truncate(PI_MAX_DETAILED);
-        // Preserve original GeoJSON order so seeded RNG shading/windows remain stable.
+    // Drop unreachable distant out-of-corridor buildings (> 22 km from city origin unless skyscraper >= 65 m)
+    // directly before mesh extrusion so out-of-view geometry never consumes RAM or VRAM!
+    // On Raspberry Pi 5 (`linux` + `aarch64`), further rank and cap to the 10,500 most prominent buildings.
+    let max_keep = if cfg!(all(target_os = "linux", target_arch = "aarch64")) { 10_500 } else { 36_000 };
+    let mut ranked: Vec<(usize, f64)> = features
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, (coords, h))| {
+            let (px, pz) = coords.first().map_or((0.0, 0.0), |c| project(c[0], c[1]));
+            let dist = px.hypot(pz);
+            if dist > 22_000.0 && *h < 65.0 {
+                return None;
+            }
+            let score = *h * 22.0 - dist * 0.012;
+            Some((idx, score))
+        })
+        .collect();
+    if ranked.len() > max_keep {
+        ranked.select_nth_unstable_by(max_keep, |a, b| b.1.total_cmp(&a.1));
+        ranked.truncate(max_keep);
+    }
+    if ranked.len() < features.len() {
         ranked.sort_unstable_by_key(|&(idx, _)| idx);
         let trimmed: Vec<Footprint> = ranked.into_iter().map(|(idx, _)| features[idx].clone()).collect();
         return build_inner(&trimmed, project, ground_at, true);
