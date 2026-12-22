@@ -1676,27 +1676,35 @@ impl App {
     }
 
     fn release(&mut self) {
-        let Some((t0, (_, y0))) = self.touch.press.take() else { return };
-        if self.args.wall_locked {
+        let Some((t0, (x0, y0))) = self.touch.press.take() else { return };
+        let (dx, dy, dt) = (self.touch.at.0 - x0, self.touch.at.1 - y0, t0.elapsed().as_secs_f64());
+        // Triple-click / triple-tap toggles the `/admin` QR code on ALL panes (standalone and wall-locked).
+        if !self.touch.dragging && dx.hypot(dy) <= 16.0 && dt < 0.4 {
+            let now = Instant::now();
+            self.touch.taps.retain(|t| now.duration_since(*t).as_secs_f64() <= TRIPLE_TAP_WINDOW_SEC);
+            self.touch.taps.push(now);
+            if self.touch.taps.len() >= 3 {
+                self.touch.taps.clear();
+                self.toggle_qr(45);
+                self.touch.dragging = false;
+                return;
+            }
+            if !self.args.wall_locked {
+                self.touch.clock_on = !self.touch.clock_on;
+            }
+            self.touch.dragging = false;
             return;
         }
-        let (dy, dt) = (self.touch.at.1 - y0, t0.elapsed().as_secs_f64());
+        if self.args.wall_locked {
+            self.touch.dragging = false;
+            return;
+        }
         if self.touch.dragging {
             // cabin.ts BLIND_DEPART_PX: past 120 px down the finger has voted for a new city.
             if dy > 120.0 && self.touch.departed.is_none_or(|t| t.elapsed().as_secs_f64() > DEPART_COOLDOWN_SEC) {
                 self.depart_next();
             } else {
                 self.touch.target = 0.0;
-            }
-        } else if dt < 0.4 {
-            let now = Instant::now();
-            self.touch.taps.retain(|t| now.duration_since(*t).as_secs_f64() <= TRIPLE_TAP_WINDOW_SEC);
-            self.touch.taps.push(now);
-            if self.touch.taps.len() >= 3 {
-                self.touch.clock_on = true;
-                self.reset_live();
-            } else {
-                self.touch.clock_on = !self.touch.clock_on;
             }
         }
         self.touch.dragging = false;
@@ -2286,7 +2294,7 @@ fn main() {
     } else {
         format!("http://{lan_ip}:3000/admin")
     };
-    eprintln!("aero-rs: scan QR on glass (press Q or hold 4s) -> {admin_url}");
+    eprintln!("aero-rs: triple-click/tap (or press Q) for QR remote -> {admin_url}");
     let qr_bits = qr::encode_uniform(&admin_url, true);
     // Show QR for 12s on standalone launch so a phone can scan immediately; press Q anytime to toggle.
     let qr_until = (!a.wall_locked && qr_bits.is_some()).then(|| Instant::now() + std::time::Duration::from_secs(12));
