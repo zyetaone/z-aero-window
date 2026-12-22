@@ -218,6 +218,24 @@ impl ServerHandle {
         Some(next_v)
     }
 
+    /// Broadcast a coordinated wall push from the Center Lead Pi (`SCENE_APPLY_SEC` lead for city/weather changes,
+    /// `LIVE_APPLY_SEC` for live grade/filter changes) so Center, Left, and Right Pis transition in lockstep!
+    pub fn broadcast_push(&self, body_json: &str) -> Option<u64> {
+        let mut g = self.state.lock().ok()?;
+        let next_v = g.version + 1;
+        let probe = stamp_push(body_json, next_v, unix_sec())?;
+        let lead = if requires_scene_reload(&g.wall_json, &probe) { SCENE_APPLY_SEC } else { LIVE_APPLY_SEC };
+        let apply_at = (unix_sec() + lead).ceil();
+        let stamped = stamp_push(body_json, next_v, apply_at)?;
+        g.version = next_v;
+        g.wall_json = stamped.clone();
+        g.live_push = crate::wall::parse(&stamped);
+        let path = g.config_path.clone();
+        drop(g);
+        save_persisted_config(&path, &stamped);
+        Some(next_v)
+    }
+
     /// Pop the latest `/admin` or schedule push directly in-process so the host renderer applies it on the very next frame.
     pub fn take_live_push(&self) -> Option<crate::wall::Wall> {
         self.state.lock().ok()?.live_push.take()
@@ -678,7 +696,7 @@ pub fn default_wall_json(version: u64) -> String {
         "yawDeg": null,
         "seatSpread": null,
         "gains": { "street": null, "building": null, "far": null, "haze": null, "glow": null, "volume": null, "ambience": null },
-        "look": { "filter": "natural", "exposure": 1.0, "contrast": 1.0, "saturation": 1.0, "warmth": 0.0, "clarity": 1.0, "vignette": 1.0, "underClouds": "auto", "cloudFloor": 3800, "cloudDensity": 1.0 },
+        "look": { "filter": "natural", "exposure": 1.0, "contrast": 1.0, "saturation": 1.0, "warmth": 0.0, "clarity": 1.0, "vignette": 1.0, "underClouds": "auto", "cloudFloor": 3300, "cloudDensity": 1.0 },
         "autoRandomMin": null,
         "media": { "audio": [], "video": null },
         "mode": null
@@ -1138,7 +1156,20 @@ fn handle(mut s: TcpStream, state: &Arc<Mutex<State>>) {
             }
         }
         ("GET", "/api/wall") => {
-            let json = state.lock().map(|g| g.wall_json.clone()).unwrap_or_else(|_| "{}".into());
+            let json = state
+                .lock()
+                .map(|g| {
+                    if let Some((ref next_p, _)) = g.prepared_next
+                        && let Ok(mut v) = serde_json::from_str::<Value>(&g.wall_json)
+                        && let Some(obj) = v.as_object_mut()
+                    {
+                        obj.insert("preparedNext".into(), json!(next_p));
+                        serde_json::to_string(&v).unwrap_or_else(|_| g.wall_json.clone())
+                    } else {
+                        g.wall_json.clone()
+                    }
+                })
+                .unwrap_or_else(|_| "{}".into());
             respond(&mut s, "200 OK", "application/json", json.as_bytes());
         }
         ("POST", "/api/wall") => {
@@ -1550,6 +1581,11 @@ fn handle(mut s: TcpStream, state: &Arc<Mutex<State>>) {
         }
         ("POST", "/api/fps") => {
             if let (Ok(fps), Ok(mut g)) = (body_str.trim().parse::<f64>(), state.lock()) {
+                if !g.panes.contains_key(&peer_ip) && g.panes.len() >= 16
+                    && let Some(oldest_key) = g.panes.iter().min_by_key(|(_, v)| v.last_seen).map(|(k, _)| k.clone())
+                {
+                    g.panes.remove(&oldest_key);
+                }
                 let entry = g.panes.entry(peer_ip).or_default();
                 entry.fps = fps;
                 entry.last_seen = now_u;
@@ -1558,6 +1594,11 @@ fn handle(mut s: TcpStream, state: &Arc<Mutex<State>>) {
         }
         ("POST", "/api/error") => {
             if let Ok(mut g) = state.lock() {
+                if !g.panes.contains_key(&peer_ip) && g.panes.len() >= 16
+                    && let Some(oldest_key) = g.panes.iter().min_by_key(|(_, v)| v.last_seen).map(|(k, _)| k.clone())
+                {
+                    g.panes.remove(&oldest_key);
+                }
                 let entry = g.panes.entry(peer_ip).or_default();
                 entry.last_error = Some(body_str.trim().chars().take(180).collect());
                 entry.last_seen = now_u;
@@ -1721,25 +1762,32 @@ const ADMIN_HTML: &str = r##"<!doctype html>
 <!-- TAB 1: CABIN & FLIGHT -->
 <div class="tab-pane active" id="tab-flight">
   <section>
-    <h2>Window Blind &amp; Quick Cabin Controls <span class="hint" id="prep-note">Smooth live glide</span></h2>
+    <h2>Window Blind, Departure &amp; Experience Randomisation <span class="hint" id="prep-note">Smooth live glide</span></h2>
     <div class="chips" style="margin-bottom:9px">
-      <button class="blind-btn" onclick="setBlind(false)" id="blind-up">⬆ Blind Up (Open Shade)</button>
-      <button class="blind-btn" onclick="setBlind(true)" id="blind-down">⬇ Blind Down (Close Shade)</button>
-      <button class="blind-btn" onclick="flyNextCity()" id="btn-next-city">⏭ Fly Next City</button>
+      <button class="blind-btn primary" onclick="blindDownNewPlace()" id="btn-next-city">⬇ Blind Down → New Place</button>
       <button class="blind-btn primary" onclick="randomiseExperience()">🎲 Randomise Experience</button>
+      <button class="blind-btn" onclick="setBlind(false)" id="blind-up">⬆ Blind Up (Open)</button>
+      <button class="blind-btn" onclick="setBlind(true)" id="blind-down">🔒 Park Shade Closed</button>
     </div>
     <div class="chips" style="margin-bottom:9px">
-      <button onclick="setDisplaySurface(null)" id="mode-fly">✈ Cabin Window (Bezel)</button>
-      <button onclick="setDisplaySurface('projection')" id="mode-proj">📽 Projection Surface (Borderless)</button>
-      <button onclick="setMode('standby')" id="mode-standby">🌙 Standby Blackout</button>
+      <span style="font-size:12px;color:var(--sub);align-self:center;margin-right:4px">Randomise Scope:</span>
+      <button onclick="toggleRandOpt('time')" id="ro-time" class="active">✓ Time of Day</button>
+      <button onclick="toggleRandOpt('weather')" id="ro-weather" class="active">✓ Weather</button>
+      <button onclick="toggleRandOpt('alt')" id="ro-alt" class="active">✓ Alt &amp; Cloud Sea</button>
+      <button onclick="toggleRandOpt('filter')" id="ro-filter" class="active">✓ Optical Filter</button>
     </div>
-    <div class="chips">
-      <span style="font-size:12px;color:var(--sub);align-self:center;margin-right:4px">Auto-Randomise:</span>
+    <div class="chips" style="margin-bottom:9px">
+      <span style="font-size:12px;color:var(--sub);align-self:center;margin-right:4px">Auto-Randomise Timer:</span>
       <button onclick="setAutoRandom(null)" id="ar-off">Off</button>
-      <button onclick="setAutoRandom(3)" id="ar-3">Every 3m</button>
+      <button onclick="setAutoRandom(2)" id="ar-2">Every 2m</button>
       <button onclick="setAutoRandom(5)" id="ar-5">Every 5m</button>
       <button onclick="setAutoRandom(10)" id="ar-10">Every 10m</button>
       <button onclick="setAutoRandom(20)" id="ar-20">Every 20m</button>
+    </div>
+    <div class="chips">
+      <button onclick="setDisplaySurface(null)" id="mode-fly">✈ Cabin Window (Bezel)</button>
+      <button onclick="setDisplaySurface('projection')" id="mode-proj">📽 Projection Surface (Borderless)</button>
+      <button onclick="setMode('standby')" id="mode-standby">🌙 Standby Blackout</button>
     </div>
   </section>
 
@@ -1767,7 +1815,7 @@ const ADMIN_HTML: &str = r##"<!doctype html>
         <button onclick="setUnderClouds('on')" id="uc-on">Always Below</button>
         <button onclick="setUnderClouds('off')" id="uc-off">Off</button>
       </div>
-      <div class="row"><label>Cloud Deck Alt</label><input type="range" id="lk-floor" min="2000" max="7500" step="100" value="3800" oninput="onLookSlide()"><span id="lk-floor-v">3.8 km</span></div>
+      <div class="row"><label>Cloud Deck Alt</label><input type="range" id="lk-floor" min="2000" max="7500" step="100" value="3300" oninput="onLookSlide()"><span id="lk-floor-v">3.3 km</span></div>
       <div class="row"><label>Cloud Density</label><input type="range" id="lk-cden" min="0.0" max="1.8" step="0.05" value="1.0" oninput="onLookSlide()"><span id="lk-cden-v">100%</span></div>
     </div>
     <div class="chips">
@@ -2228,7 +2276,7 @@ function hydrateFromWall(w) {
     clarity: lk.clarity ?? 1.0,
     vignette: lk.vignette ?? 1.0,
     underClouds: lk.underClouds ?? w.underClouds ?? "auto",
-    cloudFloor: lk.cloudFloor ?? w.cloudFloor ?? 3800,
+    cloudFloor: lk.cloudFloor ?? w.cloudFloor ?? 3300,
     cloudDensity: lk.cloudDensity ?? w.cloudDensity ?? 1.0
   };
   state.autoRandomMin = (w.autoRandomMin === null || w.autoRandomMin === undefined || w.autoRandomMin <= 0) ? null : w.autoRandomMin;
@@ -2301,7 +2349,7 @@ function renderUI() {
   setL("warm", lk.warmth ?? 0.0, v => (v > 0.005 ? "+" : "") + v.toFixed(2));
   setL("clar", lk.clarity ?? 1.0, v => v.toFixed(2) + "×");
   setL("vig", lk.vignette ?? 1.0, v => Math.round(v * 100) + "%");
-  setL("floor", lk.cloudFloor ?? 3800, v => (v / 1000).toFixed(1) + " km");
+  setL("floor", lk.cloudFloor ?? 3300, v => (v / 1000).toFixed(1) + " km");
   setL("cden", lk.cloudDensity ?? 1.0, v => Math.round(v * 100) + "%");
   const uc = lk.underClouds || "auto";
   document.getElementById("uc-auto").className = uc === "auto" ? "active" : "";
@@ -2309,7 +2357,7 @@ function renderUI() {
   document.getElementById("uc-off").className = uc === "off" ? "active" : "";
   const arm = state.autoRandomMin;
   document.getElementById("ar-off").className = !arm ? "active" : "";
-  document.getElementById("ar-3").className = arm === 3 ? "active" : "";
+  document.getElementById("ar-2").className = arm === 2 ? "active" : "";
   document.getElementById("ar-5").className = arm === 5 ? "active" : "";
   document.getElementById("ar-10").className = arm === 10 ? "active" : "";
   document.getElementById("ar-20").className = arm === 20 ? "active" : "";
@@ -2434,6 +2482,25 @@ function setDisplaySurface(surf) {
   state.mode = surf;
   push(surf === "projection" ? "📽 Projection Surface active" : "✈ Cabin Window bezel active");
 }
+function blindDownNewPlace() {
+  flyNextCity();
+}
+const randOpts = Object.assign({ time: true, weather: true, alt: true, filter: true }, (() => {
+  try { return JSON.parse(localStorage.getItem("aero_rand_opts") || "{}"); } catch { return {}; }
+})());
+function syncRandOptUI() {
+  [["time","ro-time","Time of Day"],["weather","ro-weather","Weather"],["alt","ro-alt","Alt & Cloud Sea"],["filter","ro-filter","Optical Filter"]].forEach(([k,id,lbl]) => {
+    const el = document.getElementById(id);
+    if (!el) return;
+    el.classList.toggle("active", !!randOpts[k]);
+    el.textContent = (randOpts[k] ? "✓ " : "+ ") + lbl;
+  });
+}
+function toggleRandOpt(k) {
+  randOpts[k] = !randOpts[k];
+  try { localStorage.setItem("aero_rand_opts", JSON.stringify(randOpts)); } catch {}
+  syncRandOptUI();
+}
 function flyNextCity() {
   state.media.video = null;
   if (state.mode === "blind" || state.mode === "standby") state.mode = lastSurfaceMode;
@@ -2449,7 +2516,7 @@ function flyNextCity() {
   state.alt = null;
   const label = (PLACES.find(p => p[0] === next) || [next, next])[1];
   const tag = (preparedNext && preparedNext.ready && preparedNext.place === next) ? " (⚡ Instant Ready)" : "";
-  push("🛫 Departing for " + label + tag);
+  push("⬇ Blind down → Departing for " + label + tag);
 }
 function setFlyby(mode) {
   state.flyby = mode;
@@ -2465,26 +2532,41 @@ function triggerFlyby() {
 function randomiseExperience() {
   state.media.video = null;
   if (state.mode === "blind" || state.mode === "standby") state.mode = lastSurfaceMode;
-  const others = CITY_ROTATION.filter(c => c !== state.place);
-  const place = others[Math.floor(Math.random() * others.length)] || "dubai";
-  const wList = ["fair", "scattered", "clear", "towering", "cirrus", "hazy", "overcast", "storm"];
-  const weather = wList[Math.floor(Math.random() * wList.length)];
-  const buckets = [[6.1, 7.2], [8.8, 11.4], [13.5, 16.4], [16.9, 18.1], [18.6, 19.6], [21.2, 23.5]];
-  const b = buckets[Math.floor(Math.random() * buckets.length)];
-  const clock = Math.round((b[0] + Math.random() * (b[1] - b[0])) * 20) / 20;
-  const high = Math.random() < 0.5 || place === "himalayas";
-  const alt = place === "himalayas"
-    ? 5200 + Math.round(Math.random() * 24) * 100
-    : (high ? 4500 + Math.round(Math.random() * 31) * 100 : 2100 + Math.round(Math.random() * 10) * 100);
-  const fList = ["natural", "polarized", "cinema", "vivid", "film", "cool"];
-  const filter = fList[Math.floor(Math.random() * fList.length)];
+  let place;
+  if (!randOpts.weather && preparedNext && preparedNext.place && preparedNext.place !== state.place) {
+    place = preparedNext.place;
+  } else {
+    const others = CITY_ROTATION.filter(c => c !== state.place);
+    place = others[Math.floor(Math.random() * others.length)] || "dubai";
+  }
   state.place = place;
-  state.weather = weather;
-  state.clock = clock;
-  state.alt = alt;
-  state.look = Object.assign({}, state.look, { filter, underClouds: "auto" });
+  if (randOpts.weather) {
+    const wList = ["fair", "scattered", "clear", "towering", "cirrus", "hazy", "overcast", "storm"];
+    state.weather = wList[Math.floor(Math.random() * wList.length)];
+  }
+  if (randOpts.time) {
+    const buckets = [[6.1, 7.2], [8.8, 11.4], [13.5, 16.3], [16.9, 18.1], [18.6, 19.6], [21.2, 23.5]];
+    const b = buckets[Math.floor(Math.random() * buckets.length)];
+    state.clock = Math.round((b[0] + Math.random() * (b[1] - b[0])) * 20) / 20;
+  }
+  if (randOpts.alt) {
+    const high = Math.random() < 0.52 || place === "himalayas";
+    state.alt = place === "himalayas"
+      ? 5200 + Math.round(Math.random() * 24) * 100
+      : (high ? 4300 + Math.round(Math.random() * 32) * 100 : 2100 + Math.round(Math.random() * 10) * 100);
+    state.look = Object.assign({}, state.look, { underClouds: "auto" });
+  }
+  if (randOpts.filter) {
+    const fList = ["natural", "polarized", "cinema", "vivid", "film", "cool"];
+    const filter = fList[Math.floor(Math.random() * fList.length)];
+    state.look = Object.assign({}, state.look, { filter });
+  }
   const pLabel = (PLACES.find(p => p[0] === place) || [place, place])[1];
-  push(`🎲 ${pLabel} · ${weather} · ${fmtClock(clock)} · ${(alt/1000).toFixed(1)} km`);
+  const parts = [pLabel];
+  if (state.weather) parts.push(state.weather);
+  if (state.clock !== null && state.clock !== undefined) parts.push(fmtClock(state.clock));
+  if (state.alt) parts.push((state.alt/1000).toFixed(1) + " km");
+  push("🎲 " + parts.join(" · "));
 }
 function setAutoRandom(mins) {
   state.autoRandomMin = mins;
@@ -2516,7 +2598,7 @@ function onLookSlide() {
   window._lkt = setTimeout(() => push("Updated look & clouds"), 110);
 }
 function resetLook() {
-  state.look = { filter:"natural", exposure:1.0, contrast:1.0, saturation:1.0, warmth:0.0, clarity:1.0, vignette:1.0, underClouds:"auto", cloudFloor:3800, cloudDensity:1.0 };
+  state.look = { filter:"natural", exposure:1.0, contrast:1.0, saturation:1.0, warmth:0.0, clarity:1.0, vignette:1.0, underClouds:"auto", cloudFloor:3300, cloudDensity:1.0 };
   push("↺ Reset look & cloud settings");
 }
 function setAudio(ref) { state.media.video = null; state.media.audio = ref ? [ref] : []; push(ref ? "Playing audio stream" : "Cabin synth active"); }
@@ -2881,6 +2963,7 @@ async function poll() {
 }
 
 (async () => {
+  syncRandOptUI();
   renderUI();
   await poll();
   await checkInitialAuth();

@@ -20,6 +20,7 @@ set -euo pipefail
 
 cd "$(dirname "$0")/.."
 BUILD_ONLY=0
+SYNC_DATA=0
 TARGET=""
 ROLE="solo"
 CUSTOM_ARGS=""
@@ -29,6 +30,7 @@ HARDEN=0
 while [[ $# -gt 0 ]]; do
 	case "$1" in
 		--build-only) BUILD_ONLY=1; shift ;;
+		--sync-data) SYNC_DATA=1; shift ;;
 		--harden) HARDEN=1; shift ;;
 		--role) ROLE="$2"; shift 2 ;;
 		--args) CUSTOM_ARGS="$2"; shift 2 ;;
@@ -49,7 +51,7 @@ done
 
 case "$ROLE" in
 	solo)   DEFAULT_ARGS="--place hyderabad --clock live" ;;
-	center) DEFAULT_ARGS="--role center --serve 3000" ;;
+	center) DEFAULT_ARGS="--role center --serve 3000 --beacon" ;;
 	left)   DEFAULT_ARGS="--role left --wall auto --audio 0"; UPDATE_URL="${UPDATE_URL:-http://aero-center.local:3000/api/firmware/manifest.json}" ;;
 	right)  DEFAULT_ARGS="--role right --wall auto --audio 0"; UPDATE_URL="${UPDATE_URL:-http://aero-center.local:3000/api/firmware/manifest.json}" ;;
 	*) echo "invalid --role '$ROLE' (expected solo|left|center|right)" >&2; exit 1 ;;
@@ -100,6 +102,27 @@ PI_USER="${TARGET%%@*}"
 
 echo "==> Copying bundle to $TARGET:~/aero-rs-deploy/ (role=${ROLE}) ..."
 rsync -a --partial dist/ "$TARGET:aero-rs-deploy/"
+
+if [[ "$SYNC_DATA" -eq 1 ]]; then
+	DATA_ROOT=""
+	for cand in ".." "../../z-aero-window"; do
+		if [[ -d "$cand/data/tiles/sentinel2" && -d "$cand/aero-3/data/buildings" ]]; then
+			DATA_ROOT="$cand"
+			break
+		fi
+	done
+	if [[ -z "$DATA_ROOT" ]]; then
+		echo "error: could not locate 9-city offline data pack (../data or ../../z-aero-window/data)" >&2
+		exit 1
+	fi
+	echo "==> Syncing 9-city offline tiles, 40k buildings & 737 wing model from $DATA_ROOT to $TARGET:/opt/aero-window/ ..."
+	ssh "$TARGET" "sudo mkdir -p /opt/aero-window/data/tiles /opt/aero-window/aero-2/data/tiles /opt/aero-window/aero-2/static /opt/aero-window/aero-3/data && sudo chown -R ${PI_USER}:${PI_USER} /opt/aero-window"
+	rsync -a --info=progress2 "$DATA_ROOT/data/tiles/sentinel2" "$TARGET:/opt/aero-window/data/tiles/"
+	rsync -a --info=progress2 "$DATA_ROOT/data/roads" "$TARGET:/opt/aero-window/data/"
+	rsync -a --info=progress2 "$DATA_ROOT/aero-2/data/tiles/terrarium" "$DATA_ROOT/aero-2/data/tiles/viirs" "$TARGET:/opt/aero-window/aero-2/data/tiles/"
+	rsync -a --info=progress2 "$DATA_ROOT/aero-2/static/models" "$TARGET:/opt/aero-window/aero-2/static/"
+	rsync -a --info=progress2 "$DATA_ROOT/aero-3/data/buildings" "$TARGET:/opt/aero-window/aero-3/data/"
+fi
 
 echo "==> Installing systemd kiosk + OTA/USB updater on $TARGET ..."
 ssh -t "$TARGET" bash -s -- "$PI_USER" "$AERO_ARGS" "$UPDATE_URL" "$REV" "$HARDEN" <<'EOF'

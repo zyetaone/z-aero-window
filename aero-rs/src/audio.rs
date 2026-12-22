@@ -50,42 +50,106 @@ fn unregister_child_pid(pid: u32) {
     }
 }
 
-/// Immediately terminate all tracked audio/video subprocesses (safe to call on shutdown or panic).
-pub fn kill_all_children() {
+fn kill_pid_and_group(pid: u32) {
     #[cfg(unix)]
-    {
+    if pid > 1 {
         unsafe extern "C" {
             fn kill(pid: i32, sig: i32) -> i32;
         }
         const SIGKILL: i32 = 9;
-        for slot in &TRACKED_PIDS {
-            let pid = slot.swap(0, Ordering::SeqCst);
-            if pid > 1 {
-                unsafe {
-                    kill(pid as i32, SIGKILL);
-                }
-            }
+        let p = pid as i32;
+        unsafe {
+            // Negative PID kills the child's entire process group (e.g. wrapper + mpv/ffplay/ffmpeg).
+            let _ = kill(-p, SIGKILL);
+            let _ = kill(p, SIGKILL);
         }
     }
 }
 
-/// Install POSIX `SIGINT`/`SIGTERM`/`SIGHUP` handlers so closing the terminal or sending
-/// Ctrl+C never leaves an orphaned `ffplay`/`mpv`/`ffmpeg` process playing in the background.
+/// Immediately terminate all tracked audio/video subprocesses (safe to call on shutdown, `atexit`, or signal).
+pub fn kill_all_children() {
+    for slot in &TRACKED_PIDS {
+        let pid = slot.swap(0, Ordering::SeqCst);
+        if pid > 1 {
+            kill_pid_and_group(pid);
+        }
+    }
+}
+
+/// Configure a child `Command` in its own process group and bind its lifetime to this `aero-rs` process
+/// (via Linux `PR_SET_PDEATHSIG` or macOS parent-PID watchdog when `needs_parent_watchdog` is true).
+fn spawn_supervised(mut cmd: Command, needs_parent_watchdog: bool) -> std::io::Result<Child> {
+    #[cfg(target_os = "macos")]
+    if needs_parent_watchdog {
+        let ppid = std::process::id().to_string();
+        let prog = cmd.get_program().to_os_string();
+        let args: Vec<std::ffi::OsString> = cmd.get_args().map(std::ffi::OsStr::to_os_string).collect();
+        let mut wrapped = Command::new("/bin/sh");
+        wrapped.args([
+            "-c",
+            "ppid=$1; shift; \"$@\" & c=$!; while kill -0 \"$ppid\" 2>/dev/null && kill -0 \"$c\" 2>/dev/null; do sleep 0.5; done; kill -9 \"$c\" 2>/dev/null; wait \"$c\" 2>/dev/null",
+            "sh",
+            &ppid,
+        ]);
+        wrapped.arg(prog).args(args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+        cmd = wrapped;
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = needs_parent_watchdog;
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+        #[cfg(target_os = "linux")]
+        {
+            let expected_ppid = std::process::id() as i32;
+            unsafe {
+                cmd.pre_exec(move || {
+                    unsafe extern "C" {
+                        fn prctl(option: i32, arg2: usize, arg3: usize, arg4: usize, arg5: usize) -> i32;
+                        fn getppid() -> i32;
+                        fn _exit(code: i32) -> !;
+                    }
+                    const PR_SET_PDEATHSIG: i32 = 1;
+                    const SIGKILL: usize = 9;
+                    let _ = prctl(PR_SET_PDEATHSIG, SIGKILL, 0, 0, 0);
+                    if getppid() != expected_ppid {
+                        _exit(1);
+                    }
+                    Ok(())
+                });
+            }
+        }
+    }
+    let child = cmd.spawn()?;
+    register_child_pid(child.id());
+    Ok(child)
+}
+
+/// Install C `atexit` + POSIX `SIGINT`/`SIGTERM`/`SIGHUP` handlers so closing the window, pressing
+/// macOS `⌘Q` (`[NSApplication terminate:]` -> `exit(0)`), or killing the terminal NEVER leaves an
+/// orphaned `ffplay`/`mpv`/`ffmpeg` process playing sound in the background.
 pub fn install_signal_handlers() {
     #[cfg(unix)]
     {
         unsafe extern "C" {
             fn signal(sig: i32, handler: extern "C" fn(i32)) -> usize;
+            fn atexit(cb: extern "C" fn()) -> i32;
             fn _exit(code: i32) -> !;
         }
         extern "C" fn on_terminate(sig: i32) {
             kill_all_children();
             unsafe { _exit(128 + sig) };
         }
+        extern "C" fn on_exit_cleanup() {
+            kill_all_children();
+        }
         const SIGHUP: i32 = 1;
         const SIGINT: i32 = 2;
         const SIGTERM: i32 = 15;
         unsafe {
+            let _ = atexit(on_exit_cleanup);
             signal(SIGHUP, on_terminate);
             signal(SIGINT, on_terminate);
             signal(SIGTERM, on_terminate);
@@ -527,6 +591,7 @@ impl Drop for Sound {
             && let Some(mut c) = guard.take()
         {
             let pid = c.id();
+            kill_pid_and_group(pid);
             let _ = c.kill();
             let _ = c.wait();
             unregister_child_pid(pid);
@@ -554,8 +619,7 @@ fn spawn_raw_pcm_sink() -> Option<Child> {
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-        if let Ok(child) = c.spawn() {
-            register_child_pid(child.id());
+        if let Ok(child) = spawn_supervised(c, false) {
             return Some(child);
         }
     }
@@ -582,8 +646,7 @@ fn spawn_raw_pcm_sink() -> Option<Child> {
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-        if let Ok(child) = c.spawn() {
-            register_child_pid(child.id());
+        if let Ok(child) = spawn_supervised(c, false) {
             return Some(child);
         }
     }
@@ -593,8 +656,7 @@ fn spawn_raw_pcm_sink() -> Option<Child> {
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
-        if let Ok(child) = c.spawn() {
-            register_child_pid(child.id());
+        if let Ok(child) = spawn_supervised(c, false) {
             return Some(child);
         }
     }
@@ -695,12 +757,12 @@ pub fn start_music(origin: Option<&str>, tracks: &[String], volume: f64) -> Opti
             if stop.load(Ordering::SeqCst) {
                 return;
             }
-            let Ok(mut c) = player.command(&playable, volume, forever).spawn() else { return };
+            let Ok(mut c) = spawn_supervised(player.command(&playable, volume, forever), true) else { return };
             let pid = c.id();
-            register_child_pid(pid);
             {
                 let mut guard = child.lock().unwrap();
                 if stop.load(Ordering::SeqCst) {
+                    kill_pid_and_group(pid);
                     let _ = c.kill();
                     let _ = c.wait();
                     unregister_child_pid(pid);
@@ -713,6 +775,7 @@ pub fn start_music(origin: Option<&str>, tracks: &[String], volume: f64) -> Opti
                 if stop.load(Ordering::SeqCst) {
                     if let Some(mut c) = child.lock().unwrap().take() {
                         let p = c.id();
+                        kill_pid_and_group(p);
                         let _ = c.kill();
                         let _ = c.wait();
                         unregister_child_pid(p);
@@ -753,6 +816,7 @@ impl Drop for VideoStream {
             && let Some(mut c) = guard.take()
         {
             let pid = c.id();
+            kill_pid_and_group(pid);
             let _ = c.kill();
             let _ = c.wait();
             unregister_child_pid(pid);
@@ -804,13 +868,13 @@ impl VideoStream {
                 .stdout(Stdio::piped())
                 .stderr(Stdio::null());
 
-                let Ok(mut child) = cmd.spawn() else {
+                let Ok(mut child) = spawn_supervised(cmd, false) else {
                     std::thread::sleep(std::time::Duration::from_secs(1));
                     continue;
                 };
                 let pid = child.id();
-                register_child_pid(pid);
                 let Some(mut stdout) = child.stdout.take() else {
+                    kill_pid_and_group(pid);
                     let _ = child.kill();
                     let _ = child.wait();
                     unregister_child_pid(pid);
@@ -819,6 +883,7 @@ impl VideoStream {
                 {
                     let mut guard = bg_dec.lock().unwrap();
                     if bg_stop.load(Ordering::SeqCst) {
+                        kill_pid_and_group(pid);
                         let _ = child.kill();
                         let _ = child.wait();
                         unregister_child_pid(pid);
@@ -853,6 +918,7 @@ impl VideoStream {
                 }
                 if let Some(mut c) = bg_dec.lock().unwrap().take() {
                     let p = c.id();
+                    kill_pid_and_group(p);
                     let _ = c.kill();
                     let _ = c.wait();
                     unregister_child_pid(p);

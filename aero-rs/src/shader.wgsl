@@ -40,13 +40,21 @@ fn sky(dir: vec3<f32>) -> vec3<f32> {
     let up = clamp(dir.y, -1.0, 1.0);
     let t = pow(1.0 - max(up, 0.0), 5.0);
     var day = mix(vec3(0.16, 0.32, 0.72), vec3(0.62, 0.74, 0.9), t);
-    // Past aero-3: Polarized Glass (filter 1) and High-Altitude Cool (filter 5) deepen zenith sky naturally.
+    // Past aero-3: optical filters subtly sculpt atmospheric sky scatter too.
     if f.look.w > 0.5 {
         let fid = i32(round(f.fx.x));
         if fid == 1 {
-            day = mix(day, vec3(0.08, 0.24, 0.68), (1.0 - t) * 0.42);
+            // Polarized: deeper cobalt upper sky & crisper horizon gradient.
+            day = mix(day, vec3(0.06, 0.21, 0.66), (1.0 - t) * 0.50);
+        } else if fid == 2 {
+            // Golden Cinema: rich teal-cyan upper sky contrasting warm golden horizon.
+            day = mix(day, vec3(0.09, 0.30, 0.64), (1.0 - t) * 0.34);
+        } else if fid == 3 {
+            // Crisp Vivid: lively azure travel sky.
+            day = mix(day, vec3(0.10, 0.29, 0.78), (1.0 - t) * 0.35);
         } else if fid == 5 {
-            day = mix(day, vec3(0.11, 0.29, 0.74), (1.0 - t) * 0.28);
+            // Moonlit Cool: stratospheric sapphire clarity.
+            day = mix(day, vec3(0.09, 0.26, 0.74), (1.0 - t) * 0.36);
         }
     }
     // Past aero-3: an overcast or storm day's sky is a grey lid, darker overhead, the sun lost in it.
@@ -118,18 +126,105 @@ const DISTRICT_WASH: f32 = 0.10;
 const CONTRAST: f32 = 0.35;
 const COLOUR: f32 = 0.12;
 
-// The sun's colour on a lit surface: white high, natural warm afternoon, rich amber only near horizon.
+// The sun's colour on a lit surface: clean neutral-white daylight through mid-afternoon,
+// warming gently only in late afternoon (sun.y < 0.28) and glowing rich amber near the horizon (< 0.12).
 fn sun_color(sun: vec3<f32>) -> vec3<f32> {
     let sy = max(sun.y, 0.0);
     if f.look.w < 0.5 {
         return mix(vec3(1.0, 0.96, 0.9), vec3(1.0, 0.55, 0.3), pow(1.0 - sy, 4.0));
     }
-    // Separate natural mid/late-afternoon daylight (sun.y ~0.18..0.55) from true golden hour (< 0.16)
-    // so 15:00-17:30 ground keeps crisp, natural daylight tones instead of turning muddy orange too early.
-    let afternoon = smoothstep(0.58, 0.16, sy);
-    let golden = pow(1.0 - sy, 6.0);
-    let mid = mix(vec3(1.0, 0.975, 0.935), vec3(1.0, 0.92, 0.80), afternoon * 0.65);
-    return mix(mid, vec3(1.0, 0.60, 0.32), golden);
+    let late_aft = smoothstep(0.30, 0.10, sy);
+    let golden = pow(1.0 - sy, 7.0);
+    let mid = mix(vec3(1.0, 0.985, 0.96), vec3(1.0, 0.93, 0.83), late_aft * 0.62);
+    return mix(mid, vec3(1.0, 0.58, 0.30), golden);
+}
+
+// Shared optical filter & custom operator colour-grade stage (applied consistently across sky,
+// ground, 3D buildings, wing, and clouds in both daylight and starry night!).
+fn apply_optical_grade(lin_in: vec3<f32>, day: f32) -> vec3<f32> {
+    let fid = i32(round(f.fx.x));
+    var f_contrast = 1.0;
+    var f_sat = 1.0;
+    var f_warm = 0.0;
+    var lift = 0.0;
+    if fid == 1 {
+        // Polarized Cabin Glass: anti-glare micro-contrast, deep cobalt/ocean saturation, crisp cool-neutral whites.
+        f_contrast = 1.24;
+        f_sat = 1.20;
+        f_warm = -0.07;
+    } else if fid == 2 {
+        // Golden Cinema: anamorphic teal-shadow / warm-amber highlight split-tone with deep contrast.
+        f_contrast = 1.18;
+        f_sat = 1.14;
+        f_warm = 0.24;
+    } else if fid == 3 {
+        // Crisp Vivid: punchy travel-photography vibrancy with luminous foliage & turquoise water.
+        f_contrast = 1.14;
+        f_sat = 1.34;
+        f_warm = 0.04;
+    } else if fid == 4 {
+        // Kodak Portra Film: analog lifted shadows, soft highlight shoulder, nostalgic warm tones.
+        f_contrast = 0.88;
+        f_sat = 0.94;
+        f_warm = 0.17;
+        lift = 0.016;
+    } else if fid == 5 {
+        // Moonlit Cool: stratospheric sapphire-silver clarity by day and crisp lunar blue at night.
+        f_contrast = 1.12;
+        f_sat = 1.05;
+        f_warm = -0.26;
+    } else if fid == 6 {
+        // Noir B&W: dramatic silver-halide panchromatic monochrome (works day AND night!).
+        f_contrast = 1.34;
+        f_sat = 0.03;
+        f_warm = -0.04;
+        lift = 0.004;
+    } else if fid == 7 {
+        // Lounge Ambient: restful low-contrast warm evening architectural ambience.
+        f_contrast = 0.84;
+        f_sat = 0.88;
+        f_warm = 0.16;
+        lift = 0.014;
+    }
+
+    let user_c = clamp(f.grade.y, 0.0, 2.0);
+    let user_s = clamp(f.grade.z, 0.0, 2.0);
+    let c_knob = user_c * f_contrast;
+    let s_knob = user_s * f_sat;
+    let w_knob = clamp(f.grade.w + f_warm, -1.0, 1.0);
+
+    // At night with `Natural` filter and neutral 1.0 sliders, preserve pure dark night black floor;
+    // whenever an optical filter or custom slider is active, apply full-strength contrast & saturation at night too!
+    let custom_active = select(1.0, max(day, clamp(abs(user_c - 1.0) * 3.0 + abs(user_s - 1.0) * 3.0, 0.0, 1.0)), fid == 0);
+    let d = sqrt(max(lin_in, vec3(0.0)));
+    let c_mix = clamp(CONTRAST * (day + (1.0 - day) * custom_active * 0.82) * c_knob, 0.0, 0.92);
+    let g = mix(d, d * d * (3.0 - 2.0 * d), c_mix);
+    var lin = g * g + vec3(lift * (0.35 + 0.65 * day));
+
+    // Luminance-preserving cabin glass white-balance / warmth tint.
+    let wb = vec3(1.0 + 0.17 * w_knob, 1.0 + 0.03 * w_knob, 1.0 - 0.17 * w_knob);
+    let wb_norm = wb / max(dot(wb, vec3(0.2126, 0.7152, 0.0722)), 0.001);
+    lin *= wb_norm;
+
+    // Filmic split-toning per curated filter (active day & night).
+    let luma = dot(lin, vec3(0.2126, 0.7152, 0.0722));
+    if fid == 2 {
+        let split = mix(vec3(0.88, 0.97, 1.10), vec3(1.09, 1.01, 0.90), smoothstep(0.06, 0.62, luma));
+        lin *= mix(vec3(1.0), split, 0.68);
+    } else if fid == 4 {
+        let split = mix(vec3(0.97, 0.96, 1.04), vec3(1.05, 1.01, 0.94), smoothstep(0.08, 0.68, luma));
+        lin *= mix(vec3(1.0), split, 0.58);
+    } else if fid == 5 {
+        let split = mix(vec3(0.92, 0.97, 1.08), vec3(0.96, 1.01, 1.06), smoothstep(0.05, 0.65, luma));
+        lin *= mix(vec3(1.0), split, 0.55);
+    } else if fid == 6 {
+        // Subtle silver-selenium monochrome print tone.
+        lin *= vec3(0.98, 1.0, 1.03);
+    }
+
+    let base_sat = mix(1.0, 1.0 + COLOUR, day);
+    let sat_amount = base_sat * s_knob;
+    return max(mix(vec3(dot(lin, vec3(0.2126, 0.7152, 0.0722))), lin, sat_amount), vec3(0.0));
 }
 
 fn tone(c: vec3<f32>) -> vec3<f32> {
@@ -137,81 +232,10 @@ fn tone(c: vec3<f32>) -> vec3<f32> {
     let exposed = max(c * f.look.x * exp_gain, vec3(0.0));
     let t_exp = 1.0 - exp(-exposed);
     if f.look.w == 0.0 { return t_exp; }
-    // Blend exponential curve with a gentle ACES-like filmic shoulder by day so sunlit clouds & bright roofs
-    // roll off smoothly with natural colour instead of desaturating/flattening out.
     let day = 1.0 - f.sun.w;
     let ac = clamp((exposed * (2.51 * exposed + 0.03)) / (exposed * (2.43 * exposed + 0.59) + 0.14), vec3(0.0), vec3(1.0));
-    let t = mix(t_exp, ac, 0.35 * day);
-
-    let fid = i32(round(f.fx.x));
-    var f_contrast = 1.0;
-    var f_sat = 1.0;
-    var f_warm = 0.0;
-    var lift = 0.0;
-    if fid == 1 {
-        // Polarized Cabin Glass: punchier clarity, slightly cooler crisp whites, rich saturation.
-        f_contrast = 1.18;
-        f_sat = 1.16;
-        f_warm = -0.08;
-    } else if fid == 2 {
-        // Golden Cinema: warm highlights, deep filmic contrast, rich atmospheric colour.
-        f_contrast = 1.14;
-        f_sat = 1.12;
-        f_warm = 0.24;
-    } else if fid == 3 {
-        // Crisp Vivid: bright sunny travel-window look with lively greens & turquoise water.
-        f_contrast = 1.10;
-        f_sat = 1.28;
-        f_warm = 0.05;
-    } else if fid == 4 {
-        // Soft Kodak Film: gently lifted shadows, warm creamy highlights, nostalgic tones.
-        f_contrast = 0.88;
-        f_sat = 0.92;
-        f_warm = 0.16;
-        lift = 0.018;
-    } else if fid == 5 {
-        // High-Altitude Cool / Moonlit: crisp stratospheric blue-white clarity.
-        f_contrast = 1.08;
-        f_sat = 1.04;
-        f_warm = -0.22;
-    } else if fid == 6 {
-        // Noir Monochrome: dramatic silver-halide B&W cabin view.
-        f_contrast = 1.32;
-        f_sat = 0.06;
-        f_warm = -0.04;
-    } else if fid == 7 {
-        // Ambient Soft Lounge: calm, gentle low-contrast evening warmth.
-        f_contrast = 0.85;
-        f_sat = 0.90;
-        f_warm = 0.14;
-        lift = 0.015;
-    }
-
-    let c_knob = clamp(f.grade.y, 0.0, 2.0) * f_contrast;
-    let s_knob = clamp(f.grade.z, 0.0, 2.0) * f_sat;
-    let w_knob = clamp(f.grade.w + f_warm, -1.0, 1.0);
-
-    let d = sqrt(max(t, vec3(0.0)));
-    let g = mix(d, d * d * (3.0 - 2.0 * d), clamp(CONTRAST * c_knob, 0.0, 0.92) * day);
-    var lin = g * g + vec3(lift * day);
-
-    // Luminance-preserving warmth / cabin glass white balance.
-    let wb = vec3(1.0 + 0.16 * w_knob, 1.0 + 0.03 * w_knob, 1.0 - 0.16 * w_knob);
-    let wb_norm = wb / max(dot(wb, vec3(0.2126, 0.7152, 0.0722)), 0.001);
-    lin *= mix(vec3(1.0), wb_norm, 0.75 * day + 0.25);
-
-    // Subtle filmic split-tone for Golden Cinema (filter 2) & Soft Film (filter 4).
-    let luma = dot(lin, vec3(0.2126, 0.7152, 0.0722));
-    if fid == 2 {
-        let split = mix(vec3(0.93, 0.98, 1.06), vec3(1.06, 1.01, 0.93), smoothstep(0.12, 0.65, luma));
-        lin *= mix(vec3(1.0), split, 0.55 * day);
-    } else if fid == 4 {
-        let split = mix(vec3(0.98, 0.97, 1.03), vec3(1.04, 1.01, 0.95), smoothstep(0.10, 0.70, luma));
-        lin *= mix(vec3(1.0), split, 0.50 * day);
-    }
-
-    let sat_amount = mix(1.0, (1.0 + COLOUR) * s_knob, day);
-    return max(mix(vec3(dot(lin, vec3(0.2126, 0.7152, 0.0722))), lin, sat_amount), vec3(0.0));
+    let t = mix(t_exp, ac, 0.38 * day);
+    return apply_optical_grade(t, day);
 }
 
 // Sky: one triangle over the screen, a ray per pixel from the inverse camera.
@@ -347,11 +371,11 @@ fn ground_fs(in: GroundOut) -> @location(0) vec4<f32> {
     let road = night_px.a;
     var wet = textureSample(water, samp, in.uv).b;
     if f.look.w > 0.5 {
-        // Keep open sea (`wet > 0.9`) 100% uniform while refining only the 1-texel shoreline band with 9m `albedo`.
+        // Keep open & shallow coastal sea smooth across bilinear texels while sharpening only the immediate beach line inside `ck`.
         let luma = dot(albedo, vec3(0.299, 0.587, 0.114));
-        let hi_wet = smoothstep(-0.03, 0.02, albedo.b - albedo.r * 0.88) * (1.0 - smoothstep(0.16, 0.38, luma));
-        let edge_wet = smoothstep(0.20, 0.76, wet * (0.45 + 0.75 * hi_wet));
-        wet = mix(edge_wet, 1.0, smoothstep(0.82, 0.97, wet));
+        let hi_wet = smoothstep(-0.04, 0.03, max(albedo.b, albedo.g * 0.94) - albedo.r * 0.88) * (1.0 - smoothstep(0.20, 0.42, luma));
+        let sharp_shore = smoothstep(0.28, 0.72, wet * (0.62 + 0.55 * hi_wet));
+        wet = mix(smoothstep(0.24, 0.78, wet), sharp_shore, ck * 0.65);
     }
     let n = normalize(in.normal);
     let to_eye = f.eye.xyz - in.world;
@@ -362,27 +386,26 @@ fn ground_fs(in: GroundOut) -> @location(0) vec4<f32> {
     let sun_col = sun_color(sun);
     var c: vec3<f32>;
     if f.look.w > 0.5 {
-        // Natural afternoon & daylight ground colour:
-        // Sentinel-2 satellite albedos read slightly dark and muted at oblique afternoon sun angles.
-        // Apply gentle foliage/earth colour restoration, soft wrapped afternoon diffuse lighting
-        // (so 14:00-17:30 terrain stays luminous & three-dimensional), and sky-hemisphere bounce fill.
+        // True-to-life afternoon & daylight Earth surface calibration:
+        // Sentinel-2 satellite albedos have slightly compressed micro-contrast and muted greens/waters.
+        // Restore natural chlorophyll greens, clean neutral urban stone/concrete, deep marine coastal water,
+        // and clean sky-hemisphere shadow fill without adding an artificial yellow/olive afternoon cast.
         let sy = max(sun.y, 0.0);
-        let afternoon_boost = smoothstep(0.03, 0.16, sy) * smoothstep(0.75, 0.24, sy);
+        let aft = smoothstep(0.04, 0.18, sy) * smoothstep(0.76, 0.22, sy);
         let alb_luma = dot(albedo, vec3(0.2126, 0.7152, 0.0722));
-        // Subtle natural foliage & coastal richness so parks, hills and bays stay vivid instead of olive-grey.
-        let green_mask = smoothstep(0.0, 0.06, albedo.g - max(albedo.r, albedo.b) * 0.92);
-        var nat_albedo = mix(vec3(alb_luma), albedo, 1.14 + 0.08 * afternoon_boost);
-        nat_albedo = mix(nat_albedo, nat_albedo * vec3(0.96, 1.08, 0.93), green_mask * 0.65);
-        // Gentle sunlit midtone lift in afternoon so low-angle sun doesn't crush ground into mud.
-        nat_albedo = max(nat_albedo, vec3(0.0)) * (1.0 + 0.16 * afternoon_boost);
+        let green_mask = smoothstep(0.002, 0.055, albedo.g - max(albedo.r * 0.93, albedo.b * 0.95)) * (1.0 - wet);
+        var nat_albedo = mix(vec3(alb_luma), albedo, 1.18 + 0.06 * aft);
+        // Natural emerald-olive foliage clarity on parks, hills, and tree canopies (continuous, no coarse water-mask step!):
+        nat_albedo = mix(nat_albedo, nat_albedo * vec3(0.91, 1.11, 0.90), green_mask * 0.72);
+        // Subtle midtone micro-contrast & afternoon grazing-angle exposure compensation:
+        nat_albedo = max(nat_albedo, vec3(0.0)) * (1.05 + 0.18 * aft);
 
-        let wrap_ndl = ndl * 0.84 + max((dot(n, sun) + 0.30) / 1.30, 0.0) * 0.24 * smoothstep(0.02, 0.22, sy);
-        let sky_hemi = mix(vec3(0.36, 0.46, 0.62), vec3(0.42, 0.44, 0.52), afternoon_boost * 0.65);
-        let ground_bounce = vec3(0.28, 0.25, 0.21) * (0.28 + 0.32 * afternoon_boost);
-        let amb = (sky_hemi * 0.52 + ground_bounce * 0.24) * mix(0.78, 1.05, f.air.x);
-        // Keep direct sunlight slightly cleaner on land so vegetation/concrete don't go monochromatic orange.
-        let land_sun = mix(sun_col, vec3(1.0, 0.95, 0.87), 0.25 * afternoon_boost);
-        c = nat_albedo * (wrap_ndl * land_sun * (1.58 + 0.22 * afternoon_boost) * f.air.x + amb) * (1.0 - night);
+        let wrap_ndl = ndl * 0.86 + max((dot(n, sun) + 0.26) / 1.26, 0.0) * 0.22 * smoothstep(0.03, 0.24, sy);
+        let sky_hemi = mix(vec3(0.32, 0.45, 0.65), vec3(0.36, 0.47, 0.63), aft);
+        let ground_bounce = vec3(0.23, 0.23, 0.22) * (0.20 + 0.22 * aft);
+        let amb = (sky_hemi * 0.50 + ground_bounce * 0.20) * mix(0.78, 1.04, f.air.x);
+        let land_sun = mix(sun_col, vec3(1.0, 0.98, 0.94), 0.35 * aft);
+        c = nat_albedo * (wrap_ndl * land_sun * (1.62 + 0.22 * aft) * f.air.x + amb) * (1.0 - night);
     } else {
         // weather.ts sun: an overcast day's sunlight is 0.6 of a clear one's, and its shade greyer.
         c = albedo * (ndl * sun_col * 1.5 * f.air.x + vec3(0.32, 0.38, 0.48) * 0.5 * mix(0.8, 1.0, f.air.x)) * (1.0 - night);
@@ -444,12 +467,16 @@ fn ground_fs(in: GroundOut) -> @location(0) vec4<f32> {
     // The brighter city (look.w 1) keeps a little of it: night is the lamps, not a dusk-lit ground.
     c += albedo * vec3(0.05, 0.06, 0.09) * f.up.w * night * mix(1.0, 0.08, f.look.w);
 
-    let clarity = select(1.0, clamp(f.fx.y, 0.35, 2.0), f.look.w > 0.5);
-    let fog_scale = f.look.y * mix(1.0, 1.95 * clarity, f.look.w);
+    let fid_g = i32(round(f.fx.x));
+    let pol_boost = select(1.0, 1.28, f.look.w > 0.5 && fid_g == 1);
+    let clarity = select(1.0, clamp(f.fx.y, 0.35, 2.0) * pol_boost, f.look.w > 0.5);
+    let fog_scale = f.look.y * mix(1.0, 2.15 * clarity, f.look.w);
     let fog = 1.0 - exp(-dist / fog_scale);
-    // Keep foreground (< 18 km) crisp & naturally coloured while blending the far horizon smoothly into sky scatter.
-    let near_clear = select(1.0, mix(0.62, 1.0, smoothstep(6000.0, 32000.0, dist)), f.look.w > 0.5);
-    let fog_col = select(sky(-v), mix(sky(-v), sun_color(sun) * vec3(0.76, 0.78, 0.84), 0.14 * (1.0 - night) * smoothstep(0.05, 0.45, max(sun.y, 0.0))), f.look.w > 0.5);
+    // Keep near & mid ground (< 22 km) crisp and naturally coloured (avoiding milky horizon scatter over nearby terrain),
+    // then transition smoothly into true Rayleigh aerial perspective toward the distant horizon!
+    let near_clear = select(1.0, mix(0.22, 1.0, smoothstep(9000.0, 44000.0, dist)), f.look.w > 0.5);
+    let ray_horizon = normalize(vec3(-v.x, max(-v.y, 0.055), -v.z));
+    let fog_col = select(sky(-v), mix(sky(ray_horizon), sky(-v), smoothstep(26000.0, 72000.0, dist)), f.look.w > 0.5);
     c = mix(c, fog_col, fog * 0.88 * near_clear);
     return vec4(tone(c), 1.0);
 }
@@ -484,9 +511,13 @@ fn cloud_fs(in: CloudOut) -> @location(0) vec4<f32> {
     // Babylon's sprite colours are display values; the surface is sRGB, so take them to linear.
     var c = pow(in.color.rgb * t.rgb, vec3(2.2));
     // A lit crown over a shaded, bluer base, where the puff is thick (its alpha).
-    let body = mix(vec3(0.72, 0.76, 0.86), vec3(1.12), smoothstep(0.15, 0.85, in.up));
+    let body = mix(vec3(0.72, 0.76, 0.86), vec3(1.14), smoothstep(0.14, 0.84, in.up));
     c *= mix(vec3(1.0), body, t.a * f.look.w);
     c = mix(c, in.air.rgb, in.air.a);
+    if f.look.w > 0.5 {
+        let exp_gain = clamp(f.grade.x, 0.45, 2.0);
+        c = apply_optical_grade(clamp(c * exp_gain, vec3(0.0), vec3(1.0)), 1.0 - f.sun.w);
+    }
     return vec4(c, in.color.a * t.a);
 }
 
@@ -566,8 +597,12 @@ fn building_fs(in: BuildingOut) -> @location(0) vec4<f32> {
     // Moonlight, the ground's share (up.w): aero-3's moon is one light on every mesh. The brighter
     // city (look.w 1) keeps unlit ground and walls darker, as aero-1's dark void.
     c += albedo * vec3(0.05, 0.06, 0.09) * f.up.w * night * mix(1.0, 0.35, f.look.w);
-    let fog = 1.0 - exp(-dist / f.look.y);
-    c = mix(c, sky(-to_eye / dist), fog * 0.9);
+    let b_pol = select(1.0, 1.25, f.look.w > 0.5 && i32(round(f.fx.x)) == 1);
+    let b_clar = select(1.0, clamp(f.fx.y, 0.35, 2.0) * b_pol, f.look.w > 0.5);
+    let fog = 1.0 - exp(-dist / (f.look.y * mix(1.0, 1.75 * b_clar, f.look.w)));
+    let b_near = select(1.0, mix(0.35, 1.0, smoothstep(7000.0, 32000.0, dist)), f.look.w > 0.5);
+    let b_ray = select(-to_eye / dist, normalize(vec3(-to_eye.x, max(-to_eye.y, dist * 0.045), -to_eye.z)), f.look.w > 0.5);
+    c = mix(c, sky(b_ray), fog * 0.9 * b_near);
     return vec4(tone(c), 1.0);
 }
 
@@ -631,12 +666,16 @@ fn tree_fs(in: TreeOut) -> @location(0) vec4<f32> {
     // Fog toward the horizon.
     let v = normalize(in.world - f.eye.xyz);
     let dist = length(in.world - f.eye.xyz);
-    let clarity = select(1.0, clamp(f.fx.y, 0.35, 2.0), f.look.w > 0.5);
-    let fog_scale = f.look.y * mix(1.0, 1.95 * clarity, f.look.w);
+    let fid_g = i32(round(f.fx.x));
+    let pol_boost = select(1.0, 1.28, f.look.w > 0.5 && fid_g == 1);
+    let clarity = select(1.0, clamp(f.fx.y, 0.35, 2.0) * pol_boost, f.look.w > 0.5);
+    let fog_scale = f.look.y * mix(1.0, 2.15 * clarity, f.look.w);
     let fog = 1.0 - exp(-dist / fog_scale);
-    // Keep foreground (< 18 km) crisp & naturally coloured while blending the far horizon smoothly into sky scatter.
-    let near_clear = select(1.0, mix(0.62, 1.0, smoothstep(6000.0, 32000.0, dist)), f.look.w > 0.5);
-    let fog_col = select(sky(-v), mix(sky(-v), sun_color(sun) * vec3(0.76, 0.78, 0.84), 0.14 * (1.0 - night) * smoothstep(0.05, 0.45, max(sun.y, 0.0))), f.look.w > 0.5);
+    // Keep near & mid ground (< 22 km) crisp and naturally coloured (avoiding milky horizon scatter over nearby terrain),
+    // then transition smoothly into true Rayleigh aerial perspective toward the distant horizon!
+    let near_clear = select(1.0, mix(0.22, 1.0, smoothstep(9000.0, 44000.0, dist)), f.look.w > 0.5);
+    let ray_horizon = normalize(vec3(-v.x, max(-v.y, 0.055), -v.z));
+    let fog_col = select(sky(-v), mix(sky(ray_horizon), sky(-v), smoothstep(26000.0, 72000.0, dist)), f.look.w > 0.5);
     c = mix(c, fog_col, fog * 0.88 * near_clear);
     return vec4(tone(c), 1.0);
 }
@@ -1281,7 +1320,7 @@ fn splash_fs(in: SkyOut) -> @location(0) vec4<f32> {
         uv.y = (raw_uv.y - 0.5) * (img_aspect / scr_aspect) + 0.5;
     }
     var c = vec3(0.0);
-    if uv.x >= 0.0 && uv.x <= 1.0 && uv.y >= 0.0 && uv.y <= 1.0 {
+    if f.extra.w > 0.5 && uv.x >= 0.0 && uv.x <= 1.0 && uv.y >= 0.0 && uv.y <= 1.0 {
         c = textureSampleLevel(imagery, samp, uv, 0.0).rgb;
     }
     // Gentle atmospheric horizon breath across the bottom of the screen (matching aero-splash.source.html).

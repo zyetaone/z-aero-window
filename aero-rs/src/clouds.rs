@@ -132,7 +132,15 @@ impl Clouds {
     /// The near cumulus then ride one to four kilometres under it (a kilometre under put them all
     /// edge-on along the horizon: nothing over the ground), twice as many and more solid, so they pass
     /// at and below the window at any altitude instead of lying 4 km down as specks.
-    pub fn new(w: &Weather, center: (f64, f64), deck_m: f64, cover: f64, under: Option<f64>, ground_at: impl Fn(f64, f64) -> f64) -> Clouds {
+    pub fn new(
+        w: &Weather,
+        center: (f64, f64),
+        deck_m: f64,
+        cover: f64,
+        under: Option<f64>,
+        under_sea: bool,
+        ground_at: impl Fn(f64, f64) -> f64,
+    ) -> Clouds {
         let mut rng = Rng::new(w.seed);
         let (wx, wz) = (w.wind_dir.cos(), w.wind_dir.sin());
         let clumps: Vec<f64> = (0..3 + (rng.next() * 3.0).floor() as usize).map(|_| rng.next() * PI * 2.0).collect();
@@ -184,48 +192,53 @@ impl Clouds {
             }
         }
         puffs.truncate(2500); // preserve aero-3's 2500 base sprite cap
-        // Dedicated under-plane cloud sea (past aero-3 only; `under == None` keeps aero-3 parity bit-identical):
+        // Dedicated under-plane cloud sea (past aero-3 only; `under_sea == false` keeps aero-3 parity bit-identical):
         // Broad, sunlit billowing cumulus/stratocumulus tops distributed right underneath the flight orbit
-        // (1.2..68 km) that fade in smoothly whenever the aircraft climbs above the cloud-deck altitude.
-        if let Some(_cruise_y) = under
-            && cover > 0.01
-        {
+        // (0.9..66 km) — generated even on `"clear"` days so climbing above `cloud_floor` (or toggling
+        // `Always Below` in Settings) always reveals a lush cloud blanket drifting underneath the 737 wing!
+        if under_sea && cover > 0.01 {
             let mut urng = Rng::new(w.seed + 9_973.0);
-            let under_clusters: usize = 115;
-            let under_wrap = 72_000.0;
-            let tone_base = 1.0 - w.grey * 0.22;
+            let under_clusters: usize = 165;
+            let under_wrap = 62_000.0;
+            let tone_base = 1.0 - w.grey * 0.16;
             for c_idx in 0..under_clusters {
-                // Stratified golden-angle distribution + jitter so the cloud blanket reads organically
-                // beneath the wing without empty holes directly under the orbit or mechanical grids.
+                // Stratified golden-angle distribution + organic cloud-street /patch clumping so a lush
+                // 3D stratocumulus blanket drifts right beneath the 737 wing with scenic gaps to the city below!
                 let frac = (c_idx as f64 + 0.5) / under_clusters as f64;
-                let a = c_idx as f64 * 2.399_963_229_728_653 + (urng.next() - 0.5) * 0.45;
-                let r = 1_200.0 + frac.sqrt() * 64_000.0;
+                let a = c_idx as f64 * 2.399_963_229_728_653 + (urng.next() - 0.5) * 0.40;
+                // Bias radial density closer to the flight orbit (0.7..56 km) so clouds pass richly under all 3 windows!
+                let r = 700.0 + frac.powf(0.62) * 55_000.0;
                 let (cx, cz) = (center.0 + a.cos() * r, center.1 + a.sin() * r);
-                let cy = deck_m + (urng.next() - 0.5) * 650.0;
-                let base_size = (2_400.0 + urng.next() * 3_400.0) * w.size.clamp(0.85, 1.35);
+                // Natural patchy openings (~22% scenic breaks) so ground & sea peek through the cloud sea!
+                let patch = ((cx * 0.000_095).sin() * (cz * 0.000_085).cos()) * 0.5 + 0.5;
+                if patch < 0.18 && urng.next() < 0.70 {
+                    continue;
+                }
+                let cy = deck_m + (urng.next() - 0.40) * 820.0;
+                let base_size = (3_000.0 + urng.next() * 4_200.0) * w.size.clamp(0.90, 1.38);
                 let sub_puffs = 4 + (urng.next() * 3.0).floor() as u32;
                 for i in 0..sub_puffs {
                     if puffs.len() >= MAX {
                         break;
                     }
                     let theta = urng.next() * PI * 2.0;
-                    let off_r = if i == 0 { 0.0 } else { (0.22 + urng.next() * 0.72) * base_size * 1.15 };
+                    let off_r = if i == 0 { 0.0 } else { (0.18 + urng.next() * 0.68) * base_size * 1.08 };
                     let (x, z) = (cx + theta.cos() * off_r, cz + theta.sin() * off_r);
-                    let size = base_size * if i == 0 { 1.35 } else { 0.85 + urng.next() * 0.5 };
-                    let squash = 0.46 + urng.next() * 0.14;
-                    let lowest = ground_at(x, z) + drop(x, z) + 450.0 + size * squash * 0.35;
-                    let y = lowest.max(cy + (urng.next() - 0.35) * 420.0);
-                    let cell = if urng.next() < 0.72 { 0 } else { 1 };
+                    let size = base_size * if i == 0 { 1.42 } else { 0.90 + urng.next() * 0.54 };
+                    let squash = 0.48 + urng.next() * 0.16;
+                    let lowest = ground_at(x, z) + drop(x, z) + 420.0 + size * squash * 0.35;
+                    let y = lowest.max(cy + (urng.next() - 0.30) * 480.0);
+                    let cell = if urng.next() < 0.80 { 0 } else { 1 };
                     let angle = (urng.next() - 0.5) * 0.25;
                     let flip = urng.next() < 0.5;
-                    // Upward-biased normal so cloud tops catch warm sunlit grazing light from above!
-                    let nrm = normalize([(x - cx) * 0.35, base_size * 0.85, (z - cz) * 0.35]);
+                    // Upward-biased normal so cloud tops catch crisp sunlit highlights from above!
+                    let nrm = normalize([(x - cx) * 0.30, base_size * 0.92, (z - cz) * 0.30]);
                     puffs.push(Puff {
                         x,
                         z,
                         y,
-                        alpha: (0.48 + urng.next() * 0.34).min(0.86),
-                        shade: (0.90 + 0.10 * urng.next()) * tone_base,
+                        alpha: (0.62 + urng.next() * 0.32).min(0.93),
+                        shade: (0.94 + 0.08 * urng.next()).min(1.0) * tone_base,
                         normal: nrm,
                         wrap: under_wrap,
                         w: size,
@@ -363,11 +376,11 @@ mod tests {
             ("dubai", None, 646, 1527.1751885871313, 8055.427912851792),
         ] {
             let w = weather_for(place, ms, named);
-            let c = Clouds::new(&w, (100.0, -200.0), 500.0 + w.deck_m, 1.0, None, |x, z| 500.0 - drop(x, z));
+            let c = Clouds::new(&w, (100.0, -200.0), 500.0 + w.deck_m, 1.0, None, false, |x, z| 500.0 - drop(x, z));
             assert_eq!(c.len(), n, "{place}");
             assert!((c.puffs[0].w - first_w).abs() < 1e-6 && (c.puffs[n - 1].w - last_w).abs() < 1e-6, "{place}");
         }
-        assert_eq!(Clouds::new(&weather_for("hyderabad", ms, None), (0.0, 0.0), 2000.0, 0.0, None, |_, _| 0.0).len(), 0);
+        assert_eq!(Clouds::new(&weather_for("hyderabad", ms, None), (0.0, 0.0), 2000.0, 0.0, None, false, |_, _| 0.0).len(), 0);
     }
 
     // Past aero-3: on a day of clumps the near cumulus still lie on every side of the pin, so some pass
@@ -375,7 +388,7 @@ mod tests {
     #[test]
     fn near_clouds_lie_all_round_the_pin() {
         let w = (0..40).map(|d| weather_for("hyderabad", 1_790_000_000_000.0 + d as f64 * 86_400_000.0, Some("scattered"))).find(|w| w.layout == Layout::Clumps).expect("a day of clumps");
-        let c = Clouds::new(&w, (0.0, 0.0), 2_000.0, 1.0, Some(3_000.0), |_, _| 0.0);
+        let c = Clouds::new(&w, (0.0, 0.0), 2_000.0, 1.0, Some(3_000.0), true, |_, _| 0.0);
         for (sx, sz) in [(1.0, 1.0), (1.0, -1.0), (-1.0, 1.0), (-1.0, -1.0)] {
             let n = c.puffs.iter().filter(|p| !p.under_deck && p.wrap < 60_000.0 && p.x * sx > 0.0 && p.z * sz > 0.0).count();
             assert!(n >= 50, "quadrant ({sx}, {sz}): {n} near puffs");
@@ -383,9 +396,9 @@ mod tests {
     }
 
     #[test]
-    fn under_deck_fades_in_above_altitude_and_stays_below_eye() {
-        let w = weather_for("mumbai", 1_790_000_000_000.0, Some("fair"));
-        let mut c = Clouds::new(&w, (0.0, 0.0), 1_800.0, 1.0, Some(2_800.0), |_, _| 10.0);
+    fn under_deck_fades_in_above_altitude_even_on_clear_days() {
+        let w = weather_for("mumbai", 1_790_000_000_000.0, Some("clear"));
+        let mut c = Clouds::new(&w, (0.0, 0.0), 1_800.0, 0.45, None, true, |_, _| 10.0);
         let under_count = c.puffs.iter().filter(|p| p.under_deck).count();
         assert!(under_count >= 300, "expected rich under-plane cloud sea, got {under_count}");
         let mut low_cards = Vec::new();

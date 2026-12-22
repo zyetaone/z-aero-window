@@ -78,6 +78,9 @@ pub struct Wall {
     pub cloud_density: Option<f64>,
     /// Auto-randomise experience interval in minutes (0 or None = disabled).
     pub auto_random_min: Option<f64>,
+    /// Optional lead-Pi hint naming the upcoming city being pre-warmed in RAM so follower Pis (`left`, `right`)
+    /// pre-warm the exact same destination for 0.0 s synchronized 3-Pi departures!
+    pub prepared_next: Option<String>,
 }
 
 /// A number in [min, max], None for null or missing, Err for anything else (parseGain).
@@ -198,6 +201,7 @@ pub fn parse(body: &str) -> Option<Wall> {
         cloud_floor: num(lk("cloudFloor").or_else(|| f("cloudFloor")), 1_800.0, 8_500.0).ok()?,
         cloud_density: num(lk("cloudDensity").or_else(|| f("cloudDensity")), 0.0, 1.8).ok()?,
         auto_random_min: num(f("autoRandomMin"), 0.0, 120.0).ok()?,
+        prepared_next: name(f("preparedNext"), |s| crate::flight::place(s).is_some()).ok()?,
     })
 }
 
@@ -370,6 +374,7 @@ pub struct WallSync {
     pub rx: Receiver<Wall>,
     offset_ms: Arc<AtomicI64>,
     origin: Arc<Mutex<Option<String>>>,
+    prepared_next: Arc<Mutex<Option<String>>>,
 }
 
 impl WallSync {
@@ -380,6 +385,11 @@ impl WallSync {
 
     pub fn current_origin(&self) -> Option<String> {
         self.origin.lock().ok().and_then(|g| g.clone())
+    }
+
+    /// Upcoming destination hinted by the Lead Pi so follower Pis pre-warm the exact same city in RAM.
+    pub fn prepared_next(&self) -> Option<String> {
+        self.prepared_next.lock().ok().and_then(|g| g.clone())
     }
 }
 
@@ -416,8 +426,10 @@ pub fn follow(initial_origin: Option<String>, auto_discover: bool, mut seen: f64
     let (tx, rx) = channel();
     let offset_ms = Arc::new(AtomicI64::new(initial_offset_ms));
     let shared_origin = Arc::new(Mutex::new(initial_origin.clone()));
+    let shared_prep = Arc::new(Mutex::new(None));
     let bg_offset = Arc::clone(&offset_ms);
     let bg_origin = Arc::clone(&shared_origin);
+    let bg_prep = Arc::clone(&shared_prep);
     std::thread::spawn(move || {
         let mut current = initial_origin;
         let mut fails: u32 = 0;
@@ -442,10 +454,15 @@ pub fn follow(initial_origin: Option<String>, auto_discover: bool, mut seen: f64
                     if let Some(ls) = lead_sec {
                         update_offset(&bg_offset, ls);
                     }
-                    if let Some(w) = parse(&body).filter(|w| w.version != seen) {
-                        seen = w.version;
-                        if tx.send(w).is_err() {
-                            return;
+                    if let Some(w) = parse(&body) {
+                        if let Ok(mut pg) = bg_prep.lock() {
+                            *pg = w.prepared_next.clone();
+                        }
+                        if w.version != seen {
+                            seen = w.version;
+                            if tx.send(w).is_err() {
+                                return;
+                            }
                         }
                     }
                 }
@@ -460,7 +477,7 @@ pub fn follow(initial_origin: Option<String>, auto_discover: bool, mut seen: f64
             }
         }
     });
-    WallSync { rx, offset_ms, origin: shared_origin }
+    WallSync { rx, offset_ms, origin: shared_origin, prepared_next: shared_prep }
 }
 
 #[cfg(test)]

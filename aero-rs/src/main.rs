@@ -142,10 +142,15 @@ struct Args {
 
 const DEFAULT_SPEED: f64 = 1.15;
 const DEFAULT_PIN: &str = "1234";
-const DEFAULT_CLOUD_FLOOR_M: f64 = 3_800.0;
+const DEFAULT_CLOUD_FLOOR_M: f64 = 3_300.0;
 const SPLASH_PNG: &[u8] = include_bytes!("../../deploy/pi/branding/aero-splash.png");
 const BOOT_MIN_SPLASH_SEC: f64 = 1.15;
 const BOOT_DISSOLVE_SEC: f32 = 1.10;
+
+/// Global serialization gate around `Scene::load` so even if a superseded background `JoinHandle<Scene>`
+/// was detached mid-flight, two concurrent `Scene::load` threads never double-allocate ~400 MB of
+/// GeoJSON/PNG decode buffers in RAM at once!
+static SCENE_LOAD_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// Fisher-Yates shuffled destination deck so consecutive flights always visit randomized cities
 /// without back-to-back repeats, and let `App` pre-warm the next city in background RAM!
@@ -664,6 +669,7 @@ struct Scene {
 
 impl Scene {
     fn load(a: &Args) -> Scene {
+        let _load_guard = SCENE_LOAD_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let (lat, lon, ground_m, orbit_m) = flight::place(&a.place).unwrap_or_else(|| panic!("unknown --place {}", a.place));
         let t = Instant::now();
         let dirs = terrain::Dirs::from_env();
@@ -694,9 +700,9 @@ impl Scene {
         };
         let cruise = ground_m + a.alt.unwrap_or(default_cruise);
         let clear_sky = !a.aero3_look && weather.name == "clear";
-        let cloud_scale = if a.aero3_look { 1.0 } else if clear_sky { 0.45 } else { 1.6 };
+        let cloud_scale = if a.aero3_look { 1.0 } else if clear_sky { 0.55 } else { 1.6 };
         let cloud_under = (!a.aero3_look && !clear_sky).then_some(cruise);
-        let clouds = clouds::Clouds::new(&weather, ground.pin, deck, a.clouds * cloud_scale, cloud_under, |x, z| ground.ground_at(x, z));
+        let clouds = clouds::Clouds::new(&weather, ground.pin, deck, a.clouds * cloud_scale, cloud_under, !a.aero3_look, |x, z| ground.ground_at(x, z));
         eprintln!("aero-rs: weather {} ({:?}), {} cloud puffs", weather.name, weather.layout, clouds.len());
         // main.ts loadBuildings: the place's pack if it has one, uncapped (?caps is off by default).
         let buildings = a
@@ -1466,11 +1472,12 @@ impl BootSplashGpu {
         Self { device, queue, uniform, frame_bind, tex_bind, pipe }
     }
 
-    fn draw(&self, out: &wgpu::TextureView, w: u32, h: u32, sec: f32, alpha: f32, clear: bool) {
+    fn draw(&self, out: &wgpu::TextureView, dims: (u32, u32), sec: f32, alpha: f32, clear: bool, show_wordmark: bool) {
+        let (w, h) = dims;
         let mut f = bytemuck::Zeroable::zeroed();
         let fu: &mut FrameUniform = &mut f;
         fu.screen = [w as f32, h as f32, sec, 0.0];
-        fu.extra = [0.0, sec, alpha.clamp(0.0, 1.0), 0.0];
+        fu.extra = [0.0, sec, alpha.clamp(0.0, 1.0), if show_wordmark { 1.0 } else { 0.0 }];
         self.queue.write_buffer(&self.uniform, 0, bytemuck::bytes_of(fu));
         let mut enc = self.device.create_command_encoder(&Default::default());
         let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -2513,7 +2520,7 @@ fn shot(a: &Args, path: &str) {
         && let Ok(alpha) = alpha_s.parse::<f32>()
     {
         let splash = BootSplashGpu::new(r.device.clone(), r.queue.clone(), format);
-        splash.draw(&out_view, w, h, 0.8, alpha, alpha >= 0.999);
+        splash.draw(&out_view, (w, h), 0.8, alpha, alpha >= 0.999, true);
     }
     let buf = r.device.create_buffer(&wgpu::BufferDescriptor { label: None, size: (w * h * 4) as u64, usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ, mapped_at_creation: false });
     let mut enc = r.device.create_command_encoder(&Default::default());
@@ -2671,6 +2678,20 @@ const TRIPLE_TAP_WINDOW_SEC: f64 = 0.90;
 const AUTO_LIVE_RESET_SEC: f64 = 90.0;
 
 impl App {
+    /// True only on follower outer panes (`--role left` / `--role right` without a local `/admin` server).
+    /// The Center Lead Pi (`server_handle.is_some()`) and standalone / `--triptych` windows can initiate
+    /// coordinated departures & auto-randomisation across all 3 displays!
+    fn is_follower_only(&self) -> bool {
+        self.args.wall_locked && self.server_handle.is_none()
+    }
+
+    /// True if this display should render the centered `AERO WINDOW · ZYETA × SWA` wordmark on cold boot
+    /// (solo, `--triptych`, or `--role center`). Outer physical Pis (`left`, `right`) render matching
+    /// black glass + breathing indigo horizon glow so the 3-display wall boots as one unified installation!
+    fn splash_shows_wordmark(&self) -> bool {
+        !matches!(self.args.role.as_deref(), Some("left" | "right"))
+    }
+
     fn qr_visible(&self) -> bool {
         self.qr_bits.is_some() && self.qr_until.is_some_and(|u| Instant::now() < u)
     }
@@ -2698,11 +2719,8 @@ impl App {
             .spawn();
     }
 
-    /// True if physical window coordinates `(x, y)` fall inside the visible on-glass QR card.
-    fn hit_qr_card(&self, x: f64, y: f64) -> bool {
-        if !self.qr_visible() {
-            return false;
-        }
+    /// True if physical window coordinates `(x, y)` fall inside the bottom-right QR / Settings corner zone.
+    fn hit_qr_corner(&self, x: f64, y: f64) -> bool {
         let Some(cfg) = self.config.as_ref() else { return false };
         let (pane_x, pw, ph) = if self.args.triptych {
             let (pw, ph, pad, gap) = triptych_metrics(cfg.width, cfg.height);
@@ -2729,7 +2747,7 @@ impl App {
 
     fn moved(&mut self, x: f64, y: f64) {
         self.touch.at = (x, y);
-        if self.args.wall_locked {
+        if self.is_follower_only() {
             return;
         }
         let (Some((_, (x0, y0))), Some(cfg)) = (self.touch.press, self.config.as_ref()) else { return };
@@ -2782,6 +2800,19 @@ impl App {
         }
     }
 
+    /// Broadcast a coordinated wall push across all 3 physical Raspberry Pis when this instance is the
+    /// Center Lead Pi (`wall_locked && server_handle.is_some()`). Returns `true` if handled via wall broadcast.
+    fn broadcast_if_wall_lead(&mut self) -> bool {
+        if self.args.wall_locked
+            && let Some(ref srv) = self.server_handle
+        {
+            let json = self.args.to_wall_json();
+            let _ = srv.broadcast_push(&json);
+            return true;
+        }
+        false
+    }
+
     /// Reset standalone overrides back to live real-world solar time, natural altitude/speed/dir, and open blind.
     fn reset_live(&mut self) {
         self.touch.manual_clock_at = None;
@@ -2812,11 +2843,39 @@ impl App {
     /// solar hour, altitude—including high above-clouds flights—and photographic filter).
     /// Reuses the pre-warmed standby `Scene` when ready for a 0.0 s instant city swap!
     fn depart_random(&mut self) {
-        if self.args.wall_locked || self.touch.departing {
+        if self.is_follower_only() || self.touch.departing {
             return;
         }
         self.random_salt = self.random_salt.wrapping_add(1);
         let mut r = pick_random_experience(entropy_seed(self.random_salt), Some(&self.args.place));
+        self.auto_random_at = Instant::now();
+        // On a 3-Pi physical wall Lead (`--role center`), broadcast via `ServerHandle::broadcast_push`
+        // (`3.5 s` lead) so Left, Center, and Right Pis ALL lower their blinds and swap in unison!
+        if self.args.wall_locked && self.server_handle.is_some() {
+            if let Some((ref pa, _)) = self.prewarm
+                && pa.place != self.args.place
+            {
+                r.place = pa.place.clone();
+            }
+            self.args.place = r.place.clone();
+            self.args.follow_place = false;
+            self.args.weather = Some(r.weather.clone());
+            self.args.clock = r.clock;
+            self.args.live = false;
+            self.args.live_clock = false;
+            self.args.alt = Some(r.alt);
+            self.args.filter = r.filter.clone();
+            self.args.under_clouds = r.under_clouds;
+            self.args.blind_mode = false;
+            self.args.blank = false;
+            self.args.video = None;
+            eprintln!(
+                "aero-rs: 3-Pi wall random experience -> {} ({}, {:.1}h, {:.0}m AGL, filter={})",
+                r.place, r.weather, r.clock, r.alt, r.filter
+            );
+            let _ = self.broadcast_if_wall_lead();
+            return;
+        }
         // Prefer the already pre-warmed city in RAM when ready so Randomise swaps in 0.0 s!
         let prewarmed = if self.prewarm.as_ref().is_some_and(|(pa, h)| pa.place != self.args.place && h.is_finished()) {
             let (pa, h) = self.prewarm.take().unwrap();
@@ -2969,15 +3028,32 @@ impl App {
             || self.boot_loader.is_some()
             || self.next.is_some()
             || self.pending_scene_load.is_some()
-            || self.prewarm.is_some()
             || self.touch.departing
             || self.args.blank
             || self.args.aero3_look
             || self.args.seconds.is_some()
             || self.args.csv.is_some()
-            || (self.args.wall_locked && self.server_handle.is_none())
             || self.arrived_at.elapsed().as_secs_f64() < 2.2
         {
+            return;
+        }
+        // On 3-Pi follower panes (`--role left` / `--role right`), pre-warm the EXACT upcoming city
+        // hinted by the Center Lead Pi (`preparedNext` in `/api/wall`) so all 3 Pis swap in 0.0 s!
+        if self.is_follower_only() {
+            let Some(hinted) = self.wall.as_ref().and_then(wall::WallSync::prepared_next) else { return };
+            if hinted == self.args.place || self.prewarm.as_ref().is_some_and(|(pa, _)| pa.place == hinted) {
+                return;
+            }
+            if self.prewarm.as_ref().is_some_and(|(_, h)| !h.is_finished()) {
+                return;
+            }
+            let prep_args = self.plan_next_deck_args(&hinted, self.touch.flyby_index.wrapping_add(1));
+            let spawn_args = prep_args.clone();
+            eprintln!("aero-rs: follower pre-warming lead's next city '{hinted}' in background RAM…");
+            self.prewarm = Some((prep_args, std::thread::spawn(move || Scene::load(&spawn_args))));
+            return;
+        }
+        if self.prewarm.is_some() {
             return;
         }
         let next_city = self.deck.peek_next(&self.args.place, &mut self.random_salt);
@@ -2990,15 +3066,29 @@ impl App {
         self.prewarm = Some((prep_args, std::thread::spawn(move || Scene::load(&spawn_args))));
     }
 
-    /// Trigger a lone-pane departure to the next randomized city in `self.deck` (used by blind drag and `N` key).
+    /// Trigger a blind-down departure to the next randomized city in `self.deck` (used by blind-down drag, `b`/`n` keys, & Center Lead Pi).
     /// Adopts `self.prewarm` directly for a 0.0 s instant city swap!
     fn depart_next(&mut self) {
-        if self.args.wall_locked || self.touch.departing {
+        if self.is_follower_only() || self.touch.departing {
             return;
         }
         self.touch.departed = Some(Instant::now());
         self.touch.flyby_index = self.touch.flyby_index.wrapping_add(1);
         let place = self.deck.pop_next(&self.args.place, &mut self.random_salt);
+        // On a physical 3-Pi Center Lead (`--role center`), broadcast via `/api/wall` (`3.5 s` lead)
+        // so Left, Center, and Right Pis all lower their blinds together and adopt their pre-warmed scenes!
+        if self.args.wall_locked && self.server_handle.is_some() {
+            self.args.place = place.into();
+            self.args.follow_place = false;
+            self.args.weather = None;
+            self.args.alt = None;
+            self.args.blind_mode = false;
+            self.args.blank = false;
+            self.args.video = None;
+            eprintln!("aero-rs: 3-Pi blind down, broadcasting coordinated departure for {place}");
+            let _ = self.broadcast_if_wall_lead();
+            return;
+        }
         let a = self.plan_next_deck_args(place, self.touch.flyby_index);
         let handle = match self.prewarm.take() {
             Some((pa, h)) if pa.place == place => {
@@ -3029,8 +3119,12 @@ impl App {
     fn release(&mut self) {
         let Some((t0, (x0, y0))) = self.touch.press.take() else { return };
         let (dx, dy, dt) = (self.touch.at.0 - x0, self.touch.at.1 - y0, t0.elapsed().as_secs_f64());
-        // Clicking directly on the visible QR card in `--windowed` desktop preview opens `/admin` immediately!
-        if self.args.windowed && !self.touch.dragging && dx.hypot(dy) <= 32.0 && dt < 0.55 && self.hit_qr_card(self.touch.at.0, self.touch.at.1) {
+        // Clicking the QR card (or the bottom-right QR corner in `--windowed` preview even after QR auto-hides)
+        // opens `/settings` immediately in the browser and reveals the QR card!
+        if self.args.windowed && !self.touch.dragging && dx.hypot(dy) <= 32.0 && dt < 0.55 && self.hit_qr_corner(self.touch.at.0, self.touch.at.1) {
+            if !self.qr_visible() {
+                self.qr_until = Some(Instant::now() + std::time::Duration::from_secs(45));
+            }
             self.open_admin_browser();
             self.touch.dragging = false;
             return;
@@ -3046,17 +3140,21 @@ impl App {
                 self.touch.dragging = false;
                 return;
             }
-            if !self.args.wall_locked {
+            if !self.is_follower_only() {
                 self.touch.clock_on = !self.touch.clock_on;
             }
             self.touch.dragging = false;
             return;
         }
-        if self.args.wall_locked {
+        if self.is_follower_only() {
             self.touch.dragging = false;
             return;
         }
         if self.touch.dragging {
+            let ph = self
+                .config
+                .as_ref()
+                .map_or(720.0, |c| if self.args.triptych { triptych_metrics(c.width, c.height).1.max(64) as f64 } else { c.height.max(64) as f64 });
             if self.touch.press_blind >= 0.5 {
                 // Blind started closed: dragging upward opens it smoothly; slight nudge eases back down.
                 if self.touch.blind < 0.80 || dy < -40.0 {
@@ -3064,12 +3162,12 @@ impl App {
                 } else {
                     self.touch.target = 1.0;
                 }
-            } else if self.touch.blind >= 0.85 && self.touch.departed.is_none_or(|t| t.elapsed().as_secs_f64() > DEPART_COOLDOWN_SEC) {
-                // Pulled all the way to the bottom lip: depart for the next destination!
+            } else if (self.touch.blind >= 0.34 || dy >= ph * 0.24)
+                && self.touch.departed.is_none_or(|t| t.elapsed().as_secs_f64() > DEPART_COOLDOWN_SEC)
+            {
+                // Pulling the blind down smoothly glides it closed (`ORIGIN ⌄ DESTINATION`),
+                // swaps in 0.0 s to the pre-warmed new randomized destination, chimes, and glides open!
                 self.depart_next();
-            } else if self.touch.blind >= 0.36 {
-                // Pulled partway down: close and park the window blind over the current flight!
-                self.set_blind_closed(true);
             } else {
                 self.touch.target = 0.0;
             }
@@ -3332,10 +3430,12 @@ impl App {
                 self.next = Some((due, std::thread::spawn(move || Scene::load(&a))));
             }
         }
-        // Periodic auto-randomise experience timer when enabled from CLI (`--auto-random <min>`) or Settings.
+        // Periodic auto-randomise experience timer when enabled from CLI (`--auto-random <min>`) or Settings
+        // (runs on standalone, `--triptych`, AND the Center Lead Pi which broadcasts to Left & Right Pis!).
         if self.args.auto_random_min >= 0.5
-            && !self.args.wall_locked
+            && !self.is_follower_only()
             && !self.touch.departing
+            && !self.wall_covering
             && !self.args.blank
             && !self.args.blind_mode
             && self.next.is_none()
@@ -3382,6 +3482,9 @@ impl App {
         let (fmt, w, h) = (cfg.format, cfg.width, cfg.height);
         self.renderer = None;
         self.scene = None;
+        // Flush deferred Metal/Vulkan texture destruction immediately so unified RAM / VRAM is reclaimed
+        // BEFORE allocating the incoming destination's ~250 MB textures!
+        let _ = dev.poll(wgpu::PollType::Poll);
         self.renderer = Some(Renderer::new(dev, queue, fmt, self.args.msaa, &scene, w, h));
         scene.release_uploaded();
         self.scene = Some(scene);
@@ -3510,16 +3613,16 @@ impl ApplicationHandler for App {
             {
                 self.open_admin_browser();
             }
-            WindowEvent::KeyboardInput { event: KeyEvent { logical_key: Key::Character(ref ch), state: ElementState::Pressed, .. }, .. } if ch.eq_ignore_ascii_case("x") && !self.args.wall_locked => {
+            WindowEvent::KeyboardInput { event: KeyEvent { logical_key: Key::Character(ref ch), state: ElementState::Pressed, .. }, .. } if ch.eq_ignore_ascii_case("x") && !self.is_follower_only() => {
                 self.depart_random();
             }
-            WindowEvent::KeyboardInput { event: KeyEvent { logical_key: Key::Character(ref ch), state: ElementState::Pressed, .. }, .. } if ch.eq_ignore_ascii_case("f") && !self.args.wall_locked => {
+            WindowEvent::KeyboardInput { event: KeyEvent { logical_key: Key::Character(ref ch), state: ElementState::Pressed, .. }, .. } if ch.eq_ignore_ascii_case("f") && !self.is_follower_only() => {
                 self.cycle_filter();
             }
-            WindowEvent::KeyboardInput { event: KeyEvent { logical_key: Key::Character(ref ch), state: ElementState::Pressed, .. }, .. } if ch.eq_ignore_ascii_case("t") && !self.args.wall_locked => {
+            WindowEvent::KeyboardInput { event: KeyEvent { logical_key: Key::Character(ref ch), state: ElementState::Pressed, .. }, .. } if ch.eq_ignore_ascii_case("t") && !self.is_follower_only() => {
                 self.trigger_flyby_now();
             }
-            WindowEvent::KeyboardInput { event: KeyEvent { logical_key: Key::Character(ref ch), state: ElementState::Pressed, .. }, .. } if ch.eq_ignore_ascii_case("y") && !self.args.wall_locked => {
+            WindowEvent::KeyboardInput { event: KeyEvent { logical_key: Key::Character(ref ch), state: ElementState::Pressed, .. }, .. } if ch.eq_ignore_ascii_case("y") && !self.is_follower_only() => {
                 self.cycle_flyby_mode();
             }
             WindowEvent::KeyboardInput { event: KeyEvent { logical_key: Key::Character(ref ch), state: ElementState::Pressed, .. }, .. } if ch.eq_ignore_ascii_case("p") => {
@@ -3608,7 +3711,14 @@ impl ApplicationHandler for App {
                     self.sync_local_to_server();
                 }
                 Key::Character(ref ch) => match ch.as_str() {
-                    "b" | "B" if !self.touch.departing => {
+                    "b" if !self.touch.departing => {
+                        if self.args.blind_mode || self.touch.target > 0.5 {
+                            self.set_blind_closed(false);
+                        } else {
+                            self.depart_next();
+                        }
+                    }
+                    "B" if !self.touch.departing => {
                         self.toggle_blind();
                     }
                     "c" | "C" => self.touch.clock_on = !self.touch.clock_on,
@@ -3736,11 +3846,12 @@ impl ApplicationHandler for App {
 
                 // While the first city is still loading, render the `AERO WINDOW · ZYETA × SWA` startup screen at 60 FPS!
                 if self.renderer.is_none() {
+                    let show_wm = self.splash_shows_wordmark();
                     let (Some(surface), Some(sp), Some(cfg), Some(window)) = (&self.surface, &self.splash_gpu, &self.config, &self.window) else { return };
                     match surface.get_current_texture() {
                         wgpu::CurrentSurfaceTexture::Success(frame) | wgpu::CurrentSurfaceTexture::Suboptimal(frame) => {
                             let out_view = frame.texture.create_view(&Default::default());
-                            sp.draw(&out_view, cfg.width, cfg.height, self.start.elapsed().as_secs_f32(), 1.0, true);
+                            sp.draw(&out_view, (cfg.width, cfg.height), self.start.elapsed().as_secs_f32(), 1.0, true, show_wm);
                             window.pre_present_notify();
                             sp.queue.present(frame);
                             self.frames.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -3867,15 +3978,17 @@ impl ApplicationHandler for App {
                 // Smoothly dissolve the `AERO WINDOW · ZYETA × SWA` startup screen into the live 3D cabin window
                 // over `BOOT_DISSOLVE_SEC` (`1.1 s`, matching `BootLockup.svelte`), then drop its GPU resources!
                 if self.boot_dissolve > 0.002 {
+                    let show_wm = !matches!(self.args.role.as_deref(), Some("left" | "right"));
                     let now_d = Instant::now();
                     let dt_d = self.boot_dissolve_last.replace(now_d).map_or(0.016, |p| now_d.duration_since(p).as_secs_f32().clamp(0.0, 0.1));
                     self.boot_dissolve = (self.boot_dissolve - dt_d / BOOT_DISSOLVE_SEC).max(0.0);
                     let smooth_a = self.boot_dissolve * self.boot_dissolve * (3.0 - 2.0 * self.boot_dissolve);
                     if let Some(ref sp) = self.splash_gpu {
-                        sp.draw(&out_view, cfg.width, cfg.height, self.start.elapsed().as_secs_f32(), smooth_a, false);
+                        sp.draw(&out_view, (cfg.width, cfg.height), self.start.elapsed().as_secs_f32(), smooth_a, false, show_wm);
                     }
                     if self.boot_dissolve <= 0.002 {
                         self.splash_gpu = None;
+                        let _ = r.device.poll(wgpu::PollType::Poll);
                     }
                 }
                 // Feed live flight, weather, lightning, blind & volume state into the 24 kHz cabin DSP synthesizer!
