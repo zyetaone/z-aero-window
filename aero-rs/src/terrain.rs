@@ -46,17 +46,30 @@ pub struct Dirs {
 
 impl Dirs {
     /// server.ts's env names and defaults, so one data checkout feeds both stacks.
+    /// When running from a sibling git worktree (e.g. `z-aero-spike/aero-rs`), falls back
+    /// automatically to `../../z-aero-window/...` so the full 40k-building packs load out of the box.
     pub fn from_env() -> Self {
-        let get = |k: &str, d: &str| PathBuf::from(std::env::var(k).unwrap_or_else(|_| d.into()));
+        let get = |k: &str, d: &str, sib: &str| {
+            if let Ok(v) = std::env::var(k) {
+                return PathBuf::from(v);
+            }
+            let p = PathBuf::from(d);
+            if p.exists() {
+                p
+            } else {
+                let fallback = PathBuf::from(sib);
+                if fallback.exists() { fallback } else { p }
+            }
+        };
         Dirs {
-            imagery: get("IMAGERY_DIR", "../data/tiles/sentinel2"),
-            terrain: get("TERRAIN_DIR", "../aero-2/data/tiles/terrarium"),
-            lights: get("LIGHTS_DIR", "../aero-2/data/tiles/viirs"),
-            // aero-3's ./data/buildings, reachable from aero-rs/ and from aero-3/ alike.
-            buildings: get("BUILDINGS_DIR", "../aero-3/data/buildings"),
-            roads: get("ROADS_DIR", "../data/roads"),
+            imagery: get("IMAGERY_DIR", "../data/tiles/sentinel2", "../../z-aero-window/data/tiles/sentinel2"),
+            terrain: get("TERRAIN_DIR", "../aero-2/data/tiles/terrarium", "../../z-aero-window/aero-2/data/tiles/terrarium"),
+            lights: get("LIGHTS_DIR", "../aero-2/data/tiles/viirs", "../../z-aero-window/aero-2/data/tiles/viirs"),
+            // aero-3's 40k-building GeoJSON packs (not the 600-building mini sample in ../data/buildings).
+            buildings: get("BUILDINGS_DIR", "../aero-3/data/buildings", "../../z-aero-window/aero-3/data/buildings"),
+            roads: get("ROADS_DIR", "../data/roads", "../../z-aero-window/data/roads"),
             // server.ts MODELS_DIR: the wing.
-            models: get("MODELS_DIR", "../aero-2/static/models"),
+            models: get("MODELS_DIR", "../aero-2/static/models", "../../z-aero-window/aero-2/static/models"),
         }
     }
 }

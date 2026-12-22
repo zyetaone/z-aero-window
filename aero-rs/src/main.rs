@@ -21,6 +21,7 @@ mod flight;
 mod haze;
 mod lamps;
 mod meter;
+mod server;
 mod stars;
 mod terrain;
 mod trees;
@@ -102,6 +103,10 @@ struct Args {
     beacon: bool,
     /// Render resolution divisor (1.0 native .. 3.0 third-res upscaled), from --scale or wall push.
     scale: f64,
+    /// Flight & cloud drift speed multiplier (default 1.45 in aero-rs look, 1.0 under --look aero3).
+    speed: f64,
+    /// Optional built-in HTTP `/admin` & `/api/wall` server port (auto 3000 on `--role center` without `--wall`).
+    serve: Option<u16>,
     /// Fullscreen video clip media id pushed by the wall (played via mpv).
     video: Option<String>,
 }
@@ -110,13 +115,18 @@ fn args() -> Args {
     let v: Vec<String> = std::env::args().collect();
     let get = |k: &str| v.iter().position(|a| a == k).and_then(|i| v.get(i + 1)).cloned();
     let num = |k: &str| get(k).and_then(|s| s.parse::<f64>().ok());
+    let serve = num("--serve").map(|p| p as u16).or_else(|| {
+        (get("--role").as_deref() == Some("center") && get("--wall").is_none()).then_some(3000)
+    });
+    let wall_arg = get("--wall").or_else(|| serve.map(|p| format!("http://127.0.0.1:{p}")));
+    let standalone_live = wall_arg.is_none() && get("--clock").is_none() && get("--shot").is_none() && num("--seconds").is_none();
     Args {
         place: get("--place").unwrap_or_else(|| "hyderabad".into()),
         clock: num("--clock").unwrap_or(12.0),
         // aero-3's ?alt=: cruise in m over the place's ground. Pin it on both halves of an A/B.
         alt: num("--alt"),
-        // A slot start, so a 600 s run is one visit (one seed, no mid-run altitude jump).
-        sec: num("--sec").unwrap_or(2_983_333.0 * flight::DWELL_SEC),
+        // A slot start for pinned shots/benches; real wall clock for live interactive flights.
+        sec: num("--sec").unwrap_or_else(|| if standalone_live { unix_now() } else { 2_983_333.0 * flight::DWELL_SEC }),
         vsync: !v.iter().any(|a| a == "--novsync"),
         windowed: v.iter().any(|a| a == "--windowed"),
         msaa: if num("--aa") == Some(0.0) { 1 } else { 4 },
@@ -133,7 +143,7 @@ fn args() -> Args {
             Some("right") => 24.0,
             _ => 0.0,
         }) * flight::RAD,
-        wall: get("--wall"),
+        wall: wall_arg.clone(),
         groups: [1.0; 3],
         haze_mix: 0.12,
         glow: num("--glow").unwrap_or(GLOW).clamp(0.0, 1.0),
@@ -151,15 +161,18 @@ fn args() -> Args {
         tracks: vec![],
         volume: 0.6,
         seat: get("--seat").filter(|s| ["behind", "over", "ahead"].contains(&s.as_str())),
-        follow_place: get("--wall").is_some() && get("--place").is_none(),
-        live_clock: num("--clock").is_none() && (get("--wall").is_some() || get("--clock").as_deref() == Some("live")),
-        live: get("--clock").as_deref() == Some("live"),
+        follow_place: wall_arg.is_some() && get("--place").is_none(),
+        live_clock: num("--clock").is_none() && (wall_arg.is_some() || get("--clock").as_deref() == Some("live") || standalone_live),
+        live: get("--clock").as_deref() == Some("live") || standalone_live,
         // --status, else the wall's own server when that is this machine.
-        status: get("--status").or_else(|| get("--wall").filter(|w| w.contains("//localhost") || w.contains("//127.0.0.1"))),
+        status: get("--status").or_else(|| wall_arg.clone().filter(|w| w.contains("//localhost") || w.contains("//127.0.0.1"))),
         beacon: v.iter().any(|a| a == "--beacon")
+            || serve.is_some()
             || (get("--role").as_deref() == Some("center")
-                && get("--wall").is_some_and(|w| w.contains("//localhost") || w.contains("//127.0.0.1"))),
+                && wall_arg.as_ref().is_some_and(|w| w.contains("//localhost") || w.contains("//127.0.0.1"))),
         scale: num("--scale").unwrap_or(1.0).clamp(1.0, 3.0),
+        speed: num("--speed").unwrap_or(1.45).clamp(0.4, 4.0),
+        serve,
         video: None,
     }
 }
@@ -276,6 +289,7 @@ struct Scene {
     blind_mode: bool,
     bloom: bool,
     scale: f64,
+    speed: f64,
     facades: bool,
     place: String,
     lat_deg: f64,
@@ -300,7 +314,8 @@ impl Scene {
         let deck = ground_m + weather.deck_m;
         // Past aero-3: 1.6x the puffs, so the deck reads as a deck under the wing (--look aero3: aero-3's count).
         let track = flight::track_at(a.sec, ground_m, orbit_m);
-        let cruise = ground_m + a.alt.unwrap_or(track.cruise_m);
+        let default_cruise = if a.aero3_look { track.cruise_m } else { track.cruise_m * 0.44 };
+        let cruise = ground_m + a.alt.unwrap_or(default_cruise);
         let clouds = clouds::Clouds::new(&weather, ground.pin, deck, a.clouds * if a.aero3_look { 1.0 } else { 1.6 }, (!a.aero3_look).then_some(cruise), |x, z| ground.ground_at(x, z));
         eprintln!("aero-rs: weather {} ({:?}), {} cloud puffs", weather.name, weather.layout, clouds.len());
         // main.ts loadBuildings: the place's pack if it has one, uncapped (?caps is off by default).
@@ -381,6 +396,7 @@ impl Scene {
             blind_mode: a.blind_mode,
             bloom: a.bloom && !a.aero3_look,
             scale: if a.aero3_look { 1.0 } else { a.scale.clamp(1.0, 3.0) },
+            speed: if a.aero3_look { 1.0 } else { a.speed.clamp(0.4, 4.0) },
             facades: a.facades && !a.aero3_look,
             place: a.place.clone(),
             lat_deg: lat,
@@ -430,8 +446,19 @@ impl Scene {
         (self.sun, self.night) = sun_at(self.day_ms, self.lat_deg, self.lon_deg, self.clock);
     }
 
+    /// Scale time within the current 10-minute slot so all 3 wall panels move faster in lockstep.
+    fn flight_sec(&self, sec: f64) -> f64 {
+        if (self.speed - 1.0).abs() < 1e-4 {
+            sec
+        } else {
+            let slot_start = (sec / flight::DWELL_SEC).floor() * flight::DWELL_SEC;
+            slot_start + (sec - slot_start) * self.speed
+        }
+    }
+
     /// This frame's cloud cards, lit as aero-3 lights them, back to front.
     fn cards(&mut self, sec: f64, eye: [f32; 4]) -> &[clouds::Card] {
+        let fsec = self.flight_sec(sec);
         let (sun, dark) = (self.sun.as_dvec3(), self.night as f64);
         // ponytail: the ground shader's sun tint and a flat sky ambient stand in for the atmosphere's
         // transmitted sun and ambient, which aero-rs does not compute.
@@ -441,7 +468,7 @@ impl Scene {
         let dim = self.weather.sun;
         let sun_color = [1.0, 0.96 + (0.55 - 0.96) * warm, 0.9 + (0.3 - 0.9) * warm].map(|c| c * (1.0 - dark) * dim * dim);
         let light = clouds::Light {
-            sec,
+            sec: fsec,
             eye: [eye[0] as f64, eye[1] as f64, eye[2] as f64],
             to_sun: sun.to_array(),
             dark,
@@ -460,13 +487,20 @@ impl Scene {
     /// The camera at a wall second: path.ts pose, aircraft then seat, as main.ts composes them.
     fn frame(&self, sec: f64, w: u32, h: u32) -> FrameUniform {
         let aspect = w as f32 / h as f32;
-        let p = self.track.pose(sec);
+        let fsec = self.flight_sec(sec);
+        let p = self.track.pose(fsec);
         let (x, z) = (self.ground.pin.0 + p.x, self.ground.pin.1 + p.z);
-        let floor = self.ground.ground_at(x, z) + 2000.0;
-        // Past aero-3: the visit's descent through the clouds and its banks (a pinned --alt stays level).
+        let min_agl = if self.aero3_look { 2000.0 } else { 750.0 };
+        let floor = self.ground.ground_at(x, z) + min_agl;
+        // Past aero-3: lower scenic altitude so the 40k 3D buildings & lit streets read clearly below the wing.
         let fly = self.ride && !self.aero3_look;
-        let m = if fly { flight::manoeuvre(self.weather.seed, sec) } else { flight::Manoeuvre { bank: 0.0, pitch: 0.0, climb_m: 0.0 } };
-        let y = (self.ground_m + self.alt.unwrap_or(self.track.cruise_m + p.climb_m + m.climb_m)).max(floor);
+        let m = if fly { flight::manoeuvre(self.weather.seed, fsec) } else { flight::Manoeuvre { bank: 0.0, pitch: 0.0, climb_m: 0.0 } };
+        let auto_agl = if self.aero3_look {
+            self.track.cruise_m + p.climb_m
+        } else {
+            self.track.cruise_m * 0.44 + (p.climb_m + m.climb_m) * 0.45
+        };
+        let y = (self.ground_m + self.alt.unwrap_or(auto_agl)).max(floor);
         // motion.ts: the air under the airframe, on the wall clock like the path (three panes, one bump).
         let ride = if self.ride { flight::ride_at(self.weather.seed, sec, self.weather.turbulence, y - self.ground_m) } else { flight::Ride { pitch: 0.0, roll: 0.0, heave_m: 0.0 } };
         let y = y + ride.heave_m;
@@ -1354,6 +1388,9 @@ struct Touch {
     /// The one finger that counts, and when the last departure was (its cooldown).
     finger: Option<(u64, f64)>,
     departed: Option<Instant>,
+    /// Recent tap timestamps for triple-click / triple-tap reset, and when manual clock override began.
+    taps: Vec<Instant>,
+    manual_clock_at: Option<Instant>,
 }
 
 /// What a touch event does, given the finger already down. One finger drives the glass: a second
@@ -1397,6 +1434,10 @@ fn route(finger: &mut Option<(u64, f64)>, id: u64, phase: winit::event::TouchPha
 const DEPART_COOLDOWN_SEC: f64 = 30.0;
 /// A hold stops running the day after this long: something leaning on the glass, not a finger.
 const HOLD_MAX_SEC: f64 = 45.0;
+/// Three clicks/taps within this window reset the window to live solar time & natural flight.
+const TRIPLE_TAP_WINDOW_SEC: f64 = 0.65;
+/// Seconds of idle after a manual time scrub before automatically gliding back to real live solar time.
+const AUTO_LIVE_RESET_SEC: f64 = 90.0;
 
 impl App {
     fn press(&mut self) {
@@ -1418,6 +1459,39 @@ impl App {
         }
     }
 
+    /// Reset standalone overrides back to live real-world solar time, natural altitude/speed, and open blind.
+    fn reset_live(&mut self) {
+        self.touch.manual_clock_at = None;
+        self.touch.target = 0.0;
+        self.touch.taps.clear();
+        if let Some(s) = self.scene.as_mut() {
+            s.live = true;
+            s.alt = self.args.alt;
+            s.speed = if s.aero3_look { 1.0 } else { self.args.speed };
+            eprintln!("aero-rs: reset to live solar time & natural flight");
+        }
+    }
+
+    /// Launch a curated Experience preset (keys `1`..`6` in standalone preview) under the blind.
+    fn depart_preset(&mut self, name: &str, place: &str, weather: &str, clock: f64, alt: f64) {
+        if self.wall.is_some() || self.touch.departing {
+            return;
+        }
+        let mut a = self.args.clone();
+        a.place = place.into();
+        a.weather = Some(weather.into());
+        a.clock = clock;
+        a.live = false;
+        a.alt = Some(alt);
+        a.sec = unix_now();
+        eprintln!("aero-rs: experience '{name}' -> {place} ({weather}, {clock:.1}h, {alt:.0}m)");
+        self.args.place = a.place.clone();
+        self.touch.manual_clock_at = Some(Instant::now());
+        self.next_place = Some(a.place.clone());
+        self.next = Some((0.0, std::thread::spawn(move || Scene::load(&a))));
+        (self.touch.target, self.touch.departing) = (1.0, true);
+    }
+
     /// Trigger a lone-pane departure to another city (used by blind drag and `N` key).
     fn depart_next(&mut self) {
         if self.wall.is_some() || self.touch.departing {
@@ -1430,6 +1504,7 @@ impl App {
         a.place = place.into();
         a.sec = unix_now();
         a.clock = self.scene.as_ref().map_or(a.clock, |s| s.clock);
+        a.live = self.scene.as_ref().is_some_and(|s| s.live);
         eprintln!("aero-rs: blind down, departing for {place}");
         self.args = a.clone();
         self.next_place = Some(a.place.clone());
@@ -1448,7 +1523,15 @@ impl App {
                 self.touch.target = 0.0;
             }
         } else if dt < 0.4 {
-            self.touch.clock_on = !self.touch.clock_on;
+            let now = Instant::now();
+            self.touch.taps.retain(|t| now.duration_since(*t).as_secs_f64() <= TRIPLE_TAP_WINDOW_SEC);
+            self.touch.taps.push(now);
+            if self.touch.taps.len() >= 3 {
+                self.touch.clock_on = true;
+                self.reset_live();
+            } else {
+                self.touch.clock_on = !self.touch.clock_on;
+            }
         }
         self.touch.dragging = false;
     }
@@ -1476,7 +1559,13 @@ impl App {
             t.blind = 1.0;
         }
         if held {
+            scene.live = false;
+            t.manual_clock_at = Some(now);
             scene.set_clock(scene.clock + 2.0 * dt as f64);
+        } else if t.manual_clock_at.is_some_and(|m| now.duration_since(m).as_secs_f64() >= AUTO_LIVE_RESET_SEC) {
+            t.manual_clock_at = None;
+            scene.live = true;
+            eprintln!("aero-rs: auto-returning to live solar time after {AUTO_LIVE_RESET_SEC:.0}s idle");
         }
         [t.blind, scene.clock as f32, if t.clock_on || held { 1.0 } else { 0.0 }]
     }
@@ -1653,13 +1742,29 @@ impl ApplicationHandler for App {
                 Key::Named(NamedKey::ArrowLeft) => {
                     if let Some(s) = self.scene.as_mut() {
                         s.live = false;
+                        self.touch.manual_clock_at = Some(Instant::now());
                         s.set_clock(s.clock - 1.0);
                     }
                 }
                 Key::Named(NamedKey::ArrowRight) => {
                     if let Some(s) = self.scene.as_mut() {
                         s.live = false;
+                        self.touch.manual_clock_at = Some(Instant::now());
                         s.set_clock(s.clock + 1.0);
+                    }
+                }
+                Key::Named(NamedKey::ArrowUp) => {
+                    if let Some(s) = self.scene.as_mut() {
+                        let next = (s.alt.unwrap_or(s.track.cruise_m * 0.44) + 350.0).clamp(750.0, 12_000.0);
+                        s.alt = Some(next);
+                        eprintln!("aero-rs: altitude {next:.0} m AGL");
+                    }
+                }
+                Key::Named(NamedKey::ArrowDown) => {
+                    if let Some(s) = self.scene.as_mut() {
+                        let next = (s.alt.unwrap_or(s.track.cruise_m * 0.44) - 350.0).clamp(750.0, 12_000.0);
+                        s.alt = Some(next);
+                        eprintln!("aero-rs: altitude {next:.0} m AGL");
                     }
                 }
                 Key::Character(ref ch) => match ch.as_str() {
@@ -1668,6 +1773,25 @@ impl ApplicationHandler for App {
                     }
                     "c" | "C" => self.touch.clock_on = !self.touch.clock_on,
                     "n" | "N" => self.depart_next(),
+                    "r" | "R" => self.reset_live(),
+                    "+" | "=" => {
+                        if let Some(s) = self.scene.as_mut() {
+                            s.speed = (s.speed + 0.25).clamp(0.4, 4.0);
+                            eprintln!("aero-rs: speed {:.2}x", s.speed);
+                        }
+                    }
+                    "-" | "_" => {
+                        if let Some(s) = self.scene.as_mut() {
+                            s.speed = (s.speed - 0.25).clamp(0.4, 4.0);
+                            eprintln!("aero-rs: speed {:.2}x", s.speed);
+                        }
+                    }
+                    "1" => self.depart_preset("City Lights", "hyderabad", "scattered", 21.5, 1800.0),
+                    "2" => self.depart_preset("Golden Hour", "dubai", "fair", 17.65, 1600.0),
+                    "3" => self.depart_preset("Monsoon Storm", "mumbai", "storm", 15.5, 2200.0),
+                    "4" => self.depart_preset("Alpine Dawn", "himalayas", "clear", 6.4, 3800.0),
+                    "5" => self.depart_preset("Neon Midnight", "las_vegas", "clear", 23.0, 1700.0),
+                    "6" => self.depart_preset("Lakefront Clouds", "chicago_midway", "towering", 16.5, 1900.0),
                     _ => {}
                 },
                 _ => {}
@@ -1715,9 +1839,16 @@ impl ApplicationHandler for App {
                 if scene.live {
                     // The day follows the real moment too, so the sun and moon do not jump a day
                     // when the solar hour wraps at midnight (half a day's margin for the floor).
-                    let h = ephemeris::solar_hour(sec * 1000.0, scene.lon_deg);
-                    scene.day_ms = sec * 1000.0 - (h - scene.lon_deg / 15.0) * 3_600_000.0 + 43_200_000.0;
-                    scene.set_clock(h);
+                    let real_sec = self.wall.as_ref().map_or_else(unix_now, wall::WallSync::wall_now);
+                    let target_h = ephemeris::solar_hour(real_sec * 1000.0, scene.lon_deg);
+                    scene.day_ms = real_sec * 1000.0 - (target_h - scene.lon_deg / 15.0) * 3_600_000.0 + 43_200_000.0;
+                    // Smoothly glide along shortest 24h arc when returning from a manual override.
+                    let diff = (target_h - scene.clock + 12.0).rem_euclid(24.0) - 12.0;
+                    if diff.abs() < 0.08 {
+                        scene.set_clock(target_h);
+                    } else {
+                        scene.set_clock(scene.clock + diff.clamp(-0.12, 0.12));
+                    }
                 }
                 let mut f = scene.frame(sec, cfg.width, cfg.height);
                 f.ui = [ui[0], ui[1], ui[2], f.ui[3]];
@@ -1886,6 +2017,10 @@ fn main() {
     }
     if let Some(secs) = a.watch {
         return meter::watch(secs, a.csv.as_deref());
+    }
+    // Built-in 3-panel WiFi `/admin` & `/api/wall` server on the center Pi (or `--serve <port>`).
+    if let Some(port) = a.serve {
+        server::start(port);
     }
     // Lead Pi UDP LAN beacon so outer panes (`--wall auto`) find us automatically.
     if a.beacon {

@@ -8,7 +8,7 @@
 #
 # Role presets (when --args is omitted):
 #   solo   : --place hyderabad --clock live
-#   center : --role center --wall http://127.0.0.1:3000 --beacon
+#   center : --role center --serve 3000   (hosts WiFi /admin remote + /api/wall + UDP beacon + audio)
 #   left   : --role left --wall auto --audio 0
 #   right  : --role right --wall auto --audio 0
 #
@@ -47,7 +47,7 @@ done
 
 case "$ROLE" in
 	solo)   DEFAULT_ARGS="--place hyderabad --clock live" ;;
-	center) DEFAULT_ARGS="--role center --wall http://127.0.0.1:3000 --beacon" ;;
+	center) DEFAULT_ARGS="--role center --serve 3000" ;;
 	left)   DEFAULT_ARGS="--role left --wall auto --audio 0" ;;
 	right)  DEFAULT_ARGS="--role right --wall auto --audio 0" ;;
 	*) echo "invalid --role '$ROLE' (expected solo|left|center|right)" >&2; exit 1 ;;
