@@ -359,9 +359,12 @@ fn ground_fs(in: GroundOut) -> @location(0) vec4<f32> {
     // two are under a pixel from cruise. Each fades out as its cell nears two pixels (fwidth), which
     // is what the texture's mips do: no shimmer in stills, not yet seen in motion. The far ring pays
     // for it but shows none.
+    // aero-3's detail map + sharp micro-grain (`11 m`, `22 m`, `44 m`) so roads, roofs, parks, and canyons
+    // read crisp from cabin altitude instead of slightly soft satellite texels.
     let grain_uv = in.world.xz * (8.0 / 350.0);
     let grain_px = max(fwidth(grain_uv).x, fwidth(grain_uv).y);
-    let fine_grain = (vnoise(grain_uv * 4.5 + 19.0) - 0.5) * 0.35 * (1.0 - smoothstep(0.055, 0.11, grain_px)) * f.look.w;
+    let fine_grain = ((vnoise(grain_uv * 4.5 + 19.0) - 0.5) * 0.38 * (1.0 - smoothstep(0.055, 0.11, grain_px))
+        + (vnoise(grain_uv * 9.5 + 31.0) - 0.5) * 0.24 * (1.0 - smoothstep(0.025, 0.055, grain_px))) * f.look.w;
     let grain = (vnoise(grain_uv) - 0.5) * (1.0 - smoothstep(0.25, 0.5, grain_px))
         + (vnoise(grain_uv * 2.0 + 7.0) - 0.5) * 0.5 * (1.0 - smoothstep(0.125, 0.25, grain_px))
         + fine_grain;
@@ -597,11 +600,14 @@ fn building_fs(in: BuildingOut) -> @location(0) vec4<f32> {
     if f.eye.w > 0.5 && f.close.w > 0.5 && all(cu > vec2(0.0)) && all(cu < vec2(1.0)) {
         let raw_seen = textureSampleLevel(close_img, wrap_samp, cu, 1.0).rgb;
         let seen_l = dot(raw_seen, vec3(0.2126, 0.7152, 0.0722));
-        // Neutralise yellow soil tint bleeding onto 3D building roofs & walls!
+        // Neutralise yellow soil tint and blend lightly (26% roof, 16% wall) so architectural 3D roofs
+        // and sunlit facades stand out crisply from the street grid instead of camouflaging into the ground!
         let seen = mix(raw_seen, vec3(seen_l * 1.0, seen_l * 1.0, seen_l * 1.03), 0.48);
-        albedo = mix(seen * 1.08, mix(seen, albedo, 0.58), f32(abs(n0.y) < 0.5));
+        albedo = mix(mix(albedo * 1.06, seen * 1.08, 0.26), mix(albedo, seen, 0.16), f32(abs(n0.y) < 0.5));
     }
-    var c = albedo * (max(dot(n, sun), 0.0) * sun_color(sun) * 1.5 * f.air.x + vec3(0.32, 0.38, 0.48) * 0.5 * mix(0.8, 1.0, f.air.x)) * occl * (1.0 - night);
+    let sun_gain = select(1.5, 1.65, f.look.w > 0.5);
+    let amb_gain = select(0.5, 0.42, f.look.w > 0.5);
+    var c = albedo * (max(dot(n, sun), 0.0) * sun_color(sun) * sun_gain * f.air.x + vec3(0.32, 0.38, 0.48) * amb_gain * mix(0.8, 1.0, f.air.x)) * occl * (1.0 - night);
     c += textureSample(rooms, wrap_samp, in.uv).rgb * f.look.z * mix(1.0, 2.5, f.look.w);
     // Moonlight, the ground's share (up.w): aero-3's moon is one light on every mesh. The brighter
     // city (look.w 1) keeps unlit ground and walls darker, as aero-1's dark void.

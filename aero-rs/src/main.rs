@@ -140,9 +140,9 @@ struct Args {
     flyby_seq: u32,
 }
 
-const DEFAULT_SPEED: f64 = 1.15;
+const DEFAULT_SPEED: f64 = 1.0;
 const DEFAULT_PIN: &str = "1234";
-const DEFAULT_CLOUD_FLOOR_M: f64 = 3_300.0;
+const DEFAULT_CLOUD_FLOOR_M: f64 = 2_750.0;
 /// Sentinel value (`22.5` min) representing automatic 15-to-30-minute randomized space rotation!
 const DEFAULT_AUTO_RANDOM_MIN: f64 = 22.5;
 const SPLASH_PNG: &[u8] = include_bytes!("../../deploy/pi/branding/aero-splash.png");
@@ -313,13 +313,13 @@ fn default_auto_cruise(place: &str, track_cruise_m: f64) -> f64 {
     }
 }
 
-/// Altitude-coupled speed multiplier: slower & calmer near the ground (~0.58x at <=1.0 km AGL),
-/// 1.00x around 2.8 km AGL, and faster high in the sky (up to ~1.62x at >=9.0 km AGL).
+/// Altitude-coupled speed multiplier: calm & unhurried near the ground (~0.80x at <=1.2 km AGL),
+/// 1.00x around 2.6 km AGL, and gently brisker high above the clouds (up to ~1.30x at >=8.5 km AGL).
 fn altitude_speed_factor(agl_m: f64) -> f64 {
-    if agl_m <= 2_800.0 {
-        0.58 + 0.42 * flight::smoothstep(1_000.0, 2_800.0, agl_m)
+    if agl_m <= 2_600.0 {
+        0.80 + 0.20 * flight::smoothstep(1_100.0, 2_600.0, agl_m)
     } else {
-        1.00 + 0.62 * flight::smoothstep(2_800.0, 9_000.0, agl_m)
+        1.00 + 0.30 * flight::smoothstep(2_600.0, 8_500.0, agl_m)
     }
 }
 
@@ -693,7 +693,8 @@ impl Scene {
         let t = Instant::now();
         let dirs = terrain::Dirs::from_env();
         let roads = lamps::read_roads(&dirs.roads.join(format!("{}.geojson", a.place))).unwrap_or_default();
-        let ground = terrain::Ground::load(&dirs, lat, lon, if a.paint_roads { &roads } else { &[] }, a.sharp && !a.aero3_look, !a.aero3_look);
+        let focus_off = if a.aero3_look { (0.0, 0.0) } else { flight::scenic_focus_offset(&a.place) };
+        let ground = terrain::Ground::load(&dirs, lat, lon, focus_off, if a.paint_roads { &roads } else { &[] }, a.sharp && !a.aero3_look, !a.aero3_look);
         eprintln!("aero-rs: {} ground loaded in {:.1}s", a.place, t.elapsed().as_secs_f64());
         // main.ts: the sky's moment is now, or today at the pinned solar hour.
         let clock = if a.live { ephemeris::solar_hour(a.sec * 1000.0, lon) } else { a.clock };
@@ -719,9 +720,10 @@ impl Scene {
         };
         let cruise = ground_m + a.alt.unwrap_or(default_cruise);
         let clear_sky = !a.aero3_look && weather.name == "clear";
-        let cloud_scale = if a.aero3_look { 1.0 } else if clear_sky { 0.55 } else { 1.6 };
+        let cloud_scale = if a.aero3_look { 1.0 } else if clear_sky { 0.60 } else { 1.6 };
         let cloud_under = (!a.aero3_look && !clear_sky).then_some(cruise);
-        let clouds = clouds::Clouds::new(&weather, ground.pin, deck, a.clouds * cloud_scale, cloud_under, !a.aero3_look, |x, z| ground.ground_at(x, z));
+        let cloud_center = (ground.pin.0 + focus_off.0, ground.pin.1 + focus_off.1);
+        let clouds = clouds::Clouds::new(&weather, cloud_center, deck, a.clouds * cloud_scale, cloud_under, !a.aero3_look, |x, z| ground.ground_at(x, z));
         eprintln!("aero-rs: weather {} ({:?}), {} cloud puffs", weather.name, weather.layout, clouds.len());
         // main.ts loadBuildings: the place's pack if it has one, uncapped (?caps is off by default).
         let buildings = a
@@ -1108,7 +1110,8 @@ impl Scene {
         } else {
             self.track.pose_scenic(fsec, self.ride)
         };
-        let (x, z) = (self.ground.pin.0 + p.x, self.ground.pin.1 + p.z);
+        let (fx, fz) = if self.aero3_look { (0.0, 0.0) } else { flight::scenic_focus_offset(&self.place) };
+        let (x, z) = (self.ground.pin.0 + fx + p.x, self.ground.pin.1 + fz + p.z);
         let is_mountain = self.place == "himalayas";
         let fly = self.ride && !self.aero3_look;
         let m = if fly { flight::manoeuvre(self.weather.seed, fsec) } else { flight::Manoeuvre { bank: 0.0, pitch: 0.0, climb_m: 0.0 } };
@@ -1119,12 +1122,19 @@ impl Scene {
             let radar_r = if is_mountain { 2_800.0 } else { 1_100.0 };
             let min_agl = city_min_agl(&self.place);
             let floor = self.ground.safe_ground_around(x, z, radar_r) + min_agl;
-            let gentle_climb = 260.0 * (2.0 * std::f64::consts::PI * fsec / (2.0 * flight::DWELL_SEC)).sin();
-            let base_cruise = default_auto_cruise(&self.place, self.track.cruise_m);
-            let auto_agl = if is_mountain {
-                base_cruise + gentle_climb + m.climb_m * 0.32
+            // Smooth multi-layer vertical journey when on Auto Altitude:
+            // glides between ~1.77 km (clouds ABOVE + sharp 3D buildings below), climbs gently THROUGH
+            // the ~2.5 km cloud-wisp layer, and cruises at ~3.53 km (clouds BELOW + broken canopy above)!
+            let layer_wave = 880.0 * (2.0 * std::f64::consts::PI * fsec / 660.0 + self.weather.seed * 0.01).sin();
+            let base_cruise = if is_mountain {
+                default_auto_cruise(&self.place, self.track.cruise_m)
             } else {
-                base_cruise + gentle_climb * 0.42 + m.climb_m * 0.22
+                2_650.0
+            };
+            let auto_agl = if is_mountain {
+                base_cruise + layer_wave * 0.45 + m.climb_m * 0.25
+            } else {
+                (base_cruise + layer_wave).max(min_agl)
             };
             let target_y = (self.ground_m + self.alt.unwrap_or(auto_agl)).max(floor);
             // Update damper only on the primary/first pane per frame.
@@ -1152,14 +1162,14 @@ impl Scene {
         let gaze_pitch = if self.aero3_look {
             self.pitch
         } else {
-            let city_lift = if is_mountain { 3.5 } else if self.place == "mumbai" { 2.5 } else { 0.0 };
-            let lift = (3.4 + 2.6 * self.dark() + city_lift) * flight::RAD;
-            // Aerodynamic banking perspective:
-            // - Turning INWARD toward the window (`inward_bank > 0`) dips wing & gaze deeper into the ground/city!
-            // - Turning AWAY from the window (`inward_bank < 0`) lifts wing & opens gaze high into the sky/stars/moon!
+            // Consistent natural passenger-window horizon (~40% sky & upper clouds, ~60% sharp 3D city & 737 wing)
+            // across all 8 cities during the 80%+ straight normal flight. Since `aircraft` already rolls the side
+            // window by `bank_cmd`, add only a gentle `0.22` head-follow so inward turns show more ground without
+            // ever pushing the sky/horizon off the top window bezel!
+            let base_normal_pitch = if is_mountain { 2.4 * flight::RAD } else { (4.4 - 1.1 * self.dark()) * flight::RAD };
             let inward_bank = side * (bank_cmd - ride.roll);
-            let bank_gaze = inward_bank * 0.40;
-            (self.pitch - lift + bank_gaze).clamp(-5.0 * flight::RAD, 24.0 * flight::RAD)
+            let bank_gaze = inward_bank * 0.22;
+            (base_normal_pitch + bank_gaze).clamp(-5.0 * flight::RAD, 15.5 * flight::RAD)
         };
         // Physical 3-window cabin wall optics (off-axis window-wall frustum slicing):
         // One viewer inside the room looks out through 3 side-by-side cabin windows separated by dark
@@ -1764,11 +1774,13 @@ impl Renderer {
         // aero-3 terrain.ts: imagery keeps Babylon's default anisotropy 4, lights and water drop to 1.
         // Without it aero-rs would skip filtering work aero-3 pays for. wgpu clamps it to 1 where
         // the adapter lacks ANISOTROPIC_FILTERING; the RUN line says which.
+        // 16x anisotropic filtering in `aero-rs` scenic look (4x in `--look aero3` benchmark parity)
+        // keeps oblique aerial streets, coastlines, and urban blocks razor-sharp out to the horizon!
         let aniso = device.create_sampler(&wgpu::SamplerDescriptor {
             mag_filter: wgpu::FilterMode::Linear,
             min_filter: wgpu::FilterMode::Linear,
             mipmap_filter: wgpu::MipmapFilterMode::Linear,
-            anisotropy_clamp: 4,
+            anisotropy_clamp: if scene.aero3_look { 4 } else { 16 },
             ..Default::default()
         });
         let patches = [&scene.ground.near, &scene.ground.far]
@@ -3580,7 +3592,11 @@ impl ApplicationHandler for App {
         };
         surface.configure(&device, &config);
         let info = adapter.get_info();
-        let aniso = if adapter.get_downlevel_capabilities().flags.contains(wgpu::DownlevelFlags::ANISOTROPIC_FILTERING) { 4 } else { 1 };
+        let aniso = if adapter.get_downlevel_capabilities().flags.contains(wgpu::DownlevelFlags::ANISOTROPIC_FILTERING) {
+            if self.args.aero3_look { 4 } else { 16 }
+        } else {
+            1
+        };
         let bench_mode = self.args.aero3_look || self.args.seconds.is_some() || self.args.csv.is_some();
         if bench_mode {
             let mut scene = Scene::load(&self.args);
@@ -4545,7 +4561,7 @@ mod tests {
         let after_high = scene.flight_sec(t_anchor2);
         assert!((after_high - before_high).abs() < 1e-9, "flight_sec jumped on climb: {before_high} -> {after_high}");
         let high_advance = scene.flight_sec(t_anchor2 + 10.0) - after_high;
-        assert!(high_advance > low_advance * 2.2, "high-sky speed ({high_advance:.2}) must exceed low-ground speed ({low_advance:.2})");
+        assert!(high_advance > low_advance * 1.45, "high-sky speed ({high_advance:.2}) must exceed low-ground speed ({low_advance:.2})");
 
         // 4. Blind mode (`mode: "blind"`) keeps `blank == false` so the 3D scene renders behind the moving shade,
         // while `"standby"` sets `blank == true`.
@@ -4569,11 +4585,11 @@ mod tests {
         a.ride = true;
         let mut scene = super::Scene::load(&a);
 
-        // Compare level flight (`ride = false`) vs coordinated S-curve banking (`ride = true`) across one full orbit.
+        // Compare level flight (`ride = false`) vs coordinated S-curve banking (`ride = true`) across one full calm airliner loop (~2,250 s).
         scene.ride = false;
         let mut level_min_y = 1.0f32;
         let mut level_max_y = -1.0f32;
-        for i in 0..120 {
+        for i in 0..480 {
             let t = 1_790_000_000.0 + i as f64 * 5.0;
             let f = scene.frame(t, 1920, 1080);
             let right = glam::Vec3::new(f.right[0], f.right[1], f.right[2]);
@@ -4586,7 +4602,7 @@ mod tests {
         scene.ride = true;
         let mut banked_min_y = 1.0f32;
         let mut banked_max_y = -1.0f32;
-        for i in 0..120 {
+        for i in 0..480 {
             let t = 1_790_000_000.0 + i as f64 * 5.0;
             let f = scene.frame(t, 1920, 1080);
             let right = glam::Vec3::new(f.right[0], f.right[1], f.right[2]);
@@ -4598,7 +4614,7 @@ mod tests {
         // Inward turns dip gaze deeper into the ground (`banked_min_y` substantially below `level_min_y`),
         // and outward turns lift gaze higher into the sky (`banked_max_y` substantially above `level_max_y`)!
         assert!(banked_min_y < level_min_y - 0.14, "inward turn did not dip toward ground: {banked_min_y} vs {level_min_y}");
-        assert!(banked_max_y > level_max_y + 0.12, "outward turn did not lift toward sky: {banked_max_y} vs {level_max_y}");
+        assert!(banked_max_y > level_max_y + 0.09, "outward turn did not lift toward sky: {banked_max_y} vs {level_max_y}");
 
         // ShuffledDeck never repeats any city back-to-back across 40 consecutive departures.
         let mut salt = 7u64;

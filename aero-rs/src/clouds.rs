@@ -23,7 +23,7 @@ pub const CELL: u32 = 256;
 /// Babylon's SpriteManager default epsilon: the inset of each cell's UVs.
 const EPS: f32 = 0.01;
 /// aero-3's SpriteManager capacity (2500) plus headroom for the altitude-aware under-plane cloud sea.
-pub const MAX: usize = 3400;
+pub const MAX: usize = 4000;
 
 struct Tier {
     r0: f64,
@@ -77,6 +77,8 @@ struct Puff {
     flip: bool,
     /// Dedicated under-plane cloud sea layer: fades in smoothly when aircraft climbs above cloud-floor altitude.
     under_deck: bool,
+    /// Flight-level wisp / upper-canopy cloud: feathers smoothly when the aircraft flies right THROUGH the cloud!
+    through_wisp: bool,
 }
 
 /// What lights the deck this frame. `to_sun`/`to_moon` are unit vectors; `dark` 0 day, 1 night.
@@ -187,6 +189,7 @@ impl Clouds {
                         cell,
                         flip,
                         under_deck: false,
+                        through_wisp: false,
                     });
                 }
             }
@@ -201,6 +204,12 @@ impl Clouds {
             let under_clusters: usize = 165;
             let under_wrap = 62_000.0;
             let tone_base = 1.0 - w.grey * 0.16;
+            // Anchor multi-layer vertical stratification around the aircraft's cruise reference `ref_y`
+            // so EVERY destination (from low-deck Mumbai/Chicago to high-elevation Denver/Himalayas)
+            // consistently gets clouds BELOW (`under_deck`), wisps AT flight level (`through_wisp`),
+            // and a broken cloud canopy ABOVE!
+            let ref_y = under.unwrap_or(deck_m + 1_650.0);
+            let under_base_y = (ref_y - 1_150.0).min(deck_m + 350.0);
             for c_idx in 0..under_clusters {
                 // Stratified golden-angle distribution + organic cloud-street /patch clumping so a lush
                 // 3D stratocumulus blanket drifts right beneath the 737 wing with scenic gaps to the city below!
@@ -214,7 +223,7 @@ impl Clouds {
                 if patch < 0.18 && urng.next() < 0.70 {
                     continue;
                 }
-                let cy = deck_m + (urng.next() - 0.40) * 820.0;
+                let cy = under_base_y + (urng.next() - 0.40) * 720.0;
                 let base_size = (3_000.0 + urng.next() * 4_200.0) * w.size.clamp(0.90, 1.38);
                 let sub_puffs = 4 + (urng.next() * 3.0).floor() as u32;
                 for i in 0..sub_puffs {
@@ -247,6 +256,73 @@ impl Clouds {
                         cell,
                         flip,
                         under_deck: true,
+                        through_wisp: false,
+                    });
+                }
+            }
+
+            // 2. Upper Cloud Canopy ABOVE the airplane (`+1,400..+3,800 m` above `deck_m`) AND
+            //    Flight-Level Clouds to fly right THROUGH (`+100..+1,250 m` around cruise band):
+            //    gives natural 3D depth with clouds ABOVE when low, mist wisps sweeping right past
+            //    the 737 wingtip when climbing/descending THROUGH the cloud layer, and clouds BELOW when high!
+            let canopy_clusters: usize = 54;
+            for c_idx in 0..canopy_clusters {
+                let frac = (c_idx as f64 + 0.5) / canopy_clusters as f64;
+                let a = c_idx as f64 * 2.399_963_229_728_653 + 1.7 + (urng.next() - 0.5) * 0.5;
+                let is_through_band = c_idx % 2 == 0;
+                let r = if is_through_band {
+                    550.0 + frac.sqrt() * 21_000.0
+                } else {
+                    2_200.0 + frac.sqrt() * 44_000.0
+                };
+                let (cx, cz) = (center.0 + a.cos() * r, center.1 + a.sin() * r);
+                let cy = if is_through_band {
+                    // Sits right around `ref_y` (-450..+550 m) so the plane climbs & descends THROUGH them!
+                    ref_y - 450.0 + urng.next() * 1_000.0
+                } else {
+                    // High broken canopy drifting ABOVE the aircraft in every destination!
+                    ref_y + 900.0 + urng.next() * 1_650.0
+                };
+                let base_size = if is_through_band {
+                    1_500.0 + urng.next() * 2_100.0
+                } else {
+                    3_200.0 + urng.next() * 4_400.0
+                };
+                let sub_puffs = 3 + (urng.next() * 3.0).floor() as u32;
+                for i in 0..sub_puffs {
+                    if puffs.len() >= MAX {
+                        break;
+                    }
+                    let theta = urng.next() * PI * 2.0;
+                    let off_r = if i == 0 { 0.0 } else { (0.20 + urng.next() * 0.65) * base_size };
+                    let (x, z) = (cx + theta.cos() * off_r, cz + theta.sin() * off_r);
+                    let size = base_size * if i == 0 { 1.25 } else { 0.82 + urng.next() * 0.48 };
+                    let squash = if is_through_band { 0.52 } else { 0.36 + urng.next() * 0.14 };
+                    let lowest = ground_at(x, z) + drop(x, z) + 950.0;
+                    let y = lowest.max(cy + (urng.next() - 0.5) * 380.0);
+                    let cell = if is_through_band {
+                        if urng.next() < 0.55 { 2 } else { 0 }
+                    } else if urng.next() < 0.75 {
+                        0
+                    } else {
+                        2
+                    };
+                    let nrm = normalize([(x - cx) * 0.35, base_size * 0.75, (z - cz) * 0.35]);
+                    puffs.push(Puff {
+                        x,
+                        z,
+                        y,
+                        alpha: if is_through_band { 0.24 + urng.next() * 0.22 } else { 0.36 + urng.next() * 0.28 },
+                        shade: (0.93 + 0.07 * urng.next()) * tone_base,
+                        normal: nrm,
+                        wrap: if is_through_band { 28_000.0 } else { 58_000.0 },
+                        w: size,
+                        h: size * squash,
+                        angle: (urng.next() - 0.5) * 0.28,
+                        cell,
+                        flip: urng.next() < 0.5,
+                        under_deck: false,
+                        through_wisp: is_through_band,
                     });
                 }
             }
@@ -301,13 +377,24 @@ impl Clouds {
             let far = (pos[0] - l.eye[0]).hypot(pos[2] - l.eye[2]);
             // Raised to the horizon line, the near tier's stacked puffs read at range as little boxes:
             // thin them past 22 km so a far tower is one soft mass.
-            let thin = if p.under_deck {
-                // Keep the under-plane cloud sea lush right below the wing and taper gently toward the horizon.
-                (1.0 - 0.45 * smoothstep(38_000.0, 68_000.0, far)) * l.under_deck_gain.clamp(0.0, 1.0)
-            } else if self.under && p.wrap < 60_000.0 {
-                1.0 - 0.65 * smoothstep(22_000.0, 42_000.0, far)
+            // Feather close flight-level cloud wisps smoothly over `55..380 m` from the cabin eye
+            // so flying RIGHT THROUGH a cloud produces silky enveloping cloud mist past the 737 wingtip
+            // without any hard 10 m near-plane quad pop!
+            let dist_3d = ((pos[0] - l.eye[0]).powi(2) + (pos[1] - l.eye[1]).powi(2) + (pos[2] - l.eye[2]).powi(2)).sqrt();
+            let near_feather = if p.through_wisp || self.under {
+                smoothstep(45.0, 360.0, dist_3d)
             } else {
                 1.0
+            };
+            let thin = if p.under_deck {
+                // Keep the under-plane cloud sea lush right below the wing and taper gently toward the horizon.
+                (1.0 - 0.45 * smoothstep(38_000.0, 68_000.0, far)) * l.under_deck_gain.clamp(0.0, 1.0) * near_feather
+            } else if p.through_wisp {
+                (1.0 - 0.55 * smoothstep(16_000.0, 27_000.0, far)) * near_feather
+            } else if self.under && p.wrap < 60_000.0 {
+                (1.0 - 0.65 * smoothstep(22_000.0, 42_000.0, far)) * near_feather
+            } else {
+                near_feather
             };
             let alpha = (p.alpha * density).min(0.95) * thin * edge.max(0.0) * (1.0 - smoothstep(190_000.0, 300_000.0, far));
             if alpha <= 0.01 {

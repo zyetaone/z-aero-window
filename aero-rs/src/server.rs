@@ -1945,15 +1945,15 @@ const ADMIN_HTML: &str = r##"<!doctype html>
         <span id="alt-val">Auto</span>
       </div>
       <div class="chips" style="margin:8px 0">
-        <button class="sm" onclick="setSpeed(0.65)" id="sp-065">0.65× Calm</button>
-        <button class="sm" onclick="setSpeed(1.15)" id="sp-115">1.15× Cruise</button>
-        <button class="sm" onclick="setSpeed(1.65)" id="sp-165">1.65× Brisk</button>
-        <button class="sm" onclick="setSpeed(2.30)" id="sp-230">2.30× Fast</button>
+        <button class="sm" onclick="setSpeed(0.65)" id="sp-065">0.65× Slow</button>
+        <button class="sm" onclick="setSpeed(1.00)" id="sp-115">1.00× Airliner Cruise</button>
+        <button class="sm" onclick="setSpeed(1.45)" id="sp-165">1.45× Brisk</button>
+        <button class="sm" onclick="setSpeed(2.00)" id="sp-230">2.00× Fast</button>
       </div>
       <div class="row">
         <label>Cruise Speed</label>
-        <input type="range" id="speed-range" min="0.3" max="3.0" step="0.05" value="1.15" oninput="onSpeedSlide(this.value)">
-        <span id="speed-val">1.15×</span>
+        <input type="range" id="speed-range" min="0.3" max="2.5" step="0.05" value="1.00" oninput="onSpeedSlide(this.value)">
+        <span id="speed-val">1.00×</span>
       </div>
       <div class="chips" style="margin-top:8px">
         <button class="sm" onclick="setDir(null)" id="dir-auto">Auto Orbit</button>
@@ -2476,14 +2476,14 @@ function renderUI() {
   document.getElementById("dir-auto").className = state.dir === null ? "active" : "";
   document.getElementById("dir-right").className = state.dir === "right" ? "active" : "";
   document.getElementById("dir-left").className = state.dir === "left" ? "active" : "";
-  const spd = state.speed ?? 1.15;
+  const spd = state.speed ?? 1.00;
   const effSpd = spd * altSpeedFactor(agl);
   document.getElementById("speed-range").value = spd;
   document.getElementById("speed-val").textContent = spd.toFixed(2) + "×";
-  document.getElementById("sp-065").className = Math.abs(spd - 0.65) < 0.04 ? "active" : "";
-  document.getElementById("sp-115").className = Math.abs(spd - 1.15) < 0.04 ? "active" : "";
-  document.getElementById("sp-165").className = Math.abs(spd - 1.65) < 0.04 ? "active" : "";
-  document.getElementById("sp-230").className = Math.abs(spd - 2.30) < 0.04 ? "active" : "";
+  document.getElementById("sp-065").className = "sm" + (Math.abs(spd - 0.65) < 0.04 ? " active" : "");
+  document.getElementById("sp-115").className = "sm" + (Math.abs(spd - 1.00) < 0.04 ? " active" : "");
+  document.getElementById("sp-165").className = "sm" + (Math.abs(spd - 1.45) < 0.04 ? " active" : "");
+  document.getElementById("sp-230").className = "sm" + (Math.abs(spd - 2.00) < 0.04 ? " active" : "");
   document.getElementById("alt-spd-note").textContent = `Effective: ${effSpd.toFixed(2)}× at ${(agl/1000).toFixed(1)} km`;
   const wingOn = state.wing !== false;
   const rideOn = state.ride !== false;
