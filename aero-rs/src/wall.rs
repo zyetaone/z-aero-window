@@ -50,6 +50,8 @@ pub struct Wall {
     /// The operator's playlist (media ids or stream URLs) and the cabin's volume, 0..1.
     pub audio: Vec<String>,
     pub volume: Option<f64>,
+    /// Optional cabin ambience mix (0..1) underneath operator music (None = default: on when no music, ducked or off with music).
+    pub ambience: Option<f64>,
     /// Optional 3-panel parallax tuning: outer pane yaw angle in degrees (0..40) and fuselage row spread (0..2.5).
     pub yaw_deg: Option<f64>,
     pub seat_spread: Option<f64>,
@@ -140,6 +142,7 @@ pub fn parse(body: &str) -> Option<Wall> {
         mode: name(f("mode"), |s| matches!(s, "blind" | "standby" | "projection")).ok()?,
         audio,
         volume: num(g("volume"), 0.0, 1.0).ok()?,
+        ambience: num(g("ambience"), 0.0, 1.0).ok()?,
         yaw_deg: num(f("yawDeg"), 0.0, 40.0).ok()?,
         seat_spread: num(f("seatSpread"), 0.0, 2.5).ok()?,
     })

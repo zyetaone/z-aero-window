@@ -94,6 +94,7 @@ struct Args {
     facades: bool,
     tracks: Vec<String>,
     volume: f64,
+    ambience: Option<f64>,
     /// plan.ts: with no place pinned a wall pane follows the day's rotation; with no clock pinned
     /// the sun stands where it really does. `live` is this run's answer for the clock.
     follow_place: bool,
@@ -173,6 +174,7 @@ fn args() -> Args {
         paint_roads: num("--paint-roads") != Some(0.0),
         tracks: vec![],
         volume: 0.6,
+        ambience: None,
         seat: get("--seat").filter(|s| ["behind", "over", "ahead"].contains(&s.as_str())),
         follow_place: on_wall_mode && get("--place").is_none(),
         live_clock: num("--clock").is_none() && (on_wall_mode || get("--clock").as_deref() == Some("live") || standalone_live),
@@ -187,7 +189,7 @@ fn args() -> Args {
         scale: num("--scale").unwrap_or(1.0).clamp(1.0, 3.0),
         speed: num("--speed").unwrap_or(1.45).clamp(0.4, 4.0),
         serve,
-        video: None,
+        video: get("--video"),
     }
 }
 
@@ -217,7 +219,8 @@ impl Args {
             blind_mode: w.mode.as_deref() == Some("blind"),
             projection: w.mode.as_deref() == Some("projection") || (w.mode.is_none() && self.projection),
             tracks: w.audio.clone(),
-            volume: w.volume.unwrap_or(0.6),
+            volume: w.volume.unwrap_or(self.volume),
+            ambience: w.ambience.or(self.ambience),
             scale: w.scale.unwrap_or(self.scale).clamp(1.0, 3.0),
             video: w.video.clone(),
             ..self.clone()
@@ -706,9 +709,15 @@ impl Scene {
         };
         let vp = proj * view_lh(eye, fwd, up);
         let (moon, _, _, moon_share) = self.moon();
+        let pane_slice = match wall_idx {
+            Some(-1) => 1u32,
+            Some(0) => 2u32,
+            Some(1) => 3u32,
+            _ => 0u32,
+        };
         let mut qr_meta = [[0u32; 4]; 8];
         qr_meta[7][2] = u32::from(self.projection);
-        qr_meta[7][3] = u32::from(!self.show_wing);
+        qr_meta[7][3] = u32::from(!self.show_wing) | (pane_slice << 1);
         FrameUniform {
             view_proj: vp.to_cols_array_2d(),
             inv_view_proj: vp.inverse().to_cols_array_2d(),
@@ -733,6 +742,19 @@ impl Scene {
             // w: the sky's own high cloud: whole part its cover in hundredths (the day's cirrus tier), fraction its kind.
             ui: [0.0, self.clock as f32, 0.0, (self.weather.cover[2] * 40.0).min(99.0).floor() as f32 + (flight::hash(self.weather.seed + 21.0) * 0.98) as f32],
         }
+    }
+
+    /// Live flight telemetry snapshot `(alt_agl_m, bank_rad, turbulence, rain, bolt)` for the 24 kHz cabin audio synth.
+    fn cabin_telemetry(&self, sec: f64) -> (f32, f32, f32, f32, f32) {
+        let fsec = self.flight_sec(sec);
+        let p = self.track.pose(fsec);
+        let fly = self.ride && !self.aero3_look;
+        let m = if fly { flight::manoeuvre(self.weather.seed, fsec) } else { flight::Manoeuvre { bank: 0.0, pitch: 0.0, climb_m: 0.0 } };
+        let agl = (self.smooth_y.get().unwrap_or(self.ground_m + 1_800.0) - self.ground_m).max(200.0);
+        let ride = if self.ride { flight::ride_at(self.weather.seed, sec, self.weather.turbulence, agl) } else { flight::Ride { pitch: 0.0, roll: 0.0, heave_m: 0.0 } };
+        let bank = (p.bank + m.bank + ride.roll) as f32;
+        let bolt = self.bolt(sec).map_or(0.0, |b| b.0 as f32);
+        (agl as f32, bank, self.weather.turbulence as f32, self.weather.rain as f32, bolt)
     }
 
     fn elevation_deg(&self) -> f32 {
@@ -848,8 +870,17 @@ struct Renderer {
     post: Option<Post>,
     bloom: bool,
     scale: f64,
-    /// Optional 3-window side-by-side compositor (`--triptych`).
+    /// Optional 3-window side-by-side compositor (`--triptych`) and in-glass 1280×720 video streamer.
     triptych: Option<TriptychGpu>,
+    video_gpu: VideoGpu,
+}
+
+struct VideoGpu {
+    tex: wgpu::Texture,
+    bind: wgpu::BindGroup,
+    pipe: wgpu::RenderPipeline,
+    cabin: wgpu::RenderPipeline,
+    seq: std::cell::Cell<u64>,
 }
 
 struct TriptychGpu {
@@ -1257,6 +1288,37 @@ impl Renderer {
                 sampler: sampler.clone(),
             }
         });
+        let video_gpu = {
+            let tex = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("video-1280x720"),
+                size: wgpu::Extent3d { width: audio::VIDEO_W, height: audio::VIDEO_H, depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8UnormSrgb,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            });
+            let view = tex.create_view(&Default::default());
+            let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: None,
+                layout: &patch_layout,
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&view) },
+                    wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&view) },
+                    wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&view) },
+                    wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::Sampler(&sampler) },
+                    wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::Sampler(&sampler) },
+                ],
+            });
+            VideoGpu {
+                tex,
+                bind,
+                pipe: fs_pipe(&ground_layout, "video_fs", None),
+                cabin: fs_pipe(&sky_layout, "cabin_fs", Some(wgpu::BlendState::ALPHA_BLENDING)),
+                seq: std::cell::Cell::new(0),
+            }
+        };
         // Buildings: one mesh, one draw (aero-3's single Mesh), both faces (backFaceCulling false),
         // in the opaque pass after the ground. Babylon's textures keep their default anisotropy 4:
         // lit rooms and relief mipped and repeating, the occlusion ramp unmipped and clamped.
@@ -1395,7 +1457,7 @@ impl Renderer {
         });
         // The cabin: the blind and the tap clock, one triangle over everything, drawn only while either shows.
         let cabin = pipeline(&lamp_pl, "sky_vs", "cabin_fs", &[], false, wgpu::CompareFunction::Always, Some(wgpu::BlendState::ALPHA_BLENDING), tri);
-        Renderer { device, queue, format, msaa, uniform, frame_bind, sky, ground, patches, cloud, cloud_bind, building, city, lamp, lamps, star, stars, tree, trees, haze_pipe, haze, cabin, wing_pipe, wing, cards, color, depth, post, bloom: scene.bloom, scale: scene.scale, close_bind, triptych }
+        Renderer { device, queue, format, msaa, uniform, frame_bind, sky, ground, patches, cloud, cloud_bind, building, city, lamp, lamps, star, stars, tree, trees, haze_pipe, haze, cabin, wing_pipe, wing, cards, color, depth, post, bloom: scene.bloom, scale: scene.scale, close_bind, triptych, video_gpu }
     }
 
     fn resize(&mut self, w: u32, h: u32) {
@@ -1416,6 +1478,98 @@ impl Renderer {
 
     fn pane_dims(&self, total_w: u32, total_h: u32) -> (u32, u32) {
         self.triptych.as_ref().map_or((total_w, total_h), |t| (t.pane_w, t.pane_h))
+    }
+
+    /// Upload any newly decoded 1280×720 RGBA frame from `stream`; returns true when in-glass video is active.
+    fn sync_video(&self, stream: Option<&audio::VideoStream>) -> bool {
+        let Some(s) = stream else { return false };
+        if !s.has_frame() {
+            return false;
+        }
+        if let Some((seq, rgba)) = s.take_newer(self.video_gpu.seq.get()) {
+            self.queue.write_texture(
+                wgpu::TexelCopyTextureInfo { texture: &self.video_gpu.tex, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+                &rgba,
+                wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(4 * audio::VIDEO_W), rows_per_image: Some(audio::VIDEO_H) },
+                wgpu::Extent3d { width: audio::VIDEO_W, height: audio::VIDEO_H, depth_or_array_layers: 1 },
+            );
+            self.video_gpu.seq.set(seq);
+        }
+        true
+    }
+
+    fn draw_video(&self, out: &wgpu::TextureView, frame: &FrameUniform) {
+        self.queue.write_buffer(&self.uniform, 0, bytemuck::bytes_of(frame));
+        let cabin_on = frame.ui[0] > 0.001 || frame.ui[2] > 0.5 || frame.look[3] > 0.0 || frame.qr[7][1] != 0;
+        let mut enc = self.device.create_command_encoder(&Default::default());
+        let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: None,
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: out,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store },
+            })],
+            ..Default::default()
+        });
+        if frame.groups[3] < 0.5 {
+            pass.set_bind_group(0, &self.frame_bind, &[]);
+            pass.set_bind_group(1, &self.video_gpu.bind, &[]);
+            pass.set_pipeline(&self.video_gpu.pipe);
+            pass.draw(0..3, 0..1);
+            if cabin_on {
+                pass.set_pipeline(&self.video_gpu.cabin);
+                pass.draw(0..3, 0..1);
+            }
+        } else if frame.ui[0] > 0.5 {
+            pass.set_bind_group(0, &self.frame_bind, &[]);
+            pass.set_pipeline(&self.video_gpu.cabin);
+            pass.draw(0..3, 0..1);
+        }
+        drop(pass);
+        self.queue.submit([enc.finish()]);
+    }
+
+    fn draw_triptych_video(&self, out: &wgpu::TextureView, total_w: u32, total_h: u32, frames: &[FrameUniform; 3]) {
+        let Some(t) = self.triptych.as_ref() else { return };
+        let (pw, ph, pad, gap) = triptych_metrics(total_w, total_h);
+        {
+            let mut enc = self.device.create_command_encoder(&Default::default());
+            let _pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: None,
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: out,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color { r: 0.004, g: 0.005, b: 0.008, a: 1.0 }), store: wgpu::StoreOp::Store },
+                })],
+                ..Default::default()
+            });
+            drop(_pass);
+            self.queue.submit([enc.finish()]);
+        }
+        for (idx, frame) in frames.iter().enumerate() {
+            self.draw_video(&t.pane_view, frame);
+            let mut enc = self.device.create_command_encoder(&Default::default());
+            let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: None,
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: out,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
+                })],
+                ..Default::default()
+            });
+            let x = pad + (idx as u32) * (pw + gap);
+            pass.set_viewport(x as f32, pad as f32, pw as f32, ph as f32, 0.0, 1.0);
+            pass.set_bind_group(0, &self.frame_bind, &[]);
+            pass.set_bind_group(1, &t.bind, &[]);
+            pass.set_pipeline(&t.blit);
+            pass.draw(0..3, 0..1);
+            drop(pass);
+            self.queue.submit([enc.finish()]);
+        }
     }
 
     /// Render all 3 cabin windows (`Left | Center | Right`) side-by-side onto `out` separated by dark cabin mullions.
@@ -1514,7 +1668,7 @@ impl Renderer {
             pass.set_bind_group(0, &self.frame_bind, &[]);
             pass.set_pipeline(&self.sky);
             pass.draw(0..3, 0..1);
-            if let Some((vb, ib, n)) = self.wing.as_ref().filter(|_| frame.qr[7][3] == 0) {
+            if let Some((vb, ib, n)) = self.wing.as_ref().filter(|_| (frame.qr[7][3] & 1) == 0) {
                 pass.set_pipeline(&self.wing_pipe);
                 pass.set_vertex_buffer(0, vb.slice(..));
                 pass.set_index_buffer(ib.slice(..), wgpu::IndexFormat::Uint32);
@@ -1661,16 +1815,32 @@ fn shot(a: &Args, path: &str) {
         }
         f
     };
+    let vid_stream = a.video.as_deref().and_then(|id| audio::VideoStream::start(a.wall.as_deref(), id, 0.0, true));
+    if let Some(ref vs) = vid_stream {
+        let t0 = Instant::now();
+        while !vs.has_frame() && t0.elapsed().as_secs_f64() < 4.5 {
+            std::thread::sleep(std::time::Duration::from_millis(40));
+        }
+    }
+    let video_ready = r.sync_video(vid_stream.as_ref());
     if a.triptych {
         let f_l = decorate(scene.frame_pane(sec, pw, ph, Some(-1)), false);
-        let f_c = decorate(scene.frame_pane(sec, pw, ph, Some(0)), false);
-        let f_r = decorate(scene.frame_pane(sec, pw, ph, Some(1)), true);
-        let cards = scene.cards(sec, f_c.eye);
-        r.draw_triptych(&out.create_view(&Default::default()), w, h, &[f_l, f_c, f_r], cards, true);
+        let f_c = decorate(scene.frame_pane(sec, pw, ph, Some(0)), true);
+        let f_r = decorate(scene.frame_pane(sec, pw, ph, Some(1)), false);
+        if video_ready {
+            r.draw_triptych_video(&out.create_view(&Default::default()), w, h, &[f_l, f_c, f_r]);
+        } else {
+            let cards = scene.cards(sec, f_c.eye);
+            r.draw_triptych(&out.create_view(&Default::default()), w, h, &[f_l, f_c, f_r], cards, true);
+        }
     } else {
         let f = decorate(scene.frame(sec, w, h), true);
-        let cards = scene.cards(sec, f.eye);
-        r.draw(&out.create_view(&Default::default()), &f, cards, true);
+        if video_ready {
+            r.draw_video(&out.create_view(&Default::default()), &f);
+        } else {
+            let cards = scene.cards(sec, f.eye);
+            r.draw(&out.create_view(&Default::default()), &f, cards, true);
+        }
     }
     let buf = r.device.create_buffer(&wgpu::BufferDescriptor { label: None, size: (w * h * 4) as u64, usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ, mapped_at_creation: false });
     let mut enc = r.device.create_command_encoder(&Default::default());
@@ -1714,8 +1884,12 @@ struct App {
     occluded_flag: std::sync::Arc<std::sync::atomic::AtomicBool>,
     notified_ready: bool,
     touch: Touch,
-    sound: Option<audio::Sound>,
-    video: Option<audio::Sound>,
+    cabin_ctrl: audio::CabinControl,
+    cabin_sound: Option<audio::Sound>,
+    music: Option<audio::Sound>,
+    video: Option<audio::VideoStream>,
+    chime_seq: u32,
+    prev_agl: Option<(Instant, f32)>,
     thermal: meter::ThermalGuard,
     /// Pre-encoded 29×29 `/admin` QR matrix (slot [7][1] toggled when shown), hide deadline, and local browser URL.
     qr_bits: Option<[[u32; 4]; 8]>,
@@ -2051,26 +2225,25 @@ impl App {
                 a.wall = Some(live_origin);
             }
             (self.slot, self.last_wall) = (flight::slot_at(due), Some(w.clone()));
-            // Start or stop fullscreen mpv/ffplay video or audio stream immediately.
+            // Start or stop in-glass video stream and music playlist; dynamic cabin synth stays warm & live!
             let prev_tracks = self.args.tracks.clone();
             let prev_video = self.args.video.clone();
             let prev_vol = self.args.volume;
             let prev_blank = self.args.blank;
-            if a.video.is_some() {
-                a.blank = true;
-            }
-            let media_changed = a.video != prev_video || a.tracks != prev_tracks || (a.volume - prev_vol).abs() > 0.01 || a.blank != prev_blank;
-            if media_changed {
+            let video_changed = a.video != prev_video || ((a.volume - prev_vol).abs() > 0.02 && a.video.is_some());
+            let music_changed = a.tracks != prev_tracks || (a.volume - prev_vol).abs() > 0.02 || a.blank != prev_blank || a.video.is_some() != prev_video.is_some();
+            if video_changed {
                 self.video = None;
-                self.sound = None;
-                if let Some(v) = video_for(&a) {
-                    self.video = Some(v);
-                    a.blank = true;
-                } else {
-                    self.sound = sound_for(&a);
+                self.video = video_for(&a);
+            }
+            if music_changed {
+                self.music = None;
+                if self.video.is_none() {
+                    self.music = music_for(&a);
                 }
             }
-            (self.args.tracks, self.args.video, self.args.volume, self.args.blank) = (a.tracks.clone(), a.video.clone(), a.volume, a.blank);
+            (self.args.tracks, self.args.video, self.args.volume, self.args.ambience, self.args.blank) =
+                (a.tracks.clone(), a.video.clone(), a.volume, a.ambience, a.blank);
             self.blank_flag.store(a.blank, std::sync::atomic::Ordering::Relaxed);
             if let Some(o) = &a.wall {
                 report_unmet(&w, o);
@@ -2149,6 +2322,7 @@ impl App {
         self.renderer = Some(Renderer::new(r.device.clone(), r.queue.clone(), cfg.format, self.args.msaa, &scene, cfg.width, cfg.height));
         scene.release_uploaded();
         self.scene = Some(scene);
+        self.chime_seq = self.chime_seq.wrapping_add(1);
         (self.touch.target, self.touch.departing, self.next_place) = (0.0, false, None);
     }
 }
@@ -2225,7 +2399,8 @@ impl ApplicationHandler for App {
 
     /// The loop is ending (on macOS the process exits without dropping the app): stop the players.
     fn exiting(&mut self, _el: &ActiveEventLoop) {
-        self.sound = None;
+        self.cabin_sound = None;
+        self.music = None;
         self.video = None;
     }
 
@@ -2256,6 +2431,17 @@ impl ApplicationHandler for App {
                     s.show_wing = !s.show_wing;
                     eprintln!("aero-rs: wing visible={}", s.show_wing);
                 }
+            }
+            WindowEvent::KeyboardInput { event: KeyEvent { logical_key: Key::Character(ref ch), state: ElementState::Pressed, .. }, .. } if ch.eq_ignore_ascii_case("g") => {
+                self.chime_seq = self.chime_seq.wrapping_add(1);
+                eprintln!("aero-rs: cabin chime");
+            }
+            WindowEvent::KeyboardInput { event: KeyEvent { logical_key: Key::Character(ref ch), state: ElementState::Pressed, .. }, .. }
+                if ch.eq_ignore_ascii_case("v") && self.video.is_some() =>
+            {
+                self.video = None;
+                self.args.video = None;
+                eprintln!("aero-rs: stopped in-glass video -> returning to 3D flight");
             }
             // Standalone/windowed preview shortcuts (disabled on wall-synced kiosk panes).
             WindowEvent::KeyboardInput { event: KeyEvent { logical_key, state: ElementState::Pressed, .. }, .. } if !self.args.wall_locked => match logical_key {
@@ -2450,17 +2636,55 @@ impl ApplicationHandler for App {
                     f
                 };
                 let out_view = frame.texture.create_view(&Default::default());
+                let video_live = r.sync_video(self.video.as_ref());
                 if self.args.triptych {
                     let f_l = apply_overlays(scene.frame_pane(sec, pw, ph, Some(-1)), false);
                     let f_c = apply_overlays(scene.frame_pane(sec, pw, ph, Some(0)), true);
                     let f_r = apply_overlays(scene.frame_pane(sec, pw, ph, Some(1)), false);
-                    let cards = scene.cards(sec, f_c.eye);
-                    r.draw_triptych(&out_view, cfg.width, cfg.height, &[f_l, f_c, f_r], cards, allow_bloom);
+                    if video_live {
+                        r.draw_triptych_video(&out_view, cfg.width, cfg.height, &[f_l, f_c, f_r]);
+                    } else {
+                        let cards = scene.cards(sec, f_c.eye);
+                        r.draw_triptych(&out_view, cfg.width, cfg.height, &[f_l, f_c, f_r], cards, allow_bloom);
+                    }
                 } else {
                     let f = apply_overlays(scene.frame(sec, pw, ph), true);
-                    let cards = scene.cards(sec, f.eye);
-                    r.draw(&out_view, &f, cards, allow_bloom);
+                    if video_live {
+                        r.draw_video(&out_view, &f);
+                    } else {
+                        let cards = scene.cards(sec, f.eye);
+                        r.draw(&out_view, &f, cards, allow_bloom);
+                    }
                 }
+                // Feed live flight, weather, lightning, blind & volume state into the 24 kHz cabin DSP synthesizer!
+                let (agl, bank_rad, turbulence, rain, bolt) = scene.cabin_telemetry(sec);
+                let now_i = Instant::now();
+                let climb_mps = match self.prev_agl {
+                    Some((t_prev, y_prev)) => {
+                        let dt = now_i.duration_since(t_prev).as_secs_f32();
+                        if dt > 0.004 { ((agl - y_prev) / dt).clamp(-25.0, 25.0) } else { 0.0 }
+                    }
+                    None => 0.0,
+                };
+                self.prev_agl = Some((now_i, agl));
+                let cabin_vol = if video_live || self.args.blank || !self.args.audio {
+                    0.0
+                } else if !self.args.tracks.is_empty() {
+                    (self.args.ambience.unwrap_or(0.24) * self.args.volume) as f32
+                } else {
+                    (self.args.ambience.unwrap_or(1.0) * self.args.volume) as f32
+                };
+                self.cabin_ctrl.update(audio::CabinParams {
+                    alt_agl_m: agl,
+                    climb_mps,
+                    bank_rad,
+                    turbulence,
+                    rain,
+                    bolt,
+                    blind: ui[0],
+                    volume: cabin_vol,
+                    chime_seq: self.chime_seq,
+                });
                 let cpu_ms = cpu.elapsed().as_secs_f64() * 1000.0;
                 window.pre_present_notify();
                 r.queue.present(frame);
@@ -2503,22 +2727,23 @@ impl ApplicationHandler for App {
     }
 }
 
-/// main.ts: one pane makes the sound (the centre, or a lone pane), and never a blank wall.
-fn sound_for(a: &Args) -> Option<audio::Sound> {
-    (a.audio && !a.blank && a.video.is_none() && a.role.as_deref().is_none_or(|r| r == "center")).then(|| audio::start(a.wall.as_deref(), &a.tracks, a.volume)).flatten()
+/// Operator music / radio stream on the centre (or solo) speaker.
+fn music_for(a: &Args) -> Option<audio::Sound> {
+    (a.audio && !a.blank && a.video.is_none() && !a.tracks.is_empty() && a.role.as_deref().is_none_or(|r| r == "center"))
+        .then(|| audio::start_music(a.wall.as_deref(), &a.tracks, a.volume))
+        .flatten()
 }
 
-/// Fullscreen video clip or internet stream playback via `mpv` / `ffplay` when the wall pushes `media.video`.
-/// Only the centre (or lone) pane outputs audio; outer panes play muted.
-fn video_for(a: &Args) -> Option<audio::Sound> {
+/// In-glass `ffmpeg` -> `wgpu` video decoder + synced centre-speaker audio when the wall pushes `media.video`.
+fn video_for(a: &Args) -> Option<audio::VideoStream> {
     let id = a.video.as_deref()?;
     let muted = !a.audio || a.role.as_deref().is_some_and(|r| r != "center");
-    let v = audio::start_video(a.wall.as_deref(), id, a.volume, muted);
+    let v = audio::VideoStream::start(a.wall.as_deref(), id, a.volume, muted);
     if v.is_none()
         && let Some(origin) = a.wall.as_deref()
     {
         let o = origin.to_string();
-        let msg = format!("aero-rs: video '{id}' requires mpv or ffplay");
+        let msg = format!("aero-rs: in-glass video '{id}' requires ffmpeg");
         std::thread::spawn(move || wall::post(&o, "/api/error", &msg));
     }
     v
@@ -2641,7 +2866,7 @@ fn main() {
         wall::broadcast_beacon(port);
     }
     // main.ts: the wall as it stands at boot (three tries), then a poll every 5 s.
-    let (mut a, wall, last_wall) = match a.wall.clone() {
+    let (a, wall, last_wall) = match a.wall.clone() {
         Some(spec) => {
             let auto = spec.eq_ignore_ascii_case("auto");
             let (resolved, boot, offset_ms) = wall::connect_boot(&spec);
@@ -2691,9 +2916,6 @@ fn main() {
     let qr_until = (!a.wall_locked && qr_bits.is_some()).then(|| Instant::now() + std::time::Duration::from_secs(25));
 
     let video = video_for(&a);
-    if video.is_some() {
-        a.blank = true;
-    }
     let frames = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
     let blank_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(a.blank));
     let occluded_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -2702,7 +2924,10 @@ fn main() {
     }
     let slot_now = wall.as_ref().map_or_else(unix_now, wall::WallSync::wall_now);
     let el = EventLoop::new().expect("event loop");
-    let sound = if video.is_some() { None } else { sound_for(&a) };
+    let is_audio_pane = a.audio && a.role.as_deref().is_none_or(|r| r == "center");
+    let cabin_ctrl = audio::CabinControl::new(if is_audio_pane && video.is_none() { a.volume as f32 } else { 0.0 });
+    let cabin_sound = is_audio_pane.then(|| audio::start_cabin(cabin_ctrl.clone())).flatten();
+    let music = if video.is_some() { None } else { music_for(&a) };
     let mut app = App {
         args: a,
         scene: None,
@@ -2723,8 +2948,12 @@ fn main() {
         occluded_flag,
         notified_ready: false,
         touch: Touch::default(),
-        sound,
+        cabin_ctrl,
+        cabin_sound,
+        music,
         video,
+        chime_seq: 0,
+        prev_agl: None,
         thermal: meter::ThermalGuard::new(),
         qr_bits,
         qr_until,

@@ -161,7 +161,7 @@ pub fn start(preferred_port: u16) -> Option<u16> {
         "scale": null,
         "yawDeg": null,
         "seatSpread": null,
-        "gains": { "street": null, "building": null, "far": null, "haze": null, "glow": null, "volume": null },
+        "gains": { "street": null, "building": null, "far": null, "haze": null, "glow": null, "volume": null, "ambience": null },
         "media": { "audio": [], "video": null },
         "mode": null
     })
@@ -545,16 +545,24 @@ const ADMIN_HTML: &str = r#"<!doctype html>
 </header>
 
 <section>
-  <h2>Audio Output Player (Internet Radio, Stream URL, or Upload)</h2>
+  <h2>Dynamic Cabin Soundscape &amp; Music Streamer</h2>
+  <div style="font-size:12px;color:var(--sub);margin-bottom:9px">
+    Live 24 kHz stereo synth responds in real time to altitude, climb spool, banking wind, rain on glass, storm thunder &amp; arrival chimes.
+  </div>
   <div class="chips" id="radios"></div>
   <div class="url-row">
     <input type="url" id="audio-url" placeholder="Paste MP3 / Radio / HLS .m3u8 / YouTube URL…">
-    <button onclick="playAudioUrl()">Play Audio</button>
+    <button onclick="playAudioUrl()">Stream Audio</button>
   </div>
   <div class="row" style="margin-top:10px">
-    <label>Speaker Volume</label>
-    <input type="range" id="volume" min="0" max="1" step="0.05" value="0.65" onchange="pushGains()">
+    <label>Master Volume</label>
+    <input type="range" id="volume" min="0" max="1" step="0.05" value="0.65" oninput="pushGains()">
     <span id="volume-v">65%</span>
+  </div>
+  <div class="row">
+    <label>Cabin Mix</label>
+    <input type="range" id="ambience" min="0" max="1" step="0.05" value="0.25" oninput="pushGains()">
+    <span id="ambience-v">25%</span>
   </div>
   <div style="margin-top:8px;display:flex;align-items:center;gap:10px">
     <label class="file-btn">Upload Audio File<input type="file" accept="audio/*" hidden onchange="uploadFile(this,'audio')"></label>
@@ -564,14 +572,19 @@ const ADMIN_HTML: &str = r#"<!doctype html>
 </section>
 
 <section>
-  <h2>Fullscreen Video Player (Internet Stream or Upload)</h2>
+  <h2>In-Glass &amp; 3-Window Video Streamer (Cabin Window or Projection Wall)</h2>
+  <div style="font-size:12px;color:var(--sub);margin-bottom:9px">
+    Streams HD video directly inside the cabin window glass, across all 3 displays, or borderless in Projection Surface mode.
+  </div>
   <div class="chips" style="margin-bottom:8px">
     <button class="stop" onclick="stopVideo()" id="btn-stop-vid" style="display:none">⏹ Stop Video · Return to 3D Flight</button>
-    <button onclick="playVideoRef('https://commondatastorage.googleapis.com/gtv-videos-bucket/sample/ForBiggerEscapes.mp4')">▶ Test HD Stream (Internet)</button>
+    <button onclick="playVideoRef('https://commondatastorage.googleapis.com/gtv-videos-bucket/sample/ForBiggerEscapes.mp4')">▶ Aerial Escape HD</button>
+    <button onclick="playVideoRef('https://commondatastorage.googleapis.com/gtv-videos-bucket/sample/ForBiggerJoyrides.mp4')">▶ Coastal Joyride HD</button>
+    <button onclick="playVideoRef('https://commondatastorage.googleapis.com/gtv-videos-bucket/sample/ForBiggerBlazes.mp4')">▶ Cinema Test Clip</button>
   </div>
   <div class="url-row">
     <input type="url" id="video-url" placeholder="Paste .mp4 / Live .m3u8 / YouTube video URL…">
-    <button onclick="playVideoUrl()">Play Video</button>
+    <button onclick="playVideoUrl()">Stream In-Glass</button>
   </div>
   <div style="margin-top:9px;display:flex;align-items:center;gap:10px">
     <label class="file-btn">Upload Video from Phone<input type="file" accept="video/*" hidden onchange="uploadFile(this,'video')"></label>
@@ -668,7 +681,7 @@ const PRESETS = [
 const PLACES = [[null,"Auto Rotate"],["hyderabad","Hyderabad"],["dubai","Dubai"],["mumbai","Mumbai"],["chicago_midway","Chicago"],["las_vegas","Las Vegas"],["dallas","Dallas"],["phoenix","Phoenix"],["denver","Denver"],["himalayas","Himalayas"]];
 const WEATHERS = [[null,"Live Weather"],["clear","Clear"],["fair","Fair"],["scattered","Scattered"],["towering","Towering"],["cirrus","Cirrus"],["hazy","Hazy"],["overcast","Overcast"],["storm","Storm ⚡"]];
 
-let state = { place:null, weather:null, clock:null, alt:null, scale:null, yawDeg:null, seatSpread:null, mode:null, gains:{street:null,building:null,far:null,haze:null,glow:null,volume:null}, media:{audio:[],video:null} };
+let state = { place:null, weather:null, clock:null, alt:null, scale:null, yawDeg:null, seatSpread:null, mode:null, gains:{street:null,building:null,far:null,haze:null,glow:null,volume:null,ambience:null}, media:{audio:[],video:null} };
 let mediaLib = [];
 
 function toast(msg) {
@@ -742,8 +755,13 @@ function setAlt(v) { state.alt = v; push(); }
 function setMode(v) { state.mode = v; push(); }
 function pushGains() {
   const vol = parseFloat(document.getElementById("volume").value);
+  const amb = parseFloat(document.getElementById("ambience").value);
   document.getElementById("volume-v").textContent = Math.round(vol*100) + "%";
-  state.gains.volume = vol; push("Volume " + Math.round(vol*100) + "%");
+  document.getElementById("ambience-v").textContent = Math.round(amb*100) + "%";
+  state.gains.volume = vol;
+  state.gains.ambience = state.media.audio.length ? amb : 1.0;
+  clearTimeout(window._gt);
+  window._gt = setTimeout(() => push("Volume " + Math.round(vol*100) + "%"), 180);
 }
 function setParallax(y, s) {
   state.yawDeg = y; state.seatSpread = s;
@@ -762,7 +780,7 @@ function onParallaxSlide() {
   clearTimeout(window._pt); window._pt = setTimeout(() => push("Updated 3-window parallax"), 200);
 }
 function resetAll() {
-  state = { place:null, weather:null, clock:null, alt:null, scale:null, yawDeg:null, seatSpread:null, mode:null, gains:{street:null,building:null,far:null,haze:null,glow:null,volume:null}, media:{audio:[],video:null} };
+  state = { place:null, weather:null, clock:null, alt:null, scale:null, yawDeg:null, seatSpread:null, mode:null, gains:{street:null,building:null,far:null,haze:null,glow:null,volume:null,ambience:null}, media:{audio:[],video:null} };
   push("Reset to live flight");
 }
 

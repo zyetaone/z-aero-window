@@ -837,6 +837,36 @@ fn blit_fs(in: SkyOut) -> @location(0) vec4<f32> {
     return textureSampleLevel(imagery, samp, post_uv(in.ndc), 0.0);
 }
 
+// In-glass & 3-window panoramic 16:9 video frame shader (`imagery` holds the live 1280×720 video frame).
+// `(f.qr[7].w >> 1u)`: 0 = solo window, 1 = Left pane, 2 = Center pane, 3 = Right pane (with mullion gaps).
+@fragment
+fn video_fs(in: SkyOut) -> @location(0) vec4<f32> {
+    let raw_uv = post_uv(in.ndc);
+    let pane_mode = f.qr[7].w >> 1u;
+    var u = raw_uv.x;
+    var wall_aspect = f.screen.x / max(f.screen.y, 1.0);
+    if pane_mode == 1u {
+        u = mix(0.0, 0.322, raw_uv.x);
+        wall_aspect *= 3.08;
+    } else if pane_mode == 2u {
+        u = mix(0.339, 0.661, raw_uv.x);
+        wall_aspect *= 3.08;
+    } else if pane_mode == 3u {
+        u = mix(0.678, 1.0, raw_uv.x);
+        wall_aspect *= 3.08;
+    }
+    let vid_aspect = 16.0 / 9.0;
+    var uv = vec2(u, raw_uv.y);
+    if wall_aspect > vid_aspect {
+        let sy = vid_aspect / wall_aspect;
+        uv.y = (uv.y - 0.5) * sy + 0.5;
+    } else {
+        let sx = wall_aspect / vid_aspect;
+        uv.x = (uv.x - 0.5) * sx + 0.5;
+    }
+    return textureSampleLevel(imagery, samp, clamp(uv, vec2(0.0), vec2(1.0)), 0.0);
+}
+
 @fragment
 fn compose_fs(in: SkyOut) -> @location(0) vec4<f32> {
     let uv = post_uv(in.ndc);
