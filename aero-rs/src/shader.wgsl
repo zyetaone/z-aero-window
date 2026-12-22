@@ -21,6 +21,9 @@ struct Frame {
     origin: array<vec4<f32>, 4>, // where the wall is leaving, while it changes; all 0 otherwise
     close: vec4<f32>,    // the sharper imagery's square: x west edge m, y north edge (-z) m, z 1 / side m, w 1 when present
     qr: array<vec4<u32>, 8>, // 29x29 ISO QR code for /admin (rows 0..28 in [r/4][r%4]; [7].y = 1 when shown)
+    grade: vec4<f32>,    // x exposure (1.0), y contrast (1.0), z saturation (1.0), w warmth (-1..+1)
+    fx: vec4<f32>,       // x filter_id (0..7), y clarity (1.0), z vignette (1.0), w under_deck_gain
+    extra: vec4<f32>,    // x meteor_gain, y continuous sec, z boot splash alpha (0..1), w reserved
 };
 @group(0) @binding(0) var<uniform> f: Frame;
 
@@ -37,6 +40,15 @@ fn sky(dir: vec3<f32>) -> vec3<f32> {
     let up = clamp(dir.y, -1.0, 1.0);
     let t = pow(1.0 - max(up, 0.0), 5.0);
     var day = mix(vec3(0.16, 0.32, 0.72), vec3(0.62, 0.74, 0.9), t);
+    // Past aero-3: Polarized Glass (filter 1) and High-Altitude Cool (filter 5) deepen zenith sky naturally.
+    if f.look.w > 0.5 {
+        let fid = i32(round(f.fx.x));
+        if fid == 1 {
+            day = mix(day, vec3(0.08, 0.24, 0.68), (1.0 - t) * 0.42);
+        } else if fid == 5 {
+            day = mix(day, vec3(0.11, 0.29, 0.74), (1.0 - t) * 0.28);
+        }
+    }
     // Past aero-3: an overcast or storm day's sky is a grey lid, darker overhead, the sun lost in it.
     let over = f.air.z * f.look.w;
     day = mix(day, mix(vec3(0.2, 0.22, 0.26), vec3(0.4, 0.42, 0.45), t), over * 0.9);
@@ -106,24 +118,100 @@ const DISTRICT_WASH: f32 = 0.10;
 const CONTRAST: f32 = 0.35;
 const COLOUR: f32 = 0.12;
 
-// The sun's colour on a lit surface: white high, orange low.
+// The sun's colour on a lit surface: white high, natural warm afternoon, rich amber only near horizon.
 fn sun_color(sun: vec3<f32>) -> vec3<f32> {
-    return mix(vec3(1.0, 0.96, 0.9), vec3(1.0, 0.55, 0.3), pow(1.0 - max(sun.y, 0.0), 4.0));
+    let sy = max(sun.y, 0.0);
+    if f.look.w < 0.5 {
+        return mix(vec3(1.0, 0.96, 0.9), vec3(1.0, 0.55, 0.3), pow(1.0 - sy, 4.0));
+    }
+    // Separate natural mid/late-afternoon daylight (sun.y ~0.18..0.55) from true golden hour (< 0.16)
+    // so 15:00-17:30 ground keeps crisp, natural daylight tones instead of turning muddy orange too early.
+    let afternoon = smoothstep(0.58, 0.16, sy);
+    let golden = pow(1.0 - sy, 6.0);
+    let mid = mix(vec3(1.0, 0.975, 0.935), vec3(1.0, 0.92, 0.80), afternoon * 0.65);
+    return mix(mid, vec3(1.0, 0.60, 0.32), golden);
 }
 
 fn tone(c: vec3<f32>) -> vec3<f32> {
-    let t = 1.0 - exp(-c * f.look.x);
-    if f.look.w == 0.0 { return t; }
-    // Past aero-3 (off under --look aero3): contrast and colour, by day. An S through 0, a half and
-    // 1, taken in about display space (the target is sRGB, so its square root: mid-grey sits near
-    // a half there, not in linear), so shadows deepen, lights lift and neither end can clip. Then
-    // colour pushed out from its own grey. Both fade out with the night: a night frame sits
-    // under the S's middle, so it only dims, and the lamp fields went thin (judged on frames).
+    let exp_gain = select(1.0, clamp(f.grade.x, 0.45, 2.0), f.look.w > 0.5);
+    let exposed = max(c * f.look.x * exp_gain, vec3(0.0));
+    let t_exp = 1.0 - exp(-exposed);
+    if f.look.w == 0.0 { return t_exp; }
+    // Blend exponential curve with a gentle ACES-like filmic shoulder by day so sunlit clouds & bright roofs
+    // roll off smoothly with natural colour instead of desaturating/flattening out.
     let day = 1.0 - f.sun.w;
-    let d = sqrt(t);
-    let g = mix(d, d * d * (3.0 - 2.0 * d), CONTRAST * day);
-    let lin = g * g;
-    return max(mix(vec3(dot(lin, vec3(0.2126, 0.7152, 0.0722))), lin, 1.0 + COLOUR * day), vec3(0.0));
+    let ac = clamp((exposed * (2.51 * exposed + 0.03)) / (exposed * (2.43 * exposed + 0.59) + 0.14), vec3(0.0), vec3(1.0));
+    let t = mix(t_exp, ac, 0.35 * day);
+
+    let fid = i32(round(f.fx.x));
+    var f_contrast = 1.0;
+    var f_sat = 1.0;
+    var f_warm = 0.0;
+    var lift = 0.0;
+    if fid == 1 {
+        // Polarized Cabin Glass: punchier clarity, slightly cooler crisp whites, rich saturation.
+        f_contrast = 1.18;
+        f_sat = 1.16;
+        f_warm = -0.08;
+    } else if fid == 2 {
+        // Golden Cinema: warm highlights, deep filmic contrast, rich atmospheric colour.
+        f_contrast = 1.14;
+        f_sat = 1.12;
+        f_warm = 0.24;
+    } else if fid == 3 {
+        // Crisp Vivid: bright sunny travel-window look with lively greens & turquoise water.
+        f_contrast = 1.10;
+        f_sat = 1.28;
+        f_warm = 0.05;
+    } else if fid == 4 {
+        // Soft Kodak Film: gently lifted shadows, warm creamy highlights, nostalgic tones.
+        f_contrast = 0.88;
+        f_sat = 0.92;
+        f_warm = 0.16;
+        lift = 0.018;
+    } else if fid == 5 {
+        // High-Altitude Cool / Moonlit: crisp stratospheric blue-white clarity.
+        f_contrast = 1.08;
+        f_sat = 1.04;
+        f_warm = -0.22;
+    } else if fid == 6 {
+        // Noir Monochrome: dramatic silver-halide B&W cabin view.
+        f_contrast = 1.32;
+        f_sat = 0.06;
+        f_warm = -0.04;
+    } else if fid == 7 {
+        // Ambient Soft Lounge: calm, gentle low-contrast evening warmth.
+        f_contrast = 0.85;
+        f_sat = 0.90;
+        f_warm = 0.14;
+        lift = 0.015;
+    }
+
+    let c_knob = clamp(f.grade.y, 0.0, 2.0) * f_contrast;
+    let s_knob = clamp(f.grade.z, 0.0, 2.0) * f_sat;
+    let w_knob = clamp(f.grade.w + f_warm, -1.0, 1.0);
+
+    let d = sqrt(max(t, vec3(0.0)));
+    let g = mix(d, d * d * (3.0 - 2.0 * d), clamp(CONTRAST * c_knob, 0.0, 0.92) * day);
+    var lin = g * g + vec3(lift * day);
+
+    // Luminance-preserving warmth / cabin glass white balance.
+    let wb = vec3(1.0 + 0.16 * w_knob, 1.0 + 0.03 * w_knob, 1.0 - 0.16 * w_knob);
+    let wb_norm = wb / max(dot(wb, vec3(0.2126, 0.7152, 0.0722)), 0.001);
+    lin *= mix(vec3(1.0), wb_norm, 0.75 * day + 0.25);
+
+    // Subtle filmic split-tone for Golden Cinema (filter 2) & Soft Film (filter 4).
+    let luma = dot(lin, vec3(0.2126, 0.7152, 0.0722));
+    if fid == 2 {
+        let split = mix(vec3(0.93, 0.98, 1.06), vec3(1.06, 1.01, 0.93), smoothstep(0.12, 0.65, luma));
+        lin *= mix(vec3(1.0), split, 0.55 * day);
+    } else if fid == 4 {
+        let split = mix(vec3(0.98, 0.97, 1.03), vec3(1.04, 1.01, 0.95), smoothstep(0.10, 0.70, luma));
+        lin *= mix(vec3(1.0), split, 0.50 * day);
+    }
+
+    let sat_amount = mix(1.0, (1.0 + COLOUR) * s_knob, day);
+    return max(mix(vec3(dot(lin, vec3(0.2126, 0.7152, 0.0722))), lin, sat_amount), vec3(0.0));
 }
 
 // Sky: one triangle over the screen, a ray per pixel from the inverse camera.
@@ -165,6 +253,40 @@ fn sky_fs(in: SkyOut) -> @location(0) vec4<f32> {
         let earthshine = mix(0.03, 0.045 * (1.0 - lit * 0.7), f.look.w);
         let gain = mix(1.4, 2.35, f.look.w);
         c += vec3(1.0, 0.97, 0.91) * (lit * maria * limb + earthshine) * (1.0 - smoothstep(0.88, 1.0, r2)) * f.moon.w * gain * (1.0 - 0.9 * f.air.z * f.look.w);
+    }
+    // Shooting-star meteors arcing across the night sky dome (shared world-space ray `dir` across all 3 windows).
+    if f.look.w > 0.5 && f.extra.x > 0.01 && dir.y > 0.035 {
+        let sp = dir.xz / (dir.y + 0.28);
+        let streams = select(1, 2, f.extra.x > 1.8);
+        for (var si = 0; si < streams; si++) {
+            let period = select(8.5, 4.4, f.extra.x > 1.8);
+            let t_off = f.extra.y + f32(si) * 2.35;
+            let slot = floor(t_off / period);
+            let u_m = fract(t_off / period);
+            let active_win = select(0.20, 0.34, f.extra.x > 1.8);
+            if u_m < active_win {
+                let prog = u_m / active_win;
+                let h0 = hash2(vec2(slot, 11.0 + f32(si) * 37.0));
+                let h1 = hash2(vec2(slot, 23.0 + f32(si) * 53.0));
+                let h2 = hash2(vec2(slot, 41.0 + f32(si) * 71.0));
+                let ang = h2 * 6.2831853;
+                let m_dir = vec2(cos(ang), sin(ang));
+                let start_p = (vec2(h0, h1) - 0.5) * 2.4;
+                let head_p = start_p + m_dir * (prog * 1.15);
+                let tail_len = 0.28 + 0.16 * h0;
+                let rel = sp - head_p;
+                let along = dot(rel, -m_dir);
+                let perp = length(rel + m_dir * clamp(along, 0.0, tail_len));
+                if along >= -0.015 && along <= tail_len {
+                    let taper = 1.0 - clamp(along / tail_len, 0.0, 1.0);
+                    let life = sin(prog * 3.14159265);
+                    let core = exp(-perp * perp * 260000.0) * taper * taper;
+                    let glow = exp(-perp * perp * 24000.0) * taper * 0.28;
+                    let vis = smoothstep(0.035, 0.14, dir.y) * (1.0 - 0.85 * f.air.z) * life * min(f.extra.x, 2.2);
+                    c += vec3(0.85, 0.93, 1.12) * (core * 2.8 + glow) * vis;
+                }
+            }
+        }
     }
     let hc = high_cloud(dir) * f.look.w;
     if hc > 0.0 {
@@ -238,13 +360,61 @@ fn ground_fs(in: GroundOut) -> @location(0) vec4<f32> {
 
     let ndl = max(dot(n, sun), 0.0);
     let sun_col = sun_color(sun);
-    // weather.ts sun: an overcast day's sunlight is 0.6 of a clear one's, and its shade greyer.
-    var c = albedo * (ndl * sun_col * 1.5 * f.air.x + vec3(0.32, 0.38, 0.48) * 0.5 * mix(0.8, 1.0, f.air.x)) * (1.0 - night);
-    c += sun_col * pow(max(dot(reflect(-sun, n), v), 0.0), 120.0) * wet * 2.0 * (1.0 - night);
+    var c: vec3<f32>;
+    if f.look.w > 0.5 {
+        // Natural afternoon & daylight ground colour:
+        // Sentinel-2 satellite albedos read slightly dark and muted at oblique afternoon sun angles.
+        // Apply gentle foliage/earth colour restoration, soft wrapped afternoon diffuse lighting
+        // (so 14:00-17:30 terrain stays luminous & three-dimensional), and sky-hemisphere bounce fill.
+        let sy = max(sun.y, 0.0);
+        let afternoon_boost = smoothstep(0.03, 0.16, sy) * smoothstep(0.75, 0.24, sy);
+        let alb_luma = dot(albedo, vec3(0.2126, 0.7152, 0.0722));
+        // Subtle natural foliage & coastal richness so parks, hills and bays stay vivid instead of olive-grey.
+        let green_mask = smoothstep(0.0, 0.06, albedo.g - max(albedo.r, albedo.b) * 0.92);
+        var nat_albedo = mix(vec3(alb_luma), albedo, 1.14 + 0.08 * afternoon_boost);
+        nat_albedo = mix(nat_albedo, nat_albedo * vec3(0.96, 1.08, 0.93), green_mask * 0.65);
+        // Gentle sunlit midtone lift in afternoon so low-angle sun doesn't crush ground into mud.
+        nat_albedo = max(nat_albedo, vec3(0.0)) * (1.0 + 0.16 * afternoon_boost);
+
+        let wrap_ndl = ndl * 0.84 + max((dot(n, sun) + 0.30) / 1.30, 0.0) * 0.24 * smoothstep(0.02, 0.22, sy);
+        let sky_hemi = mix(vec3(0.36, 0.46, 0.62), vec3(0.42, 0.44, 0.52), afternoon_boost * 0.65);
+        let ground_bounce = vec3(0.28, 0.25, 0.21) * (0.28 + 0.32 * afternoon_boost);
+        let amb = (sky_hemi * 0.52 + ground_bounce * 0.24) * mix(0.78, 1.05, f.air.x);
+        // Keep direct sunlight slightly cleaner on land so vegetation/concrete don't go monochromatic orange.
+        let land_sun = mix(sun_col, vec3(1.0, 0.95, 0.87), 0.25 * afternoon_boost);
+        c = nat_albedo * (wrap_ndl * land_sun * (1.58 + 0.22 * afternoon_boost) * f.air.x + amb) * (1.0 - night);
+    } else {
+        // weather.ts sun: an overcast day's sunlight is 0.6 of a clear one's, and its shade greyer.
+        c = albedo * (ndl * sun_col * 1.5 * f.air.x + vec3(0.32, 0.38, 0.48) * 0.5 * mix(0.8, 1.0, f.air.x)) * (1.0 - night);
+    }
+    var n_wat = n;
+    var wave_sparkle = 1.0;
+    if f.look.w > 0.5 && wet > 0.01 {
+        let w_fade = (1.0 - smoothstep(6000.0, 48000.0, dist)) * wet;
+        let w_uv1 = in.world.xz * 0.018 + vec2(f.extra.y * 0.075, f.extra.y * 0.028);
+        let w_uv2 = in.world.xz * 0.052 - vec2(f.extra.y * 0.11, f.extra.y * 0.048);
+        let n1 = vnoise(w_uv1);
+        let n2 = vnoise(w_uv2);
+        let wx = (n1 - 0.5) * 0.075 + (n2 - 0.5) * 0.048;
+        let wz = (vnoise(w_uv1 + vec2(5.3, 2.7)) - 0.5) * 0.075 + (vnoise(w_uv2 + vec2(1.9, 8.1)) - 0.5) * 0.048;
+        n_wat = normalize(n + vec3(wx, 0.0, wz) * w_fade);
+        wave_sparkle = mix(1.0, 0.35 + 1.15 * smoothstep(0.36, 0.80, 0.55 * n1 + 0.45 * n2), w_fade);
+    }
+    c += sun_col * pow(max(dot(reflect(-sun, n_wat), v), 0.0), 120.0) * wet * 2.0 * (1.0 - night);
     // Past aero-3: water takes the sky at a glance (Schlick, F0 0.02) and a wide wind-roughened glint.
-    let fres = (0.02 + 0.98 * pow(1.0 - max(dot(n, v), 0.0), 5.0)) * wet * f.look.w;
-    c = mix(c, sky(reflect(-v, n)), fres * 0.8);
-    c += sun_col * pow(max(dot(reflect(-sun, n), v), 0.0), 18.0) * wet * 0.35 * (1.0 - night) * f.look.w;
+    let fres = (0.02 + 0.98 * pow(1.0 - max(dot(n_wat, v), 0.0), 5.0)) * wet * f.look.w;
+    c = mix(c, sky(reflect(-v, n_wat)), fres * 0.8);
+    c += sun_col * pow(max(dot(reflect(-sun, n_wat), v), 0.0), 18.0) * wet * 0.35 * (1.0 - night) * f.look.w;
+    // Moonlight water reflection ("moon road" / mangata): slender shimmering silver-blue glitter path
+    // directly beneath the moon while keeping the surrounding night ocean deep dark midnight water!
+    if f.look.w > 0.5 && wet > 0.01 && f.moon.w > 0.01 && f.moon.y > 0.005 {
+        let m_dir = normalize(f.moon.xyz);
+        let r_moon = max(dot(reflect(-m_dir, n_wat), v), 0.0);
+        let glitter_core = pow(r_moon, 420.0) * 0.78 * wave_sparkle;
+        let glitter_path = pow(r_moon, 78.0) * 0.105 * (0.55 + 0.45 * wave_sparkle) + pow(r_moon, 22.0) * 0.016;
+        let moon_vis = wet * f.moon.w * (0.15 + 0.85 * night) * (1.0 - 0.85 * f.air.z);
+        c += vec3(0.84, 0.91, 1.05) * (glitter_core + glitter_path) * moon_vis;
+    }
     // Night: aero-3's nightGround (maps.ts), in the shader instead of baked at boot. Raw VIIRS
     // over a city is mid-bright almost everywhere, so the knee sits at 0.35..0.75: a faint
     // amber carpet (GLOW 0.12) and the real ground showing warm where a district is lit (REVEAL 0.3).
@@ -274,8 +444,13 @@ fn ground_fs(in: GroundOut) -> @location(0) vec4<f32> {
     // The brighter city (look.w 1) keeps a little of it: night is the lamps, not a dusk-lit ground.
     c += albedo * vec3(0.05, 0.06, 0.09) * f.up.w * night * mix(1.0, 0.08, f.look.w);
 
-    let fog = 1.0 - exp(-dist / (f.look.y * mix(1.0, 1.7, f.look.w)));
-    c = mix(c, sky(-v), fog * 0.9);
+    let clarity = select(1.0, clamp(f.fx.y, 0.35, 2.0), f.look.w > 0.5);
+    let fog_scale = f.look.y * mix(1.0, 1.95 * clarity, f.look.w);
+    let fog = 1.0 - exp(-dist / fog_scale);
+    // Keep foreground (< 18 km) crisp & naturally coloured while blending the far horizon smoothly into sky scatter.
+    let near_clear = select(1.0, mix(0.62, 1.0, smoothstep(6000.0, 32000.0, dist)), f.look.w > 0.5);
+    let fog_col = select(sky(-v), mix(sky(-v), sun_color(sun) * vec3(0.76, 0.78, 0.84), 0.14 * (1.0 - night) * smoothstep(0.05, 0.45, max(sun.y, 0.0))), f.look.w > 0.5);
+    c = mix(c, fog_col, fog * 0.88 * near_clear);
     return vec4(tone(c), 1.0);
 }
 
@@ -456,8 +631,13 @@ fn tree_fs(in: TreeOut) -> @location(0) vec4<f32> {
     // Fog toward the horizon.
     let v = normalize(in.world - f.eye.xyz);
     let dist = length(in.world - f.eye.xyz);
-    let fog = 1.0 - exp(-dist / (f.look.y * mix(1.0, 1.7, f.look.w)));
-    c = mix(c, sky(-v), fog * 0.9);
+    let clarity = select(1.0, clamp(f.fx.y, 0.35, 2.0), f.look.w > 0.5);
+    let fog_scale = f.look.y * mix(1.0, 1.95 * clarity, f.look.w);
+    let fog = 1.0 - exp(-dist / fog_scale);
+    // Keep foreground (< 18 km) crisp & naturally coloured while blending the far horizon smoothly into sky scatter.
+    let near_clear = select(1.0, mix(0.62, 1.0, smoothstep(6000.0, 32000.0, dist)), f.look.w > 0.5);
+    let fog_col = select(sky(-v), mix(sky(-v), sun_color(sun) * vec3(0.76, 0.78, 0.84), 0.14 * (1.0 - night) * smoothstep(0.05, 0.45, max(sun.y, 0.0))), f.look.w > 0.5);
+    c = mix(c, fog_col, fog * 0.88 * near_clear);
     return vec4(tone(c), 1.0);
 }
 
@@ -519,7 +699,9 @@ fn haze_vs(@location(0) pos: vec3<f32>, @location(1) uv: vec2<f32>) -> HazeOut {
 @fragment
 fn haze_fs(in: HazeOut) -> @location(0) vec4<f32> {
     // Linearised, unlike the lamps' 3 px dots: a whole sheet added as display values read ~3x too bright.
-    return vec4(pow(textureSample(haze_map, haze_samp, in.uv).rgb * f.sky.w, vec3(2.2)), 1.0);
+    let rim = min(min(in.uv.x, 1.0 - in.uv.x), min(in.uv.y, 1.0 - in.uv.y));
+    let edge = select(1.0, smoothstep(0.0, 0.14, rim), f.look.w > 0.5);
+    return vec4(pow(textureSample(haze_map, haze_samp, in.uv).rgb * f.sky.w, vec3(2.2)) * edge, 1.0);
 }
 
 // ---- Wing: wing.ts, aero-2's 737 wing on the airframe; lambert as the buildings, its own night fill ----
@@ -784,11 +966,12 @@ fn cabin_fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
         let rim = smoothstep(-0.18, 0.02, r_sd) * rim_depth;
         let bezel = smoothstep(0.0, 0.055, r_sd) * 0.52;
         let corner = smoothstep(0.78, 1.48, length(e)) * (0.26 + 0.14 * f.sun.w);
-        vig = (1.0 - (1.0 - rim) * (1.0 - bezel) * (1.0 - corner)) * f.look.w;
+        let vig_gain = clamp(f.fx.z, 0.0, 1.5);
+        vig = clamp((1.0 - (1.0 - rim) * (1.0 - bezel) * (1.0 - corner)) * vig_gain, 0.0, 0.95) * f.look.w;
         blind_shadow = (1.0 - smoothstep(edge, edge + 28.0, pos.y)) * smoothstep(0.0, 12.0, edge) * 0.48 * f.look.w;
         let glass_in = 1.0 - smoothstep(-0.02, 0.03, r_sd);
-        let sheen_band = exp(-pow((e.x * 0.65 + e.y * 0.85 + 0.58) * 2.4, 2.0));
-        sheen = sheen_band * glass_in * (0.012 + 0.030 * f.sun.w) * f.look.w;
+        let sheen_band = max(exp(-pow((e.x * 0.65 + e.y * 0.85 + 0.58) * 2.4, 2.0)) - 0.015, 0.0);
+        sheen = sheen_band * glass_in * (0.0045 + 0.0035 * f.sun.w) * f.look.w;
     }
 
     var clock_a = 0.0;
@@ -808,7 +991,7 @@ fn cabin_fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
 
     let dark = 1.0 - (1.0 - vig) * (1.0 - blind_shadow);
     let a = 1.0 - (1.0 - rain) * (1.0 - sheen) * (1.0 - dark) * (1.0 - clock_a);
-    if a < 0.004 { discard; }
+    if a < 0.00004 { discard; }
     let rain_col = vec3(0.75, 0.8, 0.86) * (1.0 - 0.8 * f.sun.w) * rain;
     let sheen_col = vec3(0.82, 0.88, 0.96) * sheen;
     let clock_col = vec3(1.0) * clock_a;
@@ -900,4 +1083,211 @@ fn compose_fs(in: SkyOut) -> @location(0) vec4<f32> {
     let l = dot(c, vec3(0.2126, 0.7152, 0.0722));
     c *= mix(vec3(1.0), mix(vec3(0.85, 0.96, 1.15), vec3(1.06, 1.0, 0.92), smoothstep(0.0, 0.4, l)), 0.6 * k);
     return vec4(c, 1.0);
+}
+
+// ---- Pushable 3D Sky Traffic & Flying Elements (flyby.rs) ----
+struct FlybyOut {
+    @builtin(position) pos: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+    @location(1) color: vec4<f32>,
+    @location(2) world: vec3<f32>,
+    @location(3) params: vec3<f32>, // x = kind, y = axis_u.w, z = axis_v.w
+};
+
+@vertex
+fn flyby_vs(
+    @builtin(vertex_index) i: u32,
+    @location(0) pos_kind: vec4<f32>,
+    @location(1) axis_u: vec4<f32>,
+    @location(2) axis_v: vec4<f32>,
+    @location(3) color: vec4<f32>,
+) -> FlybyOut {
+    let corner = vec2(f32(i & 1u), f32(i >> 1u)) * 2.0 - 1.0;
+    let center = pos_kind.xyz;
+    let kind = pos_kind.w;
+    let to_obj = normalize(center - f.eye.xyz);
+    let len_u = max(length(axis_u.xyz), 0.01);
+    let len_v = max(length(axis_v.xyz), 0.01);
+    var u_vec = axis_u.xyz;
+    var v_vec = axis_v.xyz;
+    if kind < 2.5 {
+        // Jet fuselage & contrail ribbon: orient along 3D trajectory `axis_u.xyz`, billboard cross-axis toward eye.
+        let dir_u = axis_u.xyz / len_u;
+        var perp = cross(to_obj, dir_u);
+        if dot(perp, perp) < 1e-4 {
+            perp = vec3(0.0, 1.0, 0.0);
+        } else {
+            perp = normalize(perp);
+        }
+        // Keep `v_vec` pointing generally upward so the airliner tail fin always stands upright!
+        if perp.y < 0.0 {
+            perp = -perp;
+        }
+        u_vec = dir_u * len_u;
+        v_vec = perp * len_v;
+    } else if kind < 3.5 {
+        // Nav & strobe beacons: crisp camera-aligned light sprite.
+        u_vec = f.right.xyz * len_u;
+        v_vec = f.up.xyz * len_v;
+    } else {
+        // Birds & Hot-Air Balloons: upright under world gravity (+Y) while facing the cabin eye!
+        var h_right = cross(vec3(0.0, 1.0, 0.0), to_obj);
+        if dot(h_right, h_right) < 1e-4 {
+            h_right = f.right.xyz;
+        } else {
+            h_right = normalize(h_right);
+        }
+        u_vec = h_right * len_u;
+        v_vec = vec3(0.0, len_v, 0.0);
+    }
+    let world = center + u_vec * corner.x + v_vec * corner.y;
+    return FlybyOut(f.view_proj * vec4(world, 1.0), corner, color, world, vec3(kind, axis_u.w, axis_v.w));
+}
+
+@fragment
+fn flyby_fs(in: FlybyOut) -> @location(0) vec4<f32> {
+    let kind = i32(round(in.params.x));
+    let p1 = in.params.y;
+    let p2 = in.params.z;
+    let uv = in.uv;
+    let to_vec = in.world - f.eye.xyz;
+    let dist = max(length(to_vec), 1.0);
+    let ray = to_vec / dist;
+    let air_fog = 1.0 - exp(-dist / 55000.0);
+    let sky_bg = sky(ray);
+
+    if kind == 1 {
+        // Passing 3D Airliner: sleek fuselage + swept tail fin + under-slung wing root + lit cabin windows at night!
+        let nose_taper = 1.0 - smoothstep(0.52, 0.96, uv.x);
+        let tail_taper = 1.0 - smoothstep(0.55, 0.98, -uv.x);
+        let body_half = 0.145 * nose_taper * (0.45 + 0.55 * tail_taper);
+        let in_body = 1.0 - smoothstep(body_half - 0.04, body_half + 0.035, abs(uv.y + 0.08));
+        // Swept vertical tail fin near x in [-0.90, -0.46], y in [-0.05, +0.76]
+        let fin_y = clamp((uv.y + 0.05) / 0.78, 0.0, 1.0);
+        let fin_center = -0.58 - fin_y * 0.24;
+        let fin_half = mix(0.16, 0.06, fin_y);
+        let in_fin = (1.0 - smoothstep(fin_half - 0.03, fin_half + 0.03, abs(uv.x - fin_center)))
+            * smoothstep(-0.06, 0.02, uv.y) * (1.0 - smoothstep(0.72, 0.80, uv.y));
+        // Swept main wing silhouette extending slightly below fuselage
+        let wing_y = clamp((-uv.y - 0.06) / 0.36, 0.0, 1.0);
+        let wing_center = 0.08 - wing_y * 0.20;
+        let wing_half = mix(0.22, 0.07, wing_y);
+        let in_wing = (1.0 - smoothstep(wing_half - 0.03, wing_half + 0.03, abs(uv.x - wing_center)))
+            * smoothstep(-0.44, -0.06, uv.y) * (1.0 - smoothstep(-0.04, 0.04, uv.y));
+        let alpha = clamp(max(in_body, max(in_fin, in_wing)), 0.0, 1.0);
+        if alpha < 0.02 { discard; }
+        let shade = 0.68 + 0.38 * smoothstep(-0.22, 0.18, uv.y);
+        var col = in.color.rgb * shade * sun_color(f.sun.xyz);
+        // Warm illuminated passenger window strip & tail logo light at dusk/night!
+        let win_band = (1.0 - smoothstep(0.0, 0.045, abs(uv.y + 0.05))) * step(abs(uv.x), 0.64);
+        let win_dots = 0.55 + 0.45 * sin(uv.x * 85.0);
+        col += vec3(1.0, 0.82, 0.52) * win_band * win_dots * p2 * 1.35;
+        col += vec3(0.85, 0.90, 1.0) * in_fin * p2 * 0.22;
+        col = mix(col, sky_bg, air_fog * 0.85);
+        return vec4(tone(col), alpha);
+    }
+    if kind == 2 {
+        // Twin condensation contrail plumes trailing behind the engines, expanding & softening with age `p1`.
+        let sep = mix(0.36, 0.18, p1);
+        let w_core = mix(0.18, 0.52, p1);
+        let d1 = abs(uv.y - sep);
+        let d2 = abs(uv.y + sep);
+        let turb = 0.82 + 0.28 * vnoise(vec2(uv.x * 2.5 + p1 * 19.0, uv.y * 2.5 + f.extra.y * 0.12));
+        let c1 = exp(-(d1 * d1) / (w_core * w_core));
+        let c2 = exp(-(d2 * d2) / (w_core * w_core));
+        let end_fade = 1.0 - smoothstep(0.55, 1.0, abs(uv.x));
+        let alpha = clamp((c1 + c2) * 0.65 * turb * end_fade * in.color.a, 0.0, 0.85);
+        if alpha < 0.008 { discard; }
+        let col = mix(in.color.rgb * mix(vec3(1.0), sun_color(f.sun.xyz), 0.55 * (1.0 - f.sun.w)), sky_bg, air_fog * 0.8);
+        return vec4(tone(col), alpha);
+    }
+    if kind == 3 {
+        // Red / green navigation beacon or double-pulse white anti-collision strobe!
+        let r = length(uv);
+        if r > 1.0 { discard; }
+        let glow = exp(-r * r * 8.5) * 1.35 + exp(-r * r * 2.2) * 0.38 * (1.0 - r);
+        let alpha = clamp(glow * in.color.a, 0.0, 1.0);
+        if alpha < 0.01 { discard; }
+        return vec4(in.color.rgb * (1.1 + 0.9 * p1), alpha);
+    }
+    if kind == 4 {
+        // Soaring bird in V-formation with organic wing-flap curvature `p1`.
+        let span = abs(uv.x);
+        if span > 0.96 { discard; }
+        let arch = 0.22 * sin(span * 3.14159) + p1 * 0.48 * span * span - 0.10;
+        let thick = mix(0.11, 0.025, span);
+        let wing_a = 1.0 - smoothstep(thick * 0.5, thick + 0.05, abs(uv.y - arch));
+        let body_a = 1.0 - smoothstep(0.05, 0.13, length(vec2(uv.x * 2.4, uv.y + 0.06)));
+        let alpha = clamp(max(wing_a, body_a) * in.color.a, 0.0, 1.0);
+        if alpha < 0.02 { discard; }
+        let col = mix(in.color.rgb, sky_bg, air_fog * 0.9);
+        return vec4(tone(col), alpha);
+    }
+    // kind == 5: Scenic Hot-Air Balloon with colorful gores, wicker basket & glowing propane burner `p1`!
+    let by = uv.y;
+    var alpha = 0.0;
+    var col = in.color.rgb;
+    if by > -0.44 && by < 0.94 {
+        // Teardrop envelope: round dome above +0.15, tapering cleanly to throat at -0.44
+        let t_env = clamp((by + 0.44) / 1.38, 0.0, 1.0);
+        let rad = select(
+            mix(0.20, 0.78, smoothstep(0.0, 0.52, t_env)),
+            sqrt(max(0.0, 1.0 - pow((t_env - 0.54) / 0.46, 2.0))) * 0.78,
+            t_env > 0.54
+        );
+        let d_edge = abs(uv.x) - rad;
+        let env_a = 1.0 - smoothstep(-0.035, 0.035, d_edge);
+        if env_a > 0.01 {
+            let nx = clamp(uv.x / max(rad, 0.05), -1.0, 1.0);
+            let nz = sqrt(max(0.0, 1.0 - nx * nx));
+            let stripe = sin(t_env * 12.0 + p2 * 6.28);
+            let band_col = select(in.color.rgb, mix(in.color.rgb, vec3(0.96, 0.94, 0.90), 0.72), stripe > 0.35);
+            let sun_lit = 0.45 + 0.65 * max(nx * f.sun.x + 0.25 * f.sun.y + nz * 0.45, 0.0) * (1.0 - f.sun.w);
+            // Warm internal propane burner glow illuminating the lower throat!
+            let throat_glow = exp(-pow((t_env - 0.10) * 3.6, 2.0)) * (0.4 + 0.6 * nz) * p1;
+            col = band_col * sun_lit * mix(vec3(1.0), sun_color(f.sun.xyz), 0.6 * (1.0 - f.sun.w))
+                + vec3(1.0, 0.58, 0.16) * throat_glow * 1.45;
+            alpha = env_a;
+        }
+    }
+    // Tiny flame point & wicker basket suspended under the throat
+    let flame_d = length(vec2(uv.x * 4.5, (by + 0.50) * 4.0));
+    if p1 > 0.05 && flame_d < 0.45 {
+        let fa = (1.0 - smoothstep(0.1, 0.45, flame_d)) * clamp(p1, 0.0, 1.0);
+        col = mix(col, vec3(1.0, 0.78, 0.28) * 1.6, fa);
+        alpha = max(alpha, fa);
+    }
+    if by >= -0.82 && by <= -0.62 && abs(uv.x) <= 0.14 {
+        col = vec3(0.24, 0.17, 0.11) * (0.3 + 0.7 * (1.0 - f.sun.w));
+        alpha = max(alpha, 0.95);
+    }
+    if alpha < 0.02 { discard; }
+    col = mix(col, sky_bg, air_fog * 0.88);
+    return vec4(tone(col), alpha * in.color.a);
+}
+
+// ---- Authentic Aero Window Startup Boot Lockup (`deploy/pi/branding/aero-splash.png`) ----
+// Preserves crisp 16:9 centered lockup typography on any display aspect (single 16:9, ultrawide, or 3-pane triptych)
+// with subtle breathing indigo horizon glow and smooth `f.extra.z` dissolve into live 3D flight!
+@fragment
+fn splash_fs(in: SkyOut) -> @location(0) vec4<f32> {
+    let raw_uv = post_uv(in.ndc);
+    let scr_aspect = f.screen.x / max(f.screen.y, 1.0);
+    let img_aspect = 16.0 / 9.0;
+    var uv = raw_uv;
+    if scr_aspect > img_aspect {
+        uv.x = (raw_uv.x - 0.5) * (scr_aspect / img_aspect) + 0.5;
+    } else {
+        uv.y = (raw_uv.y - 0.5) * (img_aspect / scr_aspect) + 0.5;
+    }
+    var c = vec3(0.0);
+    if uv.x >= 0.0 && uv.x <= 1.0 && uv.y >= 0.0 && uv.y <= 1.0 {
+        c = textureSampleLevel(imagery, samp, uv, 0.0).rgb;
+    }
+    // Gentle atmospheric horizon breath across the bottom of the screen (matching aero-splash.source.html).
+    let breath = 0.82 + 0.18 * sin(f.extra.y * 1.6);
+    let glow_x = exp(-pow((raw_uv.x - 0.5) * 1.7, 2.0));
+    let glow_y = exp(-pow((1.0 - raw_uv.y) * 3.1, 2.0));
+    c += pow(vec3(0.11, 0.18, 0.44), vec3(2.2)) * glow_x * glow_y * 0.45 * breath;
+    return vec4(c, clamp(f.extra.z, 0.0, 1.0));
 }

@@ -193,6 +193,7 @@ struct State {
     config_path: PathBuf,
     port: u16,
     mdns_host: Option<String>,
+    prepared_next: Option<(String, bool)>,
 }
 
 /// Handle to the in-process HTTP `/admin` & `/api/wall` server so local keyboard/mouse controls,
@@ -220,6 +221,13 @@ impl ServerHandle {
     /// Pop the latest `/admin` or schedule push directly in-process so the host renderer applies it on the very next frame.
     pub fn take_live_push(&self) -> Option<crate::wall::Wall> {
         self.state.lock().ok()?.live_push.take()
+    }
+
+    /// Record which next randomized destination is currently pre-warming (or ready!) in background RAM.
+    pub fn set_prepared_next(&self, next: Option<(&str, bool)>) {
+        if let Ok(mut g) = self.state.lock() {
+            g.prepared_next = next.map(|(p, r)| (p.to_string(), r));
+        }
     }
 
     /// Evaluate the automatic daily Sleep/Wake schedule; triggers a wall push only on sleep/wake edge transitions.
@@ -435,6 +443,42 @@ fn disk_free_gb(dir: &Path) -> Option<f64> {
     Some(avail_kb / (1024.0 * 1024.0))
 }
 
+/// Current `aero-rs` process resident RAM (RSS) in MB (`/proc/self/statm` on Linux, `ps` on macOS).
+fn process_ram_mb() -> Option<f64> {
+    if cfg!(target_os = "linux")
+        && let Ok(s) = std::fs::read_to_string("/proc/self/statm")
+        && let Some(rss_pages) = s.split_whitespace().nth(1).and_then(|x| x.parse::<u64>().ok())
+    {
+        return Some((rss_pages as f64 * 4096.0) / 1_048_576.0);
+    }
+    let pid = std::process::id().to_string();
+    let out = std::process::Command::new("ps").args(["-o", "rss=", "-p", &pid]).output().ok()?;
+    let rss_kb: f64 = String::from_utf8_lossy(&out.stdout).trim().parse().ok()?;
+    Some(rss_kb / 1024.0)
+}
+
+/// Total physical RAM in GB (`/proc/meminfo` on Linux, `sysctl hw.memsize` on macOS).
+fn total_ram_gb() -> Option<f64> {
+    if cfg!(target_os = "linux")
+        && let Ok(s) = std::fs::read_to_string("/proc/meminfo")
+    {
+        for line in s.lines() {
+            if let Some(rest) = line.strip_prefix("MemTotal:")
+                && let Some(kb) = rest.split_whitespace().next().and_then(|x| x.parse::<f64>().ok())
+            {
+                return Some(kb / (1024.0 * 1024.0));
+            }
+        }
+    }
+    if cfg!(target_os = "macos")
+        && let Ok(out) = std::process::Command::new("sysctl").args(["-n", "hw.memsize"]).output()
+        && let Ok(bytes) = String::from_utf8_lossy(&out.stdout).trim().parse::<f64>()
+    {
+        return Some(bytes / (1024.0 * 1024.0 * 1024.0));
+    }
+    None
+}
+
 fn hostname_str() -> String {
     std::fs::read_to_string("/etc/hostname")
         .ok()
@@ -634,6 +678,8 @@ pub fn default_wall_json(version: u64) -> String {
         "yawDeg": null,
         "seatSpread": null,
         "gains": { "street": null, "building": null, "far": null, "haze": null, "glow": null, "volume": null, "ambience": null },
+        "look": { "filter": "natural", "exposure": 1.0, "contrast": 1.0, "saturation": 1.0, "warmth": 0.0, "clarity": 1.0, "vignette": 1.0, "underClouds": "auto", "cloudFloor": 3800, "cloudDensity": 1.0 },
+        "autoRandomMin": null,
         "media": { "audio": [], "video": null },
         "mode": null
     })
@@ -679,6 +725,7 @@ pub fn start(preferred_port: u16, boot_seed_json: Option<String>, load_persisted
         config_path,
         port,
         mdns_host,
+        prepared_next: None,
     }));
     let active_conns = Arc::new(AtomicUsize::new(0));
     let bg_state = Arc::clone(&state);
@@ -1049,7 +1096,12 @@ fn handle(mut s: TcpStream, state: &Arc<Mutex<State>>) {
     let now_u = unix_sec() as u64;
 
     match (method, path) {
-        ("GET", "/") | ("GET", "/admin") => respond(&mut s, "200 OK", "text/html; charset=utf-8", ADMIN_HTML.as_bytes()),
+        ("GET", "/") | ("GET", "/admin") | ("GET", "/admin/") | ("GET", "/settings") | ("GET", "/settings/") => {
+            respond(&mut s, "200 OK", "text/html; charset=utf-8", ADMIN_HTML.as_bytes())
+        }
+        ("HEAD", "/") | ("HEAD", "/admin") | ("HEAD", "/admin/") | ("HEAD", "/settings") | ("HEAD", "/settings/") => {
+            respond_head(&mut s, "200 OK", "text/html; charset=utf-8", ADMIN_HTML.len())
+        }
         ("POST", "/api/auth") => {
             let body_pin = serde_json::from_str::<Value>(&body_str)
                 .ok()
@@ -1145,6 +1197,8 @@ fn handle(mut s: TcpStream, state: &Arc<Mutex<State>>) {
             let payload = if let Ok(mut g) = state.lock() {
                 let fw_info = cached_firmware_info(&mut g.firmware_cache);
                 let free_gb = disk_free_gb(&g.media_dir);
+                let proc_ram_mb = process_ram_mb().map(|x| (x * 10.0).round() / 10.0);
+                let sys_ram_gb = total_ram_gb().map(|x| (x * 10.0).round() / 10.0);
                 json!({
                     "version": current_firmware_version(),
                     "firmwareSha256": fw_info.as_ref().map(|f| &f.sha256[..12]),
@@ -1156,6 +1210,8 @@ fn handle(mut s: TcpStream, state: &Arc<Mutex<State>>) {
                     "uptimeSec": uptime_sec,
                     "wallUnixSec": unix_sec().round() as u64,
                     "diskFreeGb": free_gb.map(|x| (x * 10.0).round() / 10.0),
+                    "processRamMb": proc_ram_mb,
+                    "totalRamGb": sys_ram_gb,
                     "vitals": {
                         "tempC": vitals.temp_c,
                         "fanRpm": vitals.fan_rpm,
@@ -1527,6 +1583,7 @@ fn handle(mut s: TcpStream, state: &Arc<Mutex<State>>) {
                 let lan_url = format!("http://{lan_ip}:{}", g.port);
                 let mdns_url = g.mdns_host.as_ref().map(|h| format!("http://{h}:{}", g.port));
                 let pin_req = g.appliance.pin.is_some();
+                let prep = g.prepared_next.as_ref().map(|(p, r)| json!({ "place": p, "ready": r }));
                 json!({
                     "wall": wall_val,
                     "panes": panes,
@@ -1534,6 +1591,7 @@ fn handle(mut s: TcpStream, state: &Arc<Mutex<State>>) {
                     "mdnsUrl": mdns_url,
                     "pinRequired": pin_req,
                     "wallUnixSec": now_u,
+                    "preparedNext": prep,
                 })
                 .to_string()
             } else {
@@ -1553,6 +1611,15 @@ fn respond(s: &mut TcpStream, status: &str, ctype: &str, body: &[u8]) {
         body.len()
     );
     let _ = s.write_all(body);
+    finish_stream(s);
+}
+
+fn respond_head(s: &mut TcpStream, status: &str, ctype: &str, len: usize) {
+    let date = format_http_date(unix_sec() as u64);
+    let _ = write!(
+        s,
+        "HTTP/1.1 {status}\r\nDate: {date}\r\nContent-Type: {ctype}\r\nContent-Length: {len}\r\nCache-Control: no-store\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n"
+    );
     finish_stream(s);
 }
 
@@ -1654,16 +1721,57 @@ const ADMIN_HTML: &str = r##"<!doctype html>
 <!-- TAB 1: CABIN & FLIGHT -->
 <div class="tab-pane active" id="tab-flight">
   <section>
-    <h2>Window Blind &amp; Quick Cabin Controls <span class="hint">Smooth live glide</span></h2>
+    <h2>Window Blind &amp; Quick Cabin Controls <span class="hint" id="prep-note">Smooth live glide</span></h2>
     <div class="chips" style="margin-bottom:9px">
       <button class="blind-btn" onclick="setBlind(false)" id="blind-up">⬆ Blind Up (Open Shade)</button>
       <button class="blind-btn" onclick="setBlind(true)" id="blind-down">⬇ Blind Down (Close Shade)</button>
-      <button class="blind-btn" onclick="flyNextCity()">⏭ Fly Next City</button>
+      <button class="blind-btn" onclick="flyNextCity()" id="btn-next-city">⏭ Fly Next City</button>
+      <button class="blind-btn primary" onclick="randomiseExperience()">🎲 Randomise Experience</button>
     </div>
-    <div class="chips">
+    <div class="chips" style="margin-bottom:9px">
       <button onclick="setDisplaySurface(null)" id="mode-fly">✈ Cabin Window (Bezel)</button>
       <button onclick="setDisplaySurface('projection')" id="mode-proj">📽 Projection Surface (Borderless)</button>
       <button onclick="setMode('standby')" id="mode-standby">🌙 Standby Blackout</button>
+    </div>
+    <div class="chips">
+      <span style="font-size:12px;color:var(--sub);align-self:center;margin-right:4px">Auto-Randomise:</span>
+      <button onclick="setAutoRandom(null)" id="ar-off">Off</button>
+      <button onclick="setAutoRandom(3)" id="ar-3">Every 3m</button>
+      <button onclick="setAutoRandom(5)" id="ar-5">Every 5m</button>
+      <button onclick="setAutoRandom(10)" id="ar-10">Every 10m</button>
+      <button onclick="setAutoRandom(20)" id="ar-20">Every 20m</button>
+    </div>
+  </section>
+
+  <section>
+    <h2>✈️ Pushable 3D Sky Traffic &amp; Flying Elements <span class="hint">Synced across all 3 windows</span></h2>
+    <div class="chips" style="margin-bottom:8px" id="flybys"></div>
+    <div class="chips">
+      <button class="primary" onclick="triggerFlyby()">✨ Push 3D Fly-By Now</button>
+    </div>
+  </section>
+
+  <section>
+    <h2>🎨 Filters, Colour Grade &amp; Cloud Sea Below Plane <span class="hint">Instant 0 ms live GPU grade</span></h2>
+    <div class="chips" id="filters" style="margin-bottom:10px"></div>
+    <div class="row"><label>Exposure</label><input type="range" id="lk-exp" min="0.55" max="1.65" step="0.05" value="1.0" oninput="onLookSlide()"><span id="lk-exp-v">1.00×</span></div>
+    <div class="row"><label>Contrast</label><input type="range" id="lk-con" min="0.3" max="1.8" step="0.05" value="1.0" oninput="onLookSlide()"><span id="lk-con-v">1.00×</span></div>
+    <div class="row"><label>Saturation</label><input type="range" id="lk-sat" min="0.0" max="1.8" step="0.05" value="1.0" oninput="onLookSlide()"><span id="lk-sat-v">1.00×</span></div>
+    <div class="row"><label>Warmth / Tint</label><input type="range" id="lk-warm" min="-1.0" max="1.0" step="0.05" value="0.0" oninput="onLookSlide()"><span id="lk-warm-v">0.00</span></div>
+    <div class="row"><label>Air Clarity</label><input type="range" id="lk-clar" min="0.4" max="1.8" step="0.05" value="1.0" oninput="onLookSlide()"><span id="lk-clar-v">1.00×</span></div>
+    <div class="row"><label>Glass Vignette</label><input type="range" id="lk-vig" min="0.0" max="1.5" step="0.05" value="1.0" oninput="onLookSlide()"><span id="lk-vig-v">100%</span></div>
+    <div style="border-top:1px solid var(--line);margin:10px 0;padding-top:10px">
+      <div class="chips" style="margin-bottom:8px">
+        <span style="font-size:12px;color:var(--sub);align-self:center;margin-right:4px">Clouds Below Plane:</span>
+        <button onclick="setUnderClouds('auto')" id="uc-auto">☁️ Auto (Above Alt)</button>
+        <button onclick="setUnderClouds('on')" id="uc-on">Always Below</button>
+        <button onclick="setUnderClouds('off')" id="uc-off">Off</button>
+      </div>
+      <div class="row"><label>Cloud Deck Alt</label><input type="range" id="lk-floor" min="2000" max="7500" step="100" value="3800" oninput="onLookSlide()"><span id="lk-floor-v">3.8 km</span></div>
+      <div class="row"><label>Cloud Density</label><input type="range" id="lk-cden" min="0.0" max="1.8" step="0.05" value="1.0" oninput="onLookSlide()"><span id="lk-cden-v">100%</span></div>
+    </div>
+    <div class="chips">
+      <button onclick="resetLook()">↺ Reset Look &amp; Clouds</button>
     </div>
   </section>
 
@@ -1854,6 +1962,7 @@ const ADMIN_HTML: &str = r##"<!doctype html>
       <div class="kv"><small>SoC Temperature</small><strong id="sys-temp">—</strong></div>
       <div class="kv"><small>Cooler Fan &amp; Power</small><strong id="sys-fan">—</strong></div>
       <div class="kv"><small>PSU / Power Rail</small><strong id="sys-psu">—</strong></div>
+      <div class="kv"><small>Process RAM Usage</small><strong id="sys-ram">—</strong></div>
       <div class="kv"><small>Free Storage</small><strong id="sys-disk">—</strong></div>
       <div class="kv"><small>Wall Clock &amp; Uptime</small><strong id="sys-clock">—</strong></div>
     </div>
@@ -1910,7 +2019,7 @@ const ADMIN_HTML: &str = r##"<!doctype html>
 <div class="pin-overlay" id="pin-modal">
   <div class="pin-card">
     <h3>🔒 Cabin Settings Locked</h3>
-    <p>Enter 4-digit Settings PIN to control Aero Window</p>
+    <p>Enter 4-digit Settings PIN (default <code>1234</code>)</p>
     <div class="pin-dots" id="pin-dots">
       <span class="pin-dot"></span><span class="pin-dot"></span><span class="pin-dot"></span><span class="pin-dot"></span>
     </div>
@@ -1948,8 +2057,27 @@ const PRESETS = [
 const PLACES = [[null,"Auto Rotate"],["hyderabad","Hyderabad"],["dubai","Dubai"],["mumbai","Mumbai"],["chicago_midway","Chicago"],["las_vegas","Las Vegas"],["dallas","Dallas"],["phoenix","Phoenix"],["denver","Denver"],["himalayas","Himalayas"]];
 const CITY_ROTATION = ["hyderabad","mumbai","dubai","dallas","phoenix","las_vegas","denver","chicago_midway","himalayas"];
 const WEATHERS = [[null,"Live Weather"],["clear","Clear"],["fair","Fair"],["scattered","Scattered"],["towering","Towering"],["cirrus","Cirrus"],["hazy","Hazy"],["overcast","Overcast"],["storm","Storm ⚡"]];
+const FILTERS = [
+  ["natural","Natural Daylight"],
+  ["polarized","Polarized Glass"],
+  ["cinema","Golden Cinema"],
+  ["vivid","Crisp Vivid"],
+  ["film","Soft Film"],
+  ["cool","High-Alt Cool"],
+  ["noir","Noir B&W"],
+  ["ambient","Ambient Lounge"]
+];
+const FLYBYS = [
+  ["auto","✨ Auto Scenic"],
+  ["jet","✈ Passing Jet + Contrail"],
+  ["birds","🦅 Bird V-Flock"],
+  ["balloons","🎈 Hot-Air Balloons"],
+  ["meteors","🌠 Shooting Stars"],
+  ["off","Off"]
+];
 
-let state = { place:null, weather:null, clock:null, alt:null, speed:null, dir:null, wing:null, ride:null, scale:null, yawDeg:null, seatSpread:null, mode:null, gains:{street:null,building:null,far:null,haze:null,glow:null,volume:null,ambience:null}, media:{audio:[],video:null} };
+let state = { place:null, weather:null, clock:null, alt:null, speed:null, dir:null, wing:null, ride:null, scale:null, yawDeg:null, seatSpread:null, mode:null, autoRandomMin:null, flyby:"auto", flybySeq:null, gains:{street:null,building:null,far:null,haze:null,glow:null,volume:null,ambience:null}, look:{filter:"natural",exposure:1.0,contrast:1.0,saturation:1.0,warmth:0.0,clarity:1.0,vignette:1.0,underClouds:"auto",cloudFloor:3800,cloudDensity:1.0}, media:{audio:[],video:null} };
+let preparedNext = null;
 let sched = { enabled:false, sleepHour:22.5, wakeHour:6.5, mode:"blind" };
 let mediaLib = [];
 let syncedVer = 0;
@@ -2041,6 +2169,19 @@ window.addEventListener("keydown", (e) => {
 
 async function checkInitialAuth() {
   if (!pinRequired) { hidePinModal(); return; }
+  const isLocal = location.hostname === "127.0.0.1" || location.hostname === "localhost" || location.hostname === "::1";
+  if (!authPin && isLocal) {
+    try {
+      const r = await fetch("/api/auth", { method:"POST", headers:{"Content-Type":"application/json"}, body: JSON.stringify({ pin: "1234" }) });
+      if (r.ok) {
+        authPin = "1234";
+        localStorage.setItem("aero_pin", authPin);
+        hidePinModal();
+        maybeAutoSyncUnsyncedClock();
+        return;
+      }
+    } catch {}
+  }
   if (!authPin) { showPinModal(""); return; }
   try {
     const r = await fetch("/api/auth", { method:"POST", headers:{"X-Aero-Pin": authPin} });
@@ -2077,6 +2218,22 @@ function hydrateFromWall(w) {
     street: g.street ?? null, building: g.building ?? null, far: g.far ?? null,
     haze: g.haze ?? null, glow: g.glow ?? null, volume: g.volume ?? null, ambience: g.ambience ?? null
   };
+  const lk = w.look || {};
+  state.look = {
+    filter: lk.filter ?? w.filter ?? "natural",
+    exposure: lk.exposure ?? 1.0,
+    contrast: lk.contrast ?? 1.0,
+    saturation: lk.saturation ?? 1.0,
+    warmth: lk.warmth ?? 0.0,
+    clarity: lk.clarity ?? 1.0,
+    vignette: lk.vignette ?? 1.0,
+    underClouds: lk.underClouds ?? w.underClouds ?? "auto",
+    cloudFloor: lk.cloudFloor ?? w.cloudFloor ?? 3800,
+    cloudDensity: lk.cloudDensity ?? w.cloudDensity ?? 1.0
+  };
+  state.autoRandomMin = (w.autoRandomMin === null || w.autoRandomMin === undefined || w.autoRandomMin <= 0) ? null : w.autoRandomMin;
+  state.flyby = w.flyby || "auto";
+  state.flybySeq = (w.flybySeq === null || w.flybySeq === undefined) ? null : w.flybySeq;
   const m = w.media || {};
   state.media = { audio: Array.isArray(m.audio) ? m.audio.slice() : [], video: m.video ?? null };
   syncedVer = w.version || syncedVer;
@@ -2125,6 +2282,37 @@ function renderUI() {
   document.getElementById("weathers").innerHTML = WEATHERS.map(([id,label]) =>
     `<button class="${state.weather===id?'active':''}" onclick="setField('weather',${id===null?'null':`'${id}'`})">${label}</button>`
   ).join("");
+  const lk = state.look || {};
+  const curFilter = lk.filter || "natural";
+  document.getElementById("filters").innerHTML = FILTERS.map(([id,label]) =>
+    `<button class="${curFilter===id?'active':''}" onclick="setFilter('${id}')">${label}</button>`
+  ).join("");
+  const curFlyby = state.flyby || "auto";
+  document.getElementById("flybys").innerHTML = FLYBYS.map(([id,label]) =>
+    `<button class="${curFlyby===id?'active':''}" onclick="setFlyby('${id}')">${label}</button>`
+  ).join("");
+  const setL = (id, val, fmtFn) => {
+    document.getElementById("lk-" + id).value = val;
+    document.getElementById("lk-" + id + "-v").textContent = fmtFn(val);
+  };
+  setL("exp", lk.exposure ?? 1.0, v => v.toFixed(2) + "×");
+  setL("con", lk.contrast ?? 1.0, v => v.toFixed(2) + "×");
+  setL("sat", lk.saturation ?? 1.0, v => v.toFixed(2) + "×");
+  setL("warm", lk.warmth ?? 0.0, v => (v > 0.005 ? "+" : "") + v.toFixed(2));
+  setL("clar", lk.clarity ?? 1.0, v => v.toFixed(2) + "×");
+  setL("vig", lk.vignette ?? 1.0, v => Math.round(v * 100) + "%");
+  setL("floor", lk.cloudFloor ?? 3800, v => (v / 1000).toFixed(1) + " km");
+  setL("cden", lk.cloudDensity ?? 1.0, v => Math.round(v * 100) + "%");
+  const uc = lk.underClouds || "auto";
+  document.getElementById("uc-auto").className = uc === "auto" ? "active" : "";
+  document.getElementById("uc-on").className = uc === "on" ? "active" : "";
+  document.getElementById("uc-off").className = uc === "off" ? "active" : "";
+  const arm = state.autoRandomMin;
+  document.getElementById("ar-off").className = !arm ? "active" : "";
+  document.getElementById("ar-3").className = arm === 3 ? "active" : "";
+  document.getElementById("ar-5").className = arm === 5 ? "active" : "";
+  document.getElementById("ar-10").className = arm === 10 ? "active" : "";
+  document.getElementById("ar-20").className = arm === 20 ? "active" : "";
   document.getElementById("clk-live").className = state.clock === null ? "active" : "";
   document.getElementById("clock-val").textContent = fmtClock(state.clock);
   if (state.clock !== null) document.getElementById("clock").value = state.clock;
@@ -2249,12 +2437,87 @@ function setDisplaySurface(surf) {
 function flyNextCity() {
   state.media.video = null;
   if (state.mode === "blind" || state.mode === "standby") state.mode = lastSurfaceMode;
-  const idx = CITY_ROTATION.indexOf(state.place || "hyderabad");
-  const next = CITY_ROTATION[(idx + 1) % CITY_ROTATION.length];
+  let next;
+  if (preparedNext && preparedNext.place && preparedNext.place !== state.place) {
+    next = preparedNext.place;
+  } else {
+    const others = CITY_ROTATION.filter(c => c !== state.place);
+    next = others[Math.floor(Math.random() * others.length)] || "dubai";
+  }
   state.place = next;
+  state.weather = null;
   state.alt = null;
   const label = (PLACES.find(p => p[0] === next) || [next, next])[1];
-  push("🛫 Departing for " + label);
+  const tag = (preparedNext && preparedNext.ready && preparedNext.place === next) ? " (⚡ Instant Ready)" : "";
+  push("🛫 Departing for " + label + tag);
+}
+function setFlyby(mode) {
+  state.flyby = mode;
+  if (mode !== "off") state.flybySeq = (state.flybySeq || 0) + 1;
+  const label = (FLYBYS.find(x => x[0] === mode) || [mode, mode])[1];
+  push("✈️ 3D Sky Traffic: " + label);
+}
+function triggerFlyby() {
+  if (!state.flyby || state.flyby === "off") state.flyby = "auto";
+  state.flybySeq = (state.flybySeq || 0) + 1;
+  push("✨ Triggered 3D Sky Fly-By!");
+}
+function randomiseExperience() {
+  state.media.video = null;
+  if (state.mode === "blind" || state.mode === "standby") state.mode = lastSurfaceMode;
+  const others = CITY_ROTATION.filter(c => c !== state.place);
+  const place = others[Math.floor(Math.random() * others.length)] || "dubai";
+  const wList = ["fair", "scattered", "clear", "towering", "cirrus", "hazy", "overcast", "storm"];
+  const weather = wList[Math.floor(Math.random() * wList.length)];
+  const buckets = [[6.1, 7.2], [8.8, 11.4], [13.5, 16.4], [16.9, 18.1], [18.6, 19.6], [21.2, 23.5]];
+  const b = buckets[Math.floor(Math.random() * buckets.length)];
+  const clock = Math.round((b[0] + Math.random() * (b[1] - b[0])) * 20) / 20;
+  const high = Math.random() < 0.5 || place === "himalayas";
+  const alt = place === "himalayas"
+    ? 5200 + Math.round(Math.random() * 24) * 100
+    : (high ? 4500 + Math.round(Math.random() * 31) * 100 : 2100 + Math.round(Math.random() * 10) * 100);
+  const fList = ["natural", "polarized", "cinema", "vivid", "film", "cool"];
+  const filter = fList[Math.floor(Math.random() * fList.length)];
+  state.place = place;
+  state.weather = weather;
+  state.clock = clock;
+  state.alt = alt;
+  state.look = Object.assign({}, state.look, { filter, underClouds: "auto" });
+  const pLabel = (PLACES.find(p => p[0] === place) || [place, place])[1];
+  push(`🎲 ${pLabel} · ${weather} · ${fmtClock(clock)} · ${(alt/1000).toFixed(1)} km`);
+}
+function setAutoRandom(mins) {
+  state.autoRandomMin = mins;
+  push(mins ? `🔀 Auto-randomise every ${mins} min` : "Auto-randomise OFF");
+}
+function setFilter(f) {
+  state.look = Object.assign({}, state.look, { filter: f });
+  const label = (FILTERS.find(x => x[0] === f) || [f, f])[1];
+  push("🎨 Filter: " + label);
+}
+function setUnderClouds(mode) {
+  state.look = Object.assign({}, state.look, { underClouds: mode });
+  push("☁️ Under-plane clouds: " + mode.toUpperCase());
+}
+function onLookSlide() {
+  markEdit();
+  state.look = Object.assign({}, state.look, {
+    exposure: parseFloat(document.getElementById("lk-exp").value),
+    contrast: parseFloat(document.getElementById("lk-con").value),
+    saturation: parseFloat(document.getElementById("lk-sat").value),
+    warmth: parseFloat(document.getElementById("lk-warm").value),
+    clarity: parseFloat(document.getElementById("lk-clar").value),
+    vignette: parseFloat(document.getElementById("lk-vig").value),
+    cloudFloor: parseFloat(document.getElementById("lk-floor").value),
+    cloudDensity: parseFloat(document.getElementById("lk-cden").value)
+  });
+  renderUI();
+  clearTimeout(window._lkt);
+  window._lkt = setTimeout(() => push("Updated look & clouds"), 110);
+}
+function resetLook() {
+  state.look = { filter:"natural", exposure:1.0, contrast:1.0, saturation:1.0, warmth:0.0, clarity:1.0, vignette:1.0, underClouds:"auto", cloudFloor:3800, cloudDensity:1.0 };
+  push("↺ Reset look & cloud settings");
 }
 function setAudio(ref) { state.media.video = null; state.media.audio = ref ? [ref] : []; push(ref ? "Playing audio stream" : "Cabin synth active"); }
 function playAudioUrl() { const u = document.getElementById("audio-url").value.trim(); if (u) setAudio(u); }
@@ -2368,6 +2631,12 @@ async function loadSystem() {
     document.getElementById("sys-temp").textContent = v.tempC != null ? `${v.tempC.toFixed(1)} °C` : `${s.os}/${s.arch}`;
     document.getElementById("sys-fan").textContent = (v.fanRpm != null ? `${Math.round(v.fanRpm)} RPM` : "Passive/Host") + (v.powerW != null ? ` · ${v.powerW.toFixed(1)} W` : "");
     document.getElementById("sys-psu").textContent = v.undervoltNow ? "⚠️ Undervoltage (Check 5A PSU!)" : (v.throttledNow ? "⚠️ Thermal Cap" : "✅ Healthy 5V Rail");
+    if (s.processRamMb != null) {
+      const tot = s.totalRamGb ? ` / ${s.totalRamGb.toFixed(0)} GB` : "";
+      document.getElementById("sys-ram").textContent = `${Math.round(s.processRamMb)} MB CPU${tot}`;
+    } else {
+      document.getElementById("sys-ram").textContent = "—";
+    }
     document.getElementById("sys-disk").textContent = s.diskFreeGb != null ? `${s.diskFreeGb} GB free` : "—";
     const upMin = Math.floor((s.uptimeSec || 0) / 60);
     const wallDate = s.wallUnixSec ? new Date(s.wallUnixSec * 1000).toLocaleTimeString([], {hour:"2-digit",minute:"2-digit"}) : "—";
@@ -2587,6 +2856,16 @@ async function poll() {
         hydrateFromWall(d.wall);
       }
       document.getElementById("ver").textContent = "Wall v" + d.wall.version + (d.wall.media && d.wall.media.video ? " · 🎬 Video" : " · ✈ Live");
+    }
+    if (d.preparedNext && d.preparedNext.place) {
+      preparedNext = d.preparedNext;
+      const pName = (PLACES.find(p => p[0] === d.preparedNext.place) || [null, d.preparedNext.place])[1];
+      document.getElementById("prep-note").textContent = d.preparedNext.ready
+        ? `⚡ Next Prepared: ${pName} (0.0s Ready)`
+        : `⏳ Pre-warming next: ${pName}…`;
+    } else {
+      preparedNext = null;
+      document.getElementById("prep-note").textContent = "Smooth live glide";
     }
     if (d.lanUrl) {
       document.getElementById("conn-urls").innerHTML =

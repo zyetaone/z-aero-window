@@ -22,8 +22,8 @@ pub const SHEET: [&[u8]; 3] = [
 pub const CELL: u32 = 256;
 /// Babylon's SpriteManager default epsilon: the inset of each cell's UVs.
 const EPS: f32 = 0.01;
-/// aero-3's SpriteManager capacity.
-pub const MAX: usize = 2500;
+/// aero-3's SpriteManager capacity (2500) plus headroom for the altitude-aware under-plane cloud sea.
+pub const MAX: usize = 3400;
 
 struct Tier {
     r0: f64,
@@ -75,6 +75,8 @@ struct Puff {
     angle: f64,
     cell: u32,
     flip: bool,
+    /// Dedicated under-plane cloud sea layer: fades in smoothly when aircraft climbs above cloud-floor altitude.
+    under_deck: bool,
 }
 
 /// What lights the deck this frame. `to_sun`/`to_moon` are unit vectors; `dark` 0 day, 1 night.
@@ -90,6 +92,12 @@ pub struct Light {
     pub city_glow: f64,
     /// A lightning strike: flash 0..1 and where it is from the pin (m).
     pub bolt: Option<(f64, f64, f64)>,
+    /// Altitude-coupled visibility (0..1) of the cloud sea below the aircraft.
+    pub under_deck_gain: f64,
+    /// Maximum world-space Y (m) for under-deck puffs so they always ride cleanly underneath the wings.
+    pub under_deck_y_max: f64,
+    /// Live operator cloud density multiplier (0..1.8, default 1.0).
+    pub cloud_density: f64,
 }
 
 pub struct Clouds {
@@ -170,11 +178,67 @@ impl Clouds {
                         angle,
                         cell,
                         flip,
+                        under_deck: false,
                     });
                 }
             }
         }
-        puffs.truncate(MAX); // aero-3's manager holds 2500; past it Babylon drops sprites too
+        puffs.truncate(2500); // preserve aero-3's 2500 base sprite cap
+        // Dedicated under-plane cloud sea (past aero-3 only; `under == None` keeps aero-3 parity bit-identical):
+        // Broad, sunlit billowing cumulus/stratocumulus tops distributed right underneath the flight orbit
+        // (1.2..68 km) that fade in smoothly whenever the aircraft climbs above the cloud-deck altitude.
+        if let Some(_cruise_y) = under
+            && cover > 0.01
+        {
+            let mut urng = Rng::new(w.seed + 9_973.0);
+            let under_clusters: usize = 115;
+            let under_wrap = 72_000.0;
+            let tone_base = 1.0 - w.grey * 0.22;
+            for c_idx in 0..under_clusters {
+                // Stratified golden-angle distribution + jitter so the cloud blanket reads organically
+                // beneath the wing without empty holes directly under the orbit or mechanical grids.
+                let frac = (c_idx as f64 + 0.5) / under_clusters as f64;
+                let a = c_idx as f64 * 2.399_963_229_728_653 + (urng.next() - 0.5) * 0.45;
+                let r = 1_200.0 + frac.sqrt() * 64_000.0;
+                let (cx, cz) = (center.0 + a.cos() * r, center.1 + a.sin() * r);
+                let cy = deck_m + (urng.next() - 0.5) * 650.0;
+                let base_size = (2_400.0 + urng.next() * 3_400.0) * w.size.clamp(0.85, 1.35);
+                let sub_puffs = 4 + (urng.next() * 3.0).floor() as u32;
+                for i in 0..sub_puffs {
+                    if puffs.len() >= MAX {
+                        break;
+                    }
+                    let theta = urng.next() * PI * 2.0;
+                    let off_r = if i == 0 { 0.0 } else { (0.22 + urng.next() * 0.72) * base_size * 1.15 };
+                    let (x, z) = (cx + theta.cos() * off_r, cz + theta.sin() * off_r);
+                    let size = base_size * if i == 0 { 1.35 } else { 0.85 + urng.next() * 0.5 };
+                    let squash = 0.46 + urng.next() * 0.14;
+                    let lowest = ground_at(x, z) + drop(x, z) + 450.0 + size * squash * 0.35;
+                    let y = lowest.max(cy + (urng.next() - 0.35) * 420.0);
+                    let cell = if urng.next() < 0.72 { 0 } else { 1 };
+                    let angle = (urng.next() - 0.5) * 0.25;
+                    let flip = urng.next() < 0.5;
+                    // Upward-biased normal so cloud tops catch warm sunlit grazing light from above!
+                    let nrm = normalize([(x - cx) * 0.35, base_size * 0.85, (z - cz) * 0.35]);
+                    puffs.push(Puff {
+                        x,
+                        z,
+                        y,
+                        alpha: (0.48 + urng.next() * 0.34).min(0.86),
+                        shade: (0.90 + 0.10 * urng.next()) * tone_base,
+                        normal: nrm,
+                        wrap: under_wrap,
+                        w: size,
+                        h: size * squash,
+                        angle,
+                        cell,
+                        flip,
+                        under_deck: true,
+                    });
+                }
+            }
+        }
+        puffs.truncate(MAX);
         let order = (0..puffs.len()).collect();
         Clouds { pos: vec![[0.0; 3]; puffs.len()], dist2: vec![0.0; puffs.len()], puffs, center, wind: w.wind, dir: (wx, wz), order, frame: 0, under: under.is_some() }
     }
@@ -193,7 +257,8 @@ impl Clouds {
         for (i, p) in self.puffs.iter().enumerate() {
             let (dx, dz) = (wrap(p.x - c0 + shift * self.dir.0, p.wrap), wrap(p.z - c1 + shift * self.dir.1, p.wrap));
             let (x, z) = (c0 + dx, c1 + dz);
-            self.pos[i] = [x, p.y - drop(x, z), z];
+            let py = if p.under_deck { p.y.min(l.under_deck_y_max) } else { p.y };
+            self.pos[i] = [x, py - drop(x, z), z];
         }
         // Alpha blending wants back-to-front; the deck drifts slowly, so re-sort now and then.
         // Precompute squared distances once per puff (O(N)) rather than inside the O(N log N) comparator.
@@ -209,22 +274,36 @@ impl Clouds {
         self.frame += 1;
         let inv_city_sigma2 = 1.0 / (CITY_SIGMA_M * CITY_SIGMA_M);
         let inv_bolt_sigma2 = 1.0 / (12_000.0 * 12_000.0);
+        let density = l.cloud_density.clamp(0.0, 1.8);
+        if density <= 0.005 {
+            return;
+        }
         for &i in &self.order {
             let (p, pos) = (&self.puffs[i], self.pos[i]);
+            if p.under_deck && l.under_deck_gain <= 0.005 {
+                continue;
+            }
             let (dx, dz) = (pos[0] - c0, pos[2] - c1);
             let edge = ((p.wrap - dx.abs().max(dz.abs())) / (0.12 * p.wrap)).min(1.0);
             let far = (pos[0] - l.eye[0]).hypot(pos[2] - l.eye[2]);
             // Raised to the horizon line, the near tier's stacked puffs read at range as little boxes:
             // thin them past 22 km so a far tower is one soft mass.
-            let thin = if self.under && p.wrap < 60_000.0 { 1.0 - 0.65 * smoothstep(22_000.0, 42_000.0, far) } else { 1.0 };
-            let alpha = p.alpha * thin * edge.max(0.0) * (1.0 - smoothstep(190_000.0, 300_000.0, far));
+            let thin = if p.under_deck {
+                // Keep the under-plane cloud sea lush right below the wing and taper gently toward the horizon.
+                (1.0 - 0.45 * smoothstep(38_000.0, 68_000.0, far)) * l.under_deck_gain.clamp(0.0, 1.0)
+            } else if self.under && p.wrap < 60_000.0 {
+                1.0 - 0.65 * smoothstep(22_000.0, 42_000.0, far)
+            } else {
+                1.0
+            };
+            let alpha = (p.alpha * density).min(0.95) * thin * edge.max(0.0) * (1.0 - smoothstep(190_000.0, 300_000.0, far));
             if alpha <= 0.01 {
                 continue; // faded at the wrap edge or past 190 km: Babylon skips the draw too
             }
             let view = normalize([pos[0] - l.eye[0], pos[1] - l.eye[1], pos[2] - l.eye[2]]);
             let mie = dot(view, l.to_sun).max(0.0).powi(6) * mie_gain;
-            let sun_side = dot(p.normal, l.to_sun).max(0.0) * (1.0 - l.dark) * 0.35;
-            let lit = p.shade * (0.7 + sun_side + mie * 1.5);
+            let sun_side = dot(p.normal, l.to_sun).max(0.0) * (1.0 - l.dark) * if p.under_deck { 0.48 } else { 0.35 };
+            let lit = p.shade * (if p.under_deck { 0.78 } else { 0.7 } + sun_side + mie * 1.5);
             // After dusk the moon and the city below take over (clouds.ts nightTerms).
             let moon_body = 0.55 * l.moon_gain + dot(p.normal, l.to_moon).max(0.0) * l.moon_gain;
             let city = l.city_glow * (-(dx * dx + dz * dz) * inv_city_sigma2).exp();
@@ -298,8 +377,37 @@ mod tests {
         let w = (0..40).map(|d| weather_for("hyderabad", 1_790_000_000_000.0 + d as f64 * 86_400_000.0, Some("scattered"))).find(|w| w.layout == Layout::Clumps).expect("a day of clumps");
         let c = Clouds::new(&w, (0.0, 0.0), 2_000.0, 1.0, Some(3_000.0), |_, _| 0.0);
         for (sx, sz) in [(1.0, 1.0), (1.0, -1.0), (-1.0, 1.0), (-1.0, -1.0)] {
-            let n = c.puffs.iter().filter(|p| p.wrap < 60_000.0 && p.x * sx > 0.0 && p.z * sz > 0.0).count();
+            let n = c.puffs.iter().filter(|p| !p.under_deck && p.wrap < 60_000.0 && p.x * sx > 0.0 && p.z * sz > 0.0).count();
             assert!(n >= 50, "quadrant ({sx}, {sz}): {n} near puffs");
         }
+    }
+
+    #[test]
+    fn under_deck_fades_in_above_altitude_and_stays_below_eye() {
+        let w = weather_for("mumbai", 1_790_000_000_000.0, Some("fair"));
+        let mut c = Clouds::new(&w, (0.0, 0.0), 1_800.0, 1.0, Some(2_800.0), |_, _| 10.0);
+        let under_count = c.puffs.iter().filter(|p| p.under_deck).count();
+        assert!(under_count >= 300, "expected rich under-plane cloud sea, got {under_count}");
+        let mut low_cards = Vec::new();
+        let mut high_cards = Vec::new();
+        let base_light = |gain: f64, eye_y: f64| Light {
+            sec: 0.0,
+            eye: [0.0, eye_y, 0.0],
+            to_sun: [0.6, 0.4, 0.69],
+            dark: 0.0,
+            sun_color: [1.0, 0.95, 0.88],
+            ambient: [0.55, 0.6, 0.68],
+            to_moon: [0.0, 1.0, 0.0],
+            moon_gain: 0.0,
+            city_glow: 0.0,
+            bolt: None,
+            under_deck_gain: gain,
+            under_deck_y_max: eye_y - 550.0,
+            cloud_density: 1.0,
+        };
+        c.cards(&base_light(0.0, 2_200.0), &mut low_cards);
+        c.cards(&base_light(1.0, 5_600.0), &mut high_cards);
+        assert!(high_cards.len() >= low_cards.len() + 250, "high alt should add under-deck clouds: low={} high={}", low_cards.len(), high_cards.len());
+        assert!(c.puffs.iter().filter(|p| p.under_deck).all(|p| p.y.min(5_050.0) < 5_600.0));
     }
 }

@@ -60,6 +60,24 @@ pub struct Wall {
     pub dir: Option<String>,
     pub wing: Option<bool>,
     pub ride: Option<bool>,
+    /// Optical color-grade filter (`"natural"|"cinema"|"vintage"|"polarized"|"moonlit"|"noir"|"ambient"|"vivid"|"film"|"cool"`)
+    /// and pushable 3D flying elements (`"auto"|"jet"|"birds"|"meteors"|"balloons"|"off"` + trigger sequence).
+    pub filter: Option<String>,
+    pub flyby: Option<String>,
+    pub flyby_seq: Option<f64>,
+    /// Custom live colour-grade knobs (0 ms GPU update).
+    pub exposure: Option<f64>,
+    pub contrast: Option<f64>,
+    pub saturation: Option<f64>,
+    pub warmth: Option<f64>,
+    pub clarity: Option<f64>,
+    pub vignette: Option<f64>,
+    /// Altitude-aware cloud sea below aircraft ("auto"|"on"|"off"), activation altitude AGL (m), and live cloud density.
+    pub under_clouds: Option<String>,
+    pub cloud_floor: Option<f64>,
+    pub cloud_density: Option<f64>,
+    /// Auto-randomise experience interval in minutes (0 or None = disabled).
+    pub auto_random_min: Option<f64>,
 }
 
 /// A number in [min, max], None for null or missing, Err for anything else (parseGain).
@@ -129,6 +147,8 @@ pub fn parse(body: &str) -> Option<Wall> {
     let f = |k: &str| o.get(k);
     let gains = obj(f("gains")).ok()?;
     let g = |k: &str| gains.and_then(|m| m.get(k));
+    let look = obj(f("look")).ok()?;
+    let lk = |k: &str| look.and_then(|m| m.get(k));
     let media = obj(f("media")).ok()?;
     let audio = match media.and_then(|m| m.get("audio")) {
         None | Some(Value::Null) => vec![],
@@ -162,6 +182,22 @@ pub fn parse(body: &str) -> Option<Wall> {
         dir: name(f("dir"), |s| matches!(s, "left" | "right")).ok()?,
         wing: boolean(f("wing")).ok()?,
         ride: boolean(f("ride")).ok()?,
+        filter: name(lk("filter").or_else(|| f("filter")), |s| {
+            matches!(s, "natural" | "cinema" | "vintage" | "polarized" | "moonlit" | "noir" | "ambient" | "vivid" | "film" | "cool")
+        })
+        .ok()?,
+        flyby: name(f("flyby"), |s| matches!(s, "auto" | "jet" | "birds" | "meteors" | "balloons" | "off")).ok()?,
+        flyby_seq: num(f("flybySeq"), 0.0, 1_000_000.0).ok()?,
+        exposure: num(lk("exposure"), 0.45, 1.80).ok()?,
+        contrast: num(lk("contrast"), 0.0, 2.0).ok()?,
+        saturation: num(lk("saturation"), 0.0, 2.0).ok()?,
+        warmth: num(lk("warmth"), -1.0, 1.0).ok()?,
+        clarity: num(lk("clarity"), 0.35, 2.0).ok()?,
+        vignette: num(lk("vignette"), 0.0, 1.5).ok()?,
+        under_clouds: name(lk("underClouds").or_else(|| f("underClouds")), |s| matches!(s, "auto" | "on" | "off")).ok()?,
+        cloud_floor: num(lk("cloudFloor").or_else(|| f("cloudFloor")), 1_800.0, 8_500.0).ok()?,
+        cloud_density: num(lk("cloudDensity").or_else(|| f("cloudDensity")), 0.0, 1.8).ok()?,
+        auto_random_min: num(f("autoRandomMin"), 0.0, 120.0).ok()?,
     })
 }
 

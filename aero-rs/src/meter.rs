@@ -268,6 +268,36 @@ fn fmt(x: Option<f64>) -> String {
     x.map_or("n/a".into(), |v| format!("{v:.1}"))
 }
 
+/// Cap steady-state summary buffers in 24/7 interactive/kiosk mode so `Meter` stays O(1) RAM
+/// forever (no multi-GB heap growth over weeks on a Pi 5). Bounded `--seconds`/`--csv` runs keep
+/// all samples for exact benchmark percentiles.
+const MAX_KIOSK_SAMPLES: usize = 3_600;
+
+struct RunningStat {
+    sum: f64,
+    max: f64,
+    count: u64,
+}
+
+impl RunningStat {
+    fn new() -> Self {
+        Self { sum: 0.0, max: f64::NEG_INFINITY, count: 0 }
+    }
+    fn push(&mut self, v: f64) {
+        self.sum += v;
+        if v > self.max {
+            self.max = v;
+        }
+        self.count += 1;
+    }
+    fn mean(&self) -> Option<f64> {
+        (self.count > 0).then(|| self.sum / self.count as f64)
+    }
+    fn max(&self) -> Option<f64> {
+        (self.count > 0).then_some(self.max)
+    }
+}
+
 pub struct Meter {
     /// What rendered: adapter, backend, surface size, present mode. Printed with the summary.
     pub label: String,
@@ -276,10 +306,12 @@ pub struct Meter {
     cpu: Vec<f64>,
     all_periods: Vec<f64>,
     all_cpu: Vec<f64>,
-    temps: Vec<f64>,
-    loads: Vec<f64>,
-    fans: Vec<f64>,
-    powers: Vec<f64>,
+    ring_idx: usize,
+    keep_all: bool,
+    temps: RunningStat,
+    loads: RunningStat,
+    fans: RunningStat,
+    powers: RunningStat,
     report_at: Instant,
     jiffies: Option<(u64, u64)>,
     start: Instant,
@@ -288,6 +320,10 @@ pub struct Meter {
 
 impl Meter {
     pub fn new(csv: Option<&str>) -> Meter {
+        Self::new_with_mode(csv, csv.is_some())
+    }
+
+    pub fn new_with_mode(csv: Option<&str>, keep_all: bool) -> Meter {
         let mut csv = csv.map(|p| File::create(p).expect("csv"));
         if let Some(f) = csv.as_mut() {
             writeln!(f, "t_s,fps,p95_ms,cpu_ms,temp_c,cpu_pct,fan_rpm,power_w").ok();
@@ -300,10 +336,12 @@ impl Meter {
             cpu: vec![],
             all_periods: vec![],
             all_cpu: vec![],
-            temps: vec![],
-            loads: vec![],
-            fans: vec![],
-            powers: vec![],
+            ring_idx: 0,
+            keep_all,
+            temps: RunningStat::new(),
+            loads: RunningStat::new(),
+            fans: RunningStat::new(),
+            powers: RunningStat::new(),
             report_at: Instant::now() + Duration::from_secs(1),
             jiffies: cpu_jiffies(),
             start: Instant::now(),
@@ -318,17 +356,35 @@ impl Meter {
     pub fn frame(&mut self, cpu_ms: f64) {
         let now = Instant::now();
         let warm = self.warm();
-        if let Some(l) = self.last {
-            let p = (now - l).as_secs_f64() * 1000.0;
+        let period = self.last.map(|l| (now - l).as_secs_f64() * 1000.0);
+        if let Some(p) = period {
             self.periods.push(p);
-            if warm {
-                self.all_periods.push(p);
-            }
         }
         self.last = Some(now);
         self.cpu.push(cpu_ms);
         if warm {
-            self.all_cpu.push(cpu_ms);
+            if self.keep_all {
+                if let Some(p) = period {
+                    self.all_periods.push(p);
+                }
+                self.all_cpu.push(cpu_ms);
+            } else {
+                if let Some(p) = period {
+                    if self.all_periods.len() < MAX_KIOSK_SAMPLES {
+                        self.all_periods.push(p);
+                    } else {
+                        let idx = self.ring_idx % MAX_KIOSK_SAMPLES;
+                        self.all_periods[idx] = p;
+                    }
+                }
+                if self.all_cpu.len() < MAX_KIOSK_SAMPLES {
+                    self.all_cpu.push(cpu_ms);
+                } else {
+                    let idx = self.ring_idx % MAX_KIOSK_SAMPLES;
+                    self.all_cpu[idx] = cpu_ms;
+                }
+                self.ring_idx = self.ring_idx.wrapping_add(1);
+            }
         }
         if now >= self.report_at {
             self.report();
@@ -349,9 +405,10 @@ impl Meter {
         };
         self.jiffies = now;
         if self.warm() {
-            for (v, x) in [(&mut self.temps, temp), (&mut self.loads, load), (&mut self.fans, fan), (&mut self.powers, power)] {
-                v.extend(x);
-            }
+            if let Some(x) = temp { self.temps.push(x); }
+            if let Some(x) = load { self.loads.push(x); }
+            if let Some(x) = fan { self.fans.push(x); }
+            if let Some(x) = power { self.powers.push(x); }
         }
         let t = self.start.elapsed().as_secs_f64();
         let line = [Some(t), fps, p95, cpu, temp, load, fan, power].map(fmt);
@@ -371,7 +428,7 @@ impl Meter {
         let fps_mean = mean(&self.all_periods).map(|p| 1000.0 / p);
         let p95 = (!self.all_periods.is_empty()).then(|| pct(&mut self.all_periods, 0.95));
         let cpu = (!self.all_cpu.is_empty()).then(|| pct(&mut self.all_cpu, 0.5));
-        let tmax = self.temps.iter().copied().reduce(f64::max);
+        let tmax = self.temps.max();
         println!(
             "SUMMARY {:.0}s after_warmup={:.0}s fps={} fps_mean={} p95_ms={} cpu_ms={} temp_avg_c={} temp_max_c={} cpu_avg_pct={} fan_avg_rpm={} power_avg_w={} throttled={} {}",
             self.start.elapsed().as_secs_f64(),
@@ -380,11 +437,11 @@ impl Meter {
             fmt(fps_mean),
             fmt(p95),
             fmt(cpu),
-            fmt(mean(&self.temps)),
+            fmt(self.temps.mean()),
             fmt(tmax),
-            fmt(mean(&self.loads)),
-            fmt(mean(&self.fans)),
-            fmt(mean(&self.powers)),
+            fmt(self.loads.mean()),
+            fmt(self.fans.mean()),
+            fmt(self.powers.mean()),
             throttled(),
             self.label
         );

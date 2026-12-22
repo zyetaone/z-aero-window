@@ -21,8 +21,107 @@
 
 use std::io::{Read, Write};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
+
+/// Lock-free child PID table so POSIX signal handlers (`SIGINT`, `SIGTERM`, `SIGHUP`)
+/// and clean shutdowns can terminate every spawned `ffplay`/`mpv`/`ffmpeg` subprocess
+/// immediately without heap allocation or deadlocks.
+const MAX_TRACKED_PIDS: usize = 16;
+static TRACKED_PIDS: [AtomicU32; MAX_TRACKED_PIDS] = [const { AtomicU32::new(0) }; MAX_TRACKED_PIDS];
+
+fn register_child_pid(pid: u32) {
+    if pid == 0 {
+        return;
+    }
+    for slot in &TRACKED_PIDS {
+        if slot.compare_exchange(0, pid, Ordering::SeqCst, Ordering::Relaxed).is_ok() {
+            return;
+        }
+    }
+}
+
+fn unregister_child_pid(pid: u32) {
+    if pid == 0 {
+        return;
+    }
+    for slot in &TRACKED_PIDS {
+        let _ = slot.compare_exchange(pid, 0, Ordering::SeqCst, Ordering::Relaxed);
+    }
+}
+
+/// Immediately terminate all tracked audio/video subprocesses (safe to call on shutdown or panic).
+pub fn kill_all_children() {
+    #[cfg(unix)]
+    {
+        unsafe extern "C" {
+            fn kill(pid: i32, sig: i32) -> i32;
+        }
+        const SIGKILL: i32 = 9;
+        for slot in &TRACKED_PIDS {
+            let pid = slot.swap(0, Ordering::SeqCst);
+            if pid > 1 {
+                unsafe {
+                    kill(pid as i32, SIGKILL);
+                }
+            }
+        }
+    }
+}
+
+/// Install POSIX `SIGINT`/`SIGTERM`/`SIGHUP` handlers so closing the terminal or sending
+/// Ctrl+C never leaves an orphaned `ffplay`/`mpv`/`ffmpeg` process playing in the background.
+pub fn install_signal_handlers() {
+    #[cfg(unix)]
+    {
+        unsafe extern "C" {
+            fn signal(sig: i32, handler: extern "C" fn(i32)) -> usize;
+            fn _exit(code: i32) -> !;
+        }
+        extern "C" fn on_terminate(sig: i32) {
+            kill_all_children();
+            unsafe { _exit(128 + sig) };
+        }
+        const SIGHUP: i32 = 1;
+        const SIGINT: i32 = 2;
+        const SIGTERM: i32 = 15;
+        unsafe {
+            signal(SIGHUP, on_terminate);
+            signal(SIGINT, on_terminate);
+            signal(SIGTERM, on_terminate);
+        }
+    }
+}
+
+/// Clean up stale fallback `aero-rs-drone-<pid>.wav` files left behind by crashed older runs.
+pub fn cleanup_stale_drone_wavs() {
+    let tmp = std::env::temp_dir();
+    let my_pid = std::process::id();
+    let Ok(rd) = std::fs::read_dir(&tmp) else { return };
+    for entry in rd.flatten() {
+        let name = entry.file_name();
+        let Some(s) = name.to_str() else { continue };
+        let Some(pid_str) = s.strip_prefix("aero-rs-drone-").and_then(|r| r.strip_suffix(".wav")) else {
+            continue;
+        };
+        let Ok(pid) = pid_str.parse::<u32>() else { continue };
+        if pid == my_pid {
+            continue;
+        }
+        #[cfg(unix)]
+        let alive = {
+            unsafe extern "C" {
+                fn kill(pid: i32, sig: i32) -> i32;
+            }
+            unsafe { kill(pid as i32, 0) == 0 }
+        };
+        #[cfg(not(unix))]
+        let alive = false;
+        if !alive {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
 
 const RATE: u32 = 22_050;
 const LOOP_SEC: u32 = 20;
@@ -253,24 +352,24 @@ impl CabinSynth {
             let air_l = band_wl * air_gain * (1.0 - pan);
             let air_r = band_wr * air_gain * (1.0 + pan);
 
-            // 4. Weather: gusting rain wash + stochastic raindrop pings on the acrylic glass
+            // 4. Weather: subtle muffled rain wash + gentle occasional droplet ticks on double-pane cabin acrylic
             let (mut rain_out_l, mut rain_out_r) = (0.0f32, 0.0f32);
             if self.s_rain > 0.003 {
-                let rain_gust = 0.58 + 0.42 * ((self.t * 0.41).sin() * 0.6 + (self.t * 0.93).cos() * 0.4) as f32;
-                let (_, rl, _) = self.rain_l.step(wl, 0.48, 1.15); // ~1.9 kHz rain hiss
-                let (_, rr, _) = self.rain_r.step(wr, 0.50, 1.15);
-                let rg = self.s_rain * rain_gust * 0.16 * window_open;
-                // Occasional individual droplet ticks against the window
-                if self.drop_l.0 < 0.001 && Self::white(&mut self.rng_l) > 1.0 - self.s_rain * 0.0035 {
-                    self.drop_l = (0.11 * self.s_rain, 0.72 + 0.35 * (Self::white(&mut self.rng_l) * 0.5 + 0.5), 0.0);
+                let rain_gust = 0.58 + 0.42 * ((self.t * 0.37).sin() * 0.6 + (self.t * 0.81).cos() * 0.4) as f32;
+                let (_, rl, _) = self.rain_l.step(wl, 0.34, 1.25); // ~1.35 kHz warm muffled fuselage wash
+                let (_, rr, _) = self.rain_r.step(wr, 0.36, 1.25);
+                let rg = self.s_rain * rain_gust * 0.065 * window_open;
+                // Gentle, sparse individual droplet ticks against the outer pane
+                if self.drop_l.0 < 0.001 && Self::white(&mut self.rng_l) > 1.0 - self.s_rain * 0.0012 {
+                    self.drop_l = (0.045 * self.s_rain, 0.62 + 0.28 * (Self::white(&mut self.rng_l) * 0.5 + 0.5), 0.0);
                 }
-                if self.drop_r.0 < 0.001 && Self::white(&mut self.rng_r) > 1.0 - self.s_rain * 0.0035 {
-                    self.drop_r = (0.11 * self.s_rain, 0.74 + 0.35 * (Self::white(&mut self.rng_r) * 0.5 + 0.5), 0.0);
+                if self.drop_r.0 < 0.001 && Self::white(&mut self.rng_r) > 1.0 - self.s_rain * 0.0012 {
+                    self.drop_r = (0.045 * self.s_rain, 0.64 + 0.28 * (Self::white(&mut self.rng_r) * 0.5 + 0.5), 0.0);
                 }
                 self.drop_l.2 += self.drop_l.1;
                 self.drop_r.2 += self.drop_r.1;
-                self.drop_l.0 *= 0.986;
-                self.drop_r.0 *= 0.986;
+                self.drop_l.0 *= 0.984;
+                self.drop_r.0 *= 0.984;
                 let tick_l = self.drop_l.0 * self.drop_l.2.sin() * window_open;
                 let tick_r = self.drop_r.0 * self.drop_r.2.sin() * window_open;
                 rain_out_l = rl * rg + tick_l;
@@ -423,10 +522,14 @@ pub struct Sound {
 
 impl Drop for Sound {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
-        if let Some(mut c) = self.child.lock().unwrap().take() {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Ok(mut guard) = self.child.lock()
+            && let Some(mut c) = guard.take()
+        {
+            let pid = c.id();
             let _ = c.kill();
             let _ = c.wait();
+            unregister_child_pid(pid);
         }
         if let Some(path) = self.temp_wav.take() {
             let _ = std::fs::remove_file(path);
@@ -440,6 +543,7 @@ fn spawn_raw_pcm_sink() -> Option<Child> {
         c.args([
             "--no-video",
             "--really-quiet",
+            "--keep-open=no",
             "--audio-buffer=0.06",
             "--demuxer=rawaudio",
             &format!("--demuxer-rawaudio-rate={SYNTH_RATE}"),
@@ -451,6 +555,7 @@ fn spawn_raw_pcm_sink() -> Option<Child> {
         .stdout(Stdio::null())
         .stderr(Stdio::null());
         if let Ok(child) = c.spawn() {
+            register_child_pid(child.id());
             return Some(child);
         }
     }
@@ -460,6 +565,7 @@ fn spawn_raw_pcm_sink() -> Option<Child> {
             "-nodisp",
             "-loglevel",
             "quiet",
+            "-autoexit",
             "-fflags",
             "nobuffer",
             "-flags",
@@ -477,6 +583,7 @@ fn spawn_raw_pcm_sink() -> Option<Child> {
         .stdout(Stdio::null())
         .stderr(Stdio::null());
         if let Ok(child) = c.spawn() {
+            register_child_pid(child.id());
             return Some(child);
         }
     }
@@ -487,6 +594,7 @@ fn spawn_raw_pcm_sink() -> Option<Child> {
             .stdout(Stdio::null())
             .stderr(Stdio::null());
         if let Ok(child) = c.spawn() {
+            register_child_pid(child.id());
             return Some(child);
         }
     }
@@ -580,20 +688,46 @@ pub fn start_music(origin: Option<&str>, tracks: &[String], volume: f64) -> Opti
     let (stop, child) = (sound.stop.clone(), sound.child.clone());
     std::thread::spawn(move || {
         for src in sources.iter().cycle() {
-            if stop.load(Ordering::Relaxed) {
+            if stop.load(Ordering::SeqCst) {
                 return;
             }
             let playable = if matches!(player, Player::Ffplay) { resolve_web_stream(src, true) } else { src.clone() };
-            let Ok(c) = player.command(&playable, volume, forever).spawn() else { return };
-            *child.lock().unwrap() = Some(c);
+            if stop.load(Ordering::SeqCst) {
+                return;
+            }
+            let Ok(mut c) = player.command(&playable, volume, forever).spawn() else { return };
+            let pid = c.id();
+            register_child_pid(pid);
+            {
+                let mut guard = child.lock().unwrap();
+                if stop.load(Ordering::SeqCst) {
+                    let _ = c.kill();
+                    let _ = c.wait();
+                    unregister_child_pid(pid);
+                    return;
+                }
+                *guard = Some(c);
+            }
             loop {
-                std::thread::sleep(std::time::Duration::from_millis(250));
-                match child.lock().unwrap().as_mut().map(|c| c.try_wait()) {
-                    Some(Ok(None)) => {}
-                    _ => break,
+                std::thread::sleep(std::time::Duration::from_millis(200));
+                if stop.load(Ordering::SeqCst) {
+                    if let Some(mut c) = child.lock().unwrap().take() {
+                        let p = c.id();
+                        let _ = c.kill();
+                        let _ = c.wait();
+                        unregister_child_pid(p);
+                    }
+                    return;
+                }
+                let done = !matches!(child.lock().unwrap().as_mut().map(|c| c.try_wait()), Some(Ok(None)));
+                if done {
+                    if let Some(c) = child.lock().unwrap().take() {
+                        unregister_child_pid(c.id());
+                    }
+                    break;
                 }
             }
-            if !matches!(player, Player::Afplay) {
+            if !matches!(player, Player::Afplay) && !stop.load(Ordering::SeqCst) {
                 std::thread::sleep(std::time::Duration::from_millis(500));
             }
         }
@@ -614,10 +748,14 @@ pub struct VideoStream {
 
 impl Drop for VideoStream {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
-        if let Some(mut c) = self.decoder.lock().unwrap().take() {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Ok(mut guard) = self.decoder.lock()
+            && let Some(mut c) = guard.take()
+        {
+            let pid = c.id();
             let _ = c.kill();
             let _ = c.wait();
+            unregister_child_pid(pid);
         }
     }
 }
@@ -670,32 +808,56 @@ impl VideoStream {
                     std::thread::sleep(std::time::Duration::from_secs(1));
                     continue;
                 };
+                let pid = child.id();
+                register_child_pid(pid);
                 let Some(mut stdout) = child.stdout.take() else {
                     let _ = child.kill();
                     let _ = child.wait();
+                    unregister_child_pid(pid);
                     return;
                 };
-                *bg_dec.lock().unwrap() = Some(child);
+                {
+                    let mut guard = bg_dec.lock().unwrap();
+                    if bg_stop.load(Ordering::SeqCst) {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        unregister_child_pid(pid);
+                        return;
+                    }
+                    *guard = Some(child);
+                }
 
+                // Recycle two 8.3 MB frame buffers instead of heap-allocating 250 MB/s.
+                let mut spare: Option<Arc<Vec<u8>>> = Some(Arc::new(vec![0u8; VIDEO_FRAME_BYTES]));
                 loop {
-                    if bg_stop.load(Ordering::Relaxed) {
+                    if bg_stop.load(Ordering::SeqCst) {
                         break;
                     }
-                    let mut frame = vec![0u8; VIDEO_FRAME_BYTES];
-                    if stdout.read_exact(&mut frame).is_err() {
+                    let mut frame_arc = spare
+                        .take()
+                        .filter(|a| Arc::strong_count(a) == 1)
+                        .unwrap_or_else(|| Arc::new(vec![0u8; VIDEO_FRAME_BYTES]));
+                    let buf = Arc::make_mut(&mut frame_arc);
+                    if stdout.read_exact(buf).is_err() {
                         break;
                     }
                     seq = seq.wrapping_add(1);
-                    let shared = Arc::new(frame);
                     if let Ok(mut slot) = bg_latest.lock() {
-                        *slot = Some((seq, shared));
+                        let old = slot.replace((seq, frame_arc));
+                        if let Some((_, prev)) = old
+                            && Arc::strong_count(&prev) == 1
+                        {
+                            spare = Some(prev);
+                        }
                     }
                 }
                 if let Some(mut c) = bg_dec.lock().unwrap().take() {
+                    let p = c.id();
                     let _ = c.kill();
                     let _ = c.wait();
+                    unregister_child_pid(p);
                 }
-                if !bg_stop.load(Ordering::Relaxed) {
+                if !bg_stop.load(Ordering::SeqCst) {
                     std::thread::sleep(std::time::Duration::from_millis(500));
                 }
             }

@@ -18,6 +18,7 @@
 mod audio;
 mod ephemeris;
 mod flight;
+mod flyby;
 mod haze;
 mod lamps;
 mod meter;
@@ -120,10 +121,160 @@ struct Args {
     pin: Option<String>,
     /// Fullscreen video clip media id pushed by the wall (played via mpv).
     video: Option<String>,
+    /// Photographic colour filter preset & custom look controls (live 0 ms GPU update).
+    filter: String,
+    exposure: f64,
+    contrast: f64,
+    saturation: f64,
+    warmth: f64,
+    clarity: f64,
+    vignette: f64,
+    /// Altitude-aware cloud sea below aircraft ("auto"|"on"|"off"), activation threshold (m AGL), & live density.
+    under_clouds: String,
+    cloud_floor: f64,
+    cloud_density: f64,
+    /// Optional periodic auto-randomisation interval (minutes, 0 = off).
+    auto_random_min: f64,
+    /// Pushable 3D flying elements (`"auto"|"jet"|"birds"|"meteors"|"balloons"|"off"`) & immediate boost sequence.
+    flyby: String,
+    flyby_seq: u32,
 }
 
 const DEFAULT_SPEED: f64 = 1.15;
 const DEFAULT_PIN: &str = "1234";
+const DEFAULT_CLOUD_FLOOR_M: f64 = 3_800.0;
+const SPLASH_PNG: &[u8] = include_bytes!("../../deploy/pi/branding/aero-splash.png");
+const BOOT_MIN_SPLASH_SEC: f64 = 1.15;
+const BOOT_DISSOLVE_SEC: f32 = 1.10;
+
+/// Fisher-Yates shuffled destination deck so consecutive flights always visit randomized cities
+/// without back-to-back repeats, and let `App` pre-warm the next city in background RAM!
+struct ShuffledDeck {
+    queue: Vec<&'static str>,
+}
+
+impl ShuffledDeck {
+    fn new(seed: u64, current_place: &str) -> Self {
+        let mut d = Self { queue: Vec::with_capacity(flight::PLACE_IDS.len()) };
+        d.refill(seed, current_place);
+        d
+    }
+
+    fn refill(&mut self, seed: u64, current_place: &str) {
+        self.queue.clear();
+        self.queue.extend_from_slice(&flight::PLACE_IDS);
+        let mut rng = flight::Rng::new((seed & 0x7fff_ffff) as f64 + 313.0);
+        for i in (1..self.queue.len()).rev() {
+            let j = (rng.next() * (i + 1) as f64).floor() as usize % (i + 1);
+            self.queue.swap(i, j);
+        }
+        // `queue.pop()` draws from the back: ensure the first popped card never repeats `current_place`.
+        if self.queue.last().copied() == Some(current_place) && self.queue.len() > 1 {
+            let last = self.queue.len() - 1;
+            self.queue.swap(0, last);
+        }
+    }
+
+    fn peek_next(&mut self, current_place: &str, salt: &mut u64) -> &'static str {
+        if self.queue.is_empty() {
+            *salt = salt.wrapping_add(1);
+            self.refill(entropy_seed(*salt), current_place);
+        }
+        if self.queue.last().copied() == Some(current_place) {
+            if self.queue.len() > 1 {
+                let last = self.queue.len() - 1;
+                self.queue.swap(0, last);
+            } else {
+                self.queue.pop();
+                *salt = salt.wrapping_add(1);
+                self.refill(entropy_seed(*salt), current_place);
+            }
+        }
+        self.queue.last().copied().unwrap_or("dubai")
+    }
+
+    fn pop_next(&mut self, current_place: &str, salt: &mut u64) -> &'static str {
+        let _ = self.peek_next(current_place, salt);
+        self.queue.pop().unwrap_or("dubai")
+    }
+}
+
+fn filter_id(name: &str) -> f32 {
+    match name {
+        "polarized" => 1.0,
+        "cinema" => 2.0,
+        "vivid" => 3.0,
+        "film" | "vintage" => 4.0,
+        "cool" | "moonlit" => 5.0,
+        "noir" => 6.0,
+        "ambient" => 7.0,
+        _ => 0.0,
+    }
+}
+
+/// Generate a coherent randomised flight experience (place, weather, solar clock, altitude, filter & seat)
+/// from an entropy seed so every press of `X` / `"Randomise Experience"` feels fresh and scenic.
+struct RandomExperience {
+    place: String,
+    weather: String,
+    clock: f64,
+    alt: f64,
+    filter: String,
+    under_clouds: String,
+}
+
+fn pick_random_experience(seed_u64: u64, avoid_place: Option<&str>) -> RandomExperience {
+    let mut rng = flight::Rng::new((seed_u64 & 0x7fff_ffff) as f64 + 137.0);
+    // Pick a fresh destination (avoid repeating the current city when possible).
+    let mut place = flight::PLACE_IDS[(rng.next() * flight::PLACE_IDS.len() as f64).floor() as usize % flight::PLACE_IDS.len()];
+    if let Some(prev) = avoid_place
+        && place == prev
+    {
+        let idx = flight::PLACE_IDS.iter().position(|&p| p == prev).unwrap_or(0);
+        let step = 1 + (rng.next() * (flight::PLACE_IDS.len() - 1) as f64).floor() as usize;
+        place = flight::PLACE_IDS[(idx + step) % flight::PLACE_IDS.len()];
+    }
+    // Coherent scenic weather mix (weighted toward rich clouds/clear/golden skies, occasional storm).
+    const WEATHERS: [&str; 8] = ["fair", "scattered", "clear", "towering", "cirrus", "hazy", "overcast", "storm"];
+    let weather = WEATHERS[(rng.next() * WEATHERS.len() as f64).floor() as usize % WEATHERS.len()];
+    // Curated scenic solar hour buckets: Dawn, Crisp Morning, Natural Afternoon, Golden Hour, Twilight, Starry Night.
+    const HOUR_BUCKETS: [(f64, f64); 6] = [
+        (6.1, 7.2),   // Dawn
+        (8.5, 11.2),  // Crisp morning
+        (13.5, 16.4), // Natural afternoon
+        (16.9, 18.1), // Golden hour
+        (18.6, 19.6), // Blue-hour twilight
+        (21.2, 23.6), // Starry night & city lights
+    ];
+    let (h0, h1) = HOUR_BUCKETS[(rng.next() * HOUR_BUCKETS.len() as f64).floor() as usize % HOUR_BUCKETS.len()];
+    let clock = ((h0 + rng.next() * (h1 - h0)) * 20.0).round() / 20.0;
+    // Alternate between low scenic city flybys (~2.1-3.1 km) and high above-cloud-deck flights (~4.6-7.6 km).
+    let high_above_clouds = rng.next() < 0.48 || place == "himalayas";
+    let alt = if place == "himalayas" {
+        5_200.0 + (rng.next() * 2_400.0 / 100.0).round() * 100.0
+    } else if high_above_clouds {
+        4_500.0 + (rng.next() * 3_100.0 / 100.0).round() * 100.0
+    } else {
+        2_050.0 + (rng.next() * 1_050.0 / 100.0).round() * 100.0
+    };
+    const FILTERS: [&str; 6] = ["natural", "polarized", "cinema", "vivid", "film", "cool"];
+    let filter = FILTERS[(rng.next() * FILTERS.len() as f64).floor() as usize % FILTERS.len()];
+    RandomExperience {
+        place: place.to_string(),
+        weather: weather.to_string(),
+        clock,
+        alt,
+        filter: filter.to_string(),
+        under_clouds: "auto".to_string(),
+    }
+}
+
+fn entropy_seed(salt: u64) -> u64 {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0u64, |d| d.as_nanos() as u64);
+    nanos ^ (std::process::id() as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ salt.wrapping_mul(0xBF58_476D_1CE4_E5B9)
+}
 
 /// Minimum safe flight clearance (AGL m) per destination so urban & coastal imagery always frames crisply.
 fn city_min_agl(place: &str) -> f64 {
@@ -164,14 +315,28 @@ fn args() -> Args {
     let standalone_live = !on_wall_mode && get("--clock").is_none() && get("--shot").is_none() && num("--seconds").is_none();
     let triptych = v.iter().any(|a| a == "--triptych");
     let yaw_deg = num("--yaw").unwrap_or(if triptych { 20.0 } else { 22.0 });
-    let has_cli_override = ["--place", "--clock", "--weather", "--alt", "--speed", "--dir", "--projection", "--video"]
+    let has_cli_override = ["--place", "--clock", "--weather", "--alt", "--speed", "--dir", "--projection", "--video", "--random", "--filter", "--flyby"]
         .iter()
         .any(|flag| v.iter().any(|arg| arg == flag));
+    let random_boot = v.iter().any(|a| a == "--random");
+    let rand_exp = random_boot.then(|| pick_random_experience(entropy_seed(1), None));
+    let filter = get("--filter")
+        .filter(|s| matches!(s.as_str(), "natural" | "polarized" | "cinema" | "vivid" | "film" | "vintage" | "cool" | "moonlit" | "noir" | "ambient"))
+        .or_else(|| rand_exp.as_ref().map(|r| r.filter.clone()))
+        .unwrap_or_else(|| "natural".into());
+    let flyby = get("--flyby")
+        .filter(|s| matches!(s.as_str(), "auto" | "jet" | "birds" | "meteors" | "balloons" | "off"))
+        .unwrap_or_else(|| "auto".into());
+    let flyby_seq = u32::from(v.iter().any(|a| a == "--flyby-now"));
     Args {
-        place: get("--place").unwrap_or_else(|| "hyderabad".into()),
-        clock: num("--clock").unwrap_or(12.0),
+        place: get("--place")
+            .or_else(|| rand_exp.as_ref().map(|r| r.place.clone()))
+            .unwrap_or_else(|| "hyderabad".into()),
+        clock: num("--clock")
+            .or_else(|| rand_exp.as_ref().map(|r| r.clock))
+            .unwrap_or(12.0),
         // aero-3's ?alt=: cruise in m over the place's ground. Pin it on both halves of an A/B.
-        alt: num("--alt"),
+        alt: num("--alt").or_else(|| rand_exp.as_ref().map(|r| r.alt)),
         // A slot start for pinned shots/benches; real wall clock for live interactive flights.
         sec: num("--sec").unwrap_or_else(|| if standalone_live { unix_now() } else { 2_983_333.0 * flight::DWELL_SEC }),
         vsync: !v.iter().any(|a| a == "--novsync"),
@@ -181,7 +346,7 @@ fn args() -> Args {
         csv: get("--csv"),
         shot: get("--shot"),
         watch: num("--watch"),
-        weather: get("--weather"),
+        weather: get("--weather").or_else(|| rand_exp.as_ref().map(|r| r.weather.clone())),
         clouds: num("--clouds").unwrap_or(1.0),
         buildings: num("--buildings") != Some(0.0),
         // plan.ts ROLE_YAW: the outer two panes look ±yaw_deg off the centre.
@@ -213,9 +378,9 @@ fn args() -> Args {
         volume: 0.6,
         ambience: None,
         seat: get("--seat").filter(|s| ["behind", "over", "ahead"].contains(&s.as_str())),
-        follow_place: on_wall_mode && get("--place").is_none(),
-        live_clock: num("--clock").is_none() && (on_wall_mode || get("--clock").as_deref() == Some("live") || standalone_live),
-        live: get("--clock").as_deref() == Some("live") || standalone_live,
+        follow_place: on_wall_mode && get("--place").is_none() && !random_boot,
+        live_clock: num("--clock").is_none() && !random_boot && (on_wall_mode || get("--clock").as_deref() == Some("live") || standalone_live),
+        live: !random_boot && (get("--clock").as_deref() == Some("live") || standalone_live),
         // --status, else the wall's own server when that is this machine.
         status: get("--status").or_else(|| wall_arg.clone().filter(|w| w.contains("//localhost") || w.contains("//127.0.0.1"))),
         beacon: v.iter().any(|a| a == "--beacon")
@@ -233,6 +398,19 @@ fn args() -> Args {
             (!raw.is_empty() && !raw.eq_ignore_ascii_case("off") && !raw.eq_ignore_ascii_case("none")).then_some(raw)
         },
         video: get("--video"),
+        filter,
+        exposure: 1.0,
+        contrast: 1.0,
+        saturation: 1.0,
+        warmth: 0.0,
+        clarity: 1.0,
+        vignette: 1.0,
+        under_clouds: rand_exp.as_ref().map_or_else(|| "auto".into(), |r| r.under_clouds.clone()),
+        cloud_floor: num("--cloud-floor").unwrap_or(DEFAULT_CLOUD_FLOOR_M).clamp(1_800.0, 8_500.0),
+        cloud_density: 1.0,
+        auto_random_min: num("--auto-random").unwrap_or(0.0).clamp(0.0, 120.0),
+        flyby,
+        flyby_seq,
     }
 }
 
@@ -270,6 +448,21 @@ impl Args {
                 "volume": Some(self.volume),
                 "ambience": self.ambience,
             },
+            "look": {
+                "filter": Some(self.filter.as_str()),
+                "exposure": Some(self.exposure),
+                "contrast": Some(self.contrast),
+                "saturation": Some(self.saturation),
+                "warmth": Some(self.warmth),
+                "clarity": Some(self.clarity),
+                "vignette": Some(self.vignette),
+                "underClouds": Some(self.under_clouds.as_str()),
+                "cloudFloor": Some(self.cloud_floor),
+                "cloudDensity": Some(self.cloud_density),
+            },
+            "autoRandomMin": if self.auto_random_min > 0.0 { Some(self.auto_random_min) } else { None },
+            "flyby": Some(self.flyby.as_str()),
+            "flybySeq": if self.flyby_seq > 0 { Some(self.flyby_seq as f64) } else { None },
             "media": {
                 "audio": self.tracks,
                 "video": self.video,
@@ -319,6 +512,19 @@ impl Args {
             ambience: if pushed { w.ambience } else { w.ambience.or(self.ambience) },
             scale: w.scale.unwrap_or(if pushed { 1.0 } else { self.scale }).clamp(1.0, 3.0),
             video: w.video.clone(),
+            filter: w.filter.clone().unwrap_or_else(|| if pushed { "natural".into() } else { self.filter.clone() }),
+            exposure: w.exposure.unwrap_or(if pushed { 1.0 } else { self.exposure }).clamp(0.45, 1.80),
+            contrast: w.contrast.unwrap_or(if pushed { 1.0 } else { self.contrast }).clamp(0.0, 2.0),
+            saturation: w.saturation.unwrap_or(if pushed { 1.0 } else { self.saturation }).clamp(0.0, 2.0),
+            warmth: w.warmth.unwrap_or(if pushed { 0.0 } else { self.warmth }).clamp(-1.0, 1.0),
+            clarity: w.clarity.unwrap_or(if pushed { 1.0 } else { self.clarity }).clamp(0.35, 2.0),
+            vignette: w.vignette.unwrap_or(if pushed { 1.0 } else { self.vignette }).clamp(0.0, 1.5),
+            under_clouds: w.under_clouds.clone().unwrap_or_else(|| if pushed { "auto".into() } else { self.under_clouds.clone() }),
+            cloud_floor: w.cloud_floor.unwrap_or(if pushed { DEFAULT_CLOUD_FLOOR_M } else { self.cloud_floor }).clamp(1_800.0, 8_500.0),
+            cloud_density: w.cloud_density.unwrap_or(if pushed { 1.0 } else { self.cloud_density }).clamp(0.0, 1.8),
+            auto_random_min: w.auto_random_min.unwrap_or(if pushed { 0.0 } else { self.auto_random_min }).clamp(0.0, 120.0),
+            flyby: w.flyby.clone().unwrap_or_else(|| if pushed { "auto".into() } else { self.flyby.clone() }),
+            flyby_seq: w.flyby_seq.map_or(if pushed { 0 } else { self.flyby_seq }, |v| v.round().max(0.0) as u32),
             ..self.clone()
         }
     }
@@ -377,6 +583,12 @@ struct FrameUniform {
     close: [f32; 4],
     /// Packed 29×29 ISO QR code for `/admin` (`qr[7][1] == 1` when shown on glass).
     qr: [[u32; 4]; 8],
+    /// Colour grade knobs: [exposure, contrast, saturation, warmth].
+    grade: [f32; 4],
+    /// Filter & atmosphere knobs: [filter_id, clarity, vignette, under_deck_gain].
+    fx: [f32; 4],
+    /// [meteor_gain, continuous_sec, splash_alpha, reserved].
+    extra: [f32; 4],
 }
 
 /// The scene this run renders: the place, its ground, its flight, its sun.
@@ -433,6 +645,21 @@ struct Scene {
     lat_deg: f64,
     lon_deg: f64,
     day_ms: f64,
+    filter: String,
+    exposure: f64,
+    contrast: f64,
+    saturation: f64,
+    warmth: f64,
+    clarity: f64,
+    vignette: f64,
+    under_clouds: String,
+    cloud_floor: f64,
+    cloud_density: f64,
+    flyby: String,
+    flyby_seq: u32,
+    seen_flyby_seq: std::cell::Cell<u32>,
+    flyby_boost_at: std::cell::Cell<Option<f64>>,
+    flybys: Vec<flyby::Sprite3D>,
 }
 
 impl Scene {
@@ -587,6 +814,21 @@ impl Scene {
             lat_deg: lat,
             lon_deg: lon,
             day_ms: a.sec * 1000.0,
+            filter: a.filter.clone(),
+            exposure: a.exposure,
+            contrast: a.contrast,
+            saturation: a.saturation,
+            warmth: a.warmth,
+            clarity: a.clarity,
+            vignette: a.vignette,
+            under_clouds: a.under_clouds.clone(),
+            cloud_floor: a.cloud_floor,
+            cloud_density: a.cloud_density,
+            flyby: a.flyby.clone(),
+            flyby_seq: a.flyby_seq,
+            seen_flyby_seq: std::cell::Cell::new(0),
+            flyby_boost_at: std::cell::Cell::new(None),
+            flybys: Vec::with_capacity(flyby::MAX_FLYBY),
         }
     }
 
@@ -738,6 +980,24 @@ impl Scene {
         }
     }
 
+    /// Compute altitude-coupled visibility (0..1) for the cloud sea underneath the aircraft.
+    fn under_deck_gain(&self, eye_y: f64) -> f64 {
+        if self.aero3_look {
+            return 0.0;
+        }
+        match self.under_clouds.as_str() {
+            "off" => 0.0,
+            "on" => 1.0,
+            _ => {
+                // Smoothly bloom the under-plane cloud blanket as the aircraft climbs past `cloud_floor` AGL
+                // (default 3,800 m AGL: starts fading in at 3,200 m, lush full cloud sea by 4,700 m).
+                let agl = (eye_y - self.ground_m).max(0.0);
+                let floor = self.cloud_floor.clamp(1_800.0, 8_500.0);
+                flight::smoothstep(floor - 650.0, floor + 950.0, agl)
+            }
+        }
+    }
+
     /// This frame's cloud cards, lit as aero-3 lights them, back to front.
     fn cards(&mut self, sec: f64, eye: [f32; 4]) -> &[clouds::Card] {
         let fsec = self.flight_sec(sec);
@@ -745,13 +1005,15 @@ impl Scene {
         // ponytail: the ground shader's sun tint and a flat sky ambient stand in for the atmosphere's
         // transmitted sun and ambient, which aero-rs does not compute.
         let (_, to_moon, moon_gain, _) = self.moon();
-        let warm = (1.0 - sun.y.max(0.0)).powi(4);
+        let warm = (1.0 - sun.y.max(0.0)).powi(5);
         // weather.ts sun: under an overcast or a storm the deck is lit at about half, so it goes grey and heavy.
         let dim = self.weather.sun;
-        let sun_color = [1.0, 0.96 + (0.55 - 0.96) * warm, 0.9 + (0.3 - 0.9) * warm].map(|c| c * (1.0 - dark) * dim * dim);
+        let sun_color = [1.0, 0.96 + (0.58 - 0.96) * warm, 0.91 + (0.34 - 0.91) * warm].map(|c| c * (1.0 - dark) * dim * dim);
+        let eye_y = eye[1] as f64;
+        let under_gain = self.under_deck_gain(eye_y);
         let light = clouds::Light {
             sec: fsec,
-            eye: [eye[0] as f64, eye[1] as f64, eye[2] as f64],
+            eye: [eye[0] as f64, eye_y, eye[2] as f64],
             to_sun: sun.to_array(),
             dark,
             sun_color,
@@ -761,9 +1023,50 @@ impl Scene {
             moon_gain,
             city_glow: dark * self.weather.lights,
             bolt: self.bolt(sec),
+            under_deck_gain: under_gain,
+            under_deck_y_max: (eye_y - 520.0).max(self.ground_m + 550.0),
+            cloud_density: if self.aero3_look { 1.0 } else { self.cloud_density },
         };
         self.clouds.cards(&light, &mut self.cards);
         &self.cards
+    }
+
+    fn boost_age(&self, sec: f64) -> f64 {
+        if self.flyby_seq != self.seen_flyby_seq.get() {
+            self.seen_flyby_seq.set(self.flyby_seq);
+            if self.flyby_seq > 0 {
+                self.flyby_boost_at.set(Some(sec));
+            }
+        }
+        self.flyby_boost_at.get().map_or(999.0, |t0| (sec - t0).max(0.0))
+    }
+
+    /// World-space 3D flying elements (passing airliner + twin contrail + strobes, V-flock birds, scenic balloons)
+    /// synchronized across all 3 windows!
+    fn flybys(&mut self, sec: f64, center_frame: &FrameUniform) -> &[flyby::Sprite3D] {
+        self.flybys.clear();
+        if self.aero3_look {
+            return &self.flybys;
+        }
+        let boost_age_s = self.boost_age(sec);
+        let right = Vec3::new(center_frame.right[0], center_frame.right[1], center_frame.right[2]);
+        let up = Vec3::new(center_frame.up[0], center_frame.up[1], center_frame.up[2]);
+        let out_dir = right.cross(up).normalize_or_zero();
+        let eye = Vec3::new(center_frame.eye[0], center_frame.eye[1], center_frame.eye[2]);
+        let ctx = flyby::Context {
+            seed: self.weather.seed,
+            sec,
+            eye,
+            out_dir,
+            across_dir: right,
+            sun: self.sun,
+            night: self.night,
+            agl_m: (eye.y - self.ground_m as f32).max(100.0),
+            boost_seq: self.flyby_seq,
+            boost_age_s,
+        };
+        flyby::build(Some(self.flyby.as_str()), &ctx, &mut self.flybys);
+        &self.flybys
     }
 
     /// The camera at a wall second for a single pane (`pane`: `None` uses `self.role_sign` & `self.yaw`;
@@ -775,7 +1078,11 @@ impl Scene {
     fn frame_pane(&self, sec: f64, w: u32, h: u32, triptych_pane: Option<i32>) -> FrameUniform {
         let aspect = w as f32 / h as f32;
         let fsec = self.flight_sec(sec);
-        let p = self.track.pose(fsec);
+        let p = if self.aero3_look {
+            self.track.pose(fsec)
+        } else {
+            self.track.pose_scenic(fsec, self.ride)
+        };
         let (x, z) = (self.ground.pin.0 + p.x, self.ground.pin.1 + p.z);
         let is_mountain = self.place == "himalayas";
         let fly = self.ride && !self.aero3_look;
@@ -813,15 +1120,22 @@ impl Scene {
         let ride = if self.ride { flight::ride_at(self.weather.seed, sec, self.weather.turbulence, y - self.ground_m) } else { flight::Ride { pitch: 0.0, roll: 0.0, heave_m: 0.0 } };
         let y = y + ride.heave_m;
         let level = if self.alt.is_some() { 0.0 } else { m.pitch };
-        let aircraft = flight::aircraft(p.heading, p.bank + m.bank, ride.pitch + level, ride.roll);
+        let side = if p.look.sin() < 0.0 { -1.0 } else { 1.0 };
+        // In scenic `aero-rs` mode, roll angle comes directly from coordinated S-curve path curvature (`p.bank`)!
+        let bank_cmd = if self.aero3_look { p.bank + m.bank } else { p.bank * 1.12 };
+        let aircraft = flight::aircraft(p.heading, bank_cmd, ride.pitch + level, ride.roll);
         let gaze_pitch = if self.aero3_look {
             self.pitch
         } else {
             let city_lift = if is_mountain { 3.5 } else if self.place == "mumbai" { 2.5 } else { 0.0 };
             let lift = (3.4 + 2.6 * self.dark() + city_lift) * flight::RAD;
-            (self.pitch - lift).max(1.2 * flight::RAD)
+            // Aerodynamic banking perspective:
+            // - Turning INWARD toward the window (`inward_bank > 0`) dips wing & gaze deeper into the ground/city!
+            // - Turning AWAY from the window (`inward_bank < 0`) lifts wing & opens gaze high into the sky/stars/moon!
+            let inward_bank = side * (bank_cmd - ride.roll);
+            let bank_gaze = inward_bank * 0.40;
+            (self.pitch - lift + bank_gaze).clamp(-5.0 * flight::RAD, 24.0 * flight::RAD)
         };
-        let side = if p.look.sin() < 0.0 { -1.0 } else { 1.0 };
         // Physical 3-window cabin wall optics (off-axis window-wall frustum slicing):
         // One viewer inside the room looks out through 3 side-by-side cabin windows separated by dark
         // mullions. All 3 windows share one camera plane (`fwd`, `right`, `cam_up`) and one cabin eye,
@@ -887,6 +1201,14 @@ impl Scene {
             origin: [[0.0; 4]; 4],
             close: self.ground.close_bounds,
             qr: qr_meta,
+            grade: [self.exposure as f32, self.contrast as f32, self.saturation as f32, self.warmth as f32],
+            fx: [filter_id(&self.filter), self.clarity as f32, self.vignette as f32, self.under_deck_gain(y) as f32],
+            extra: [
+                if self.aero3_look { 0.0 } else { flyby::meteor_gain(Some(&self.flyby), self.night, self.boost_age(sec)) },
+                sec.rem_euclid(86_400.0) as f32,
+                0.0,
+                0.0,
+            ],
             // w: the sky's own high cloud: whole part its cover in hundredths (the day's cirrus tier), fraction its kind.
             ui: [0.0, self.clock as f32, 0.0, (self.weather.cover[2] * 40.0).min(99.0).floor() as f32 + (flight::hash(self.weather.seed + 21.0) * 0.98) as f32],
         }
@@ -912,12 +1234,16 @@ impl Scene {
     /// Live flight telemetry snapshot `(alt_agl_m, bank_rad, turbulence, rain, bolt)` for the 24 kHz cabin audio synth.
     fn cabin_telemetry(&self, sec: f64) -> (f32, f32, f32, f32, f32) {
         let fsec = self.flight_sec(sec);
-        let p = self.track.pose(fsec);
-        let fly = self.ride && !self.aero3_look;
-        let m = if fly { flight::manoeuvre(self.weather.seed, fsec) } else { flight::Manoeuvre { bank: 0.0, pitch: 0.0, climb_m: 0.0 } };
+        let p = if self.aero3_look { self.track.pose(fsec) } else { self.track.pose_scenic(fsec, self.ride) };
         let agl = (self.smooth_y.get().unwrap_or(self.ground_m + 1_800.0) - self.ground_m).max(200.0);
         let ride = if self.ride { flight::ride_at(self.weather.seed, sec, self.weather.turbulence, agl) } else { flight::Ride { pitch: 0.0, roll: 0.0, heave_m: 0.0 } };
-        let bank = (p.bank + m.bank + ride.roll) as f32;
+        let bank_cmd = if self.aero3_look {
+            let m = if self.ride { flight::manoeuvre(self.weather.seed, fsec).bank } else { 0.0 };
+            p.bank + m
+        } else {
+            p.bank * 1.12
+        };
+        let bank = (bank_cmd + ride.roll) as f32;
         let bolt = self.bolt(sec).map_or(0.0, |b| b.0 as f32);
         (agl as f32, bank, self.weather.turbulence as f32, self.weather.rain as f32, bolt)
     }
@@ -1027,6 +1353,8 @@ struct Renderer {
     cabin: wgpu::RenderPipeline,
     wing_pipe: wgpu::RenderPipeline,
     wing: Option<(wgpu::Buffer, wgpu::Buffer, u32)>,
+    flyby_pipe: wgpu::RenderPipeline,
+    flybys: wgpu::Buffer,
     cards: wgpu::Buffer,
     color: Option<wgpu::TextureView>,
     depth: wgpu::TextureView,
@@ -1038,6 +1366,133 @@ struct Renderer {
     /// Optional 3-window side-by-side compositor (`--triptych`) and in-glass 1280×720 video streamer.
     triptych: Option<TriptychGpu>,
     video_gpu: VideoGpu,
+}
+
+/// Lightweight instant-on GPU pipeline for the `AERO WINDOW · ZYETA × SWA` startup boot screen
+/// (`deploy/pi/branding/aero-splash.png`), rendered at 60 FPS while the first 3D city loads and
+/// smoothly dissolved (`1.1 s`) into the live cabin window!
+struct BootSplashGpu {
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+    uniform: wgpu::Buffer,
+    frame_bind: wgpu::BindGroup,
+    tex_bind: wgpu::BindGroup,
+    pipe: wgpu::RenderPipeline,
+}
+
+impl BootSplashGpu {
+    fn new(device: wgpu::Device, queue: wgpu::Queue, format: wgpu::TextureFormat) -> Self {
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("boot-splash-wgsl"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("shader.wgsl").into()),
+        });
+        let uniform = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("boot-splash-uniform"),
+            size: std::mem::size_of::<FrameUniform>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let frame_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: None,
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None },
+                count: None,
+            }],
+        });
+        let tex_entry = |binding| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: true }, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false },
+            count: None,
+        };
+        let patch_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: None,
+            entries: &[
+                tex_entry(0),
+                tex_entry(1),
+                tex_entry(2),
+                wgpu::BindGroupLayoutEntry { binding: 3, visibility: wgpu::ShaderStages::FRAGMENT, ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering), count: None },
+                wgpu::BindGroupLayoutEntry { binding: 4, visibility: wgpu::ShaderStages::FRAGMENT, ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering), count: None },
+            ],
+        });
+        let frame_bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: None,
+            layout: &frame_layout,
+            entries: &[wgpu::BindGroupEntry { binding: 0, resource: uniform.as_entire_binding() }],
+        });
+        let splash_rgba = image::load_from_memory(SPLASH_PNG)
+            .map(|i| i.to_rgba8())
+            .unwrap_or_else(|_| image::RgbaImage::new(16, 9));
+        let view = texture(&device, &queue, &splash_rgba, true, false);
+        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
+        let tex_bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: None,
+            layout: &patch_layout,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&view) },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&view) },
+                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&view) },
+                wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::Sampler(&sampler) },
+                wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::Sampler(&sampler) },
+            ],
+        });
+        let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: None,
+            bind_group_layouts: &[Some(&frame_layout), Some(&patch_layout)],
+            ..Default::default()
+        });
+        let pipe = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("boot-splash-pipe"),
+            layout: Some(&pl),
+            vertex: wgpu::VertexState { module: &shader, entry_point: Some("sky_vs"), buffers: &[], compilation_options: Default::default() },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("splash_fs"),
+                targets: &[Some(wgpu::ColorTargetState { format, blend: Some(wgpu::BlendState::ALPHA_BLENDING), write_mask: wgpu::ColorWrites::ALL })],
+                compilation_options: Default::default(),
+            }),
+            primitive: Default::default(),
+            depth_stencil: None,
+            multisample: Default::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+        Self { device, queue, uniform, frame_bind, tex_bind, pipe }
+    }
+
+    fn draw(&self, out: &wgpu::TextureView, w: u32, h: u32, sec: f32, alpha: f32, clear: bool) {
+        let mut f = bytemuck::Zeroable::zeroed();
+        let fu: &mut FrameUniform = &mut f;
+        fu.screen = [w as f32, h as f32, sec, 0.0];
+        fu.extra = [0.0, sec, alpha.clamp(0.0, 1.0), 0.0];
+        self.queue.write_buffer(&self.uniform, 0, bytemuck::bytes_of(fu));
+        let mut enc = self.device.create_command_encoder(&Default::default());
+        let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: None,
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: out,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: if clear { wgpu::LoadOp::Clear(wgpu::Color::BLACK) } else { wgpu::LoadOp::Load },
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            ..Default::default()
+        });
+        pass.set_bind_group(0, &self.frame_bind, &[]);
+        pass.set_bind_group(1, &self.tex_bind, &[]);
+        pass.set_pipeline(&self.pipe);
+        pass.draw(0..3, 0..1);
+        drop(pass);
+        self.queue.submit([enc.finish()]);
+    }
 }
 
 struct VideoGpu {
@@ -1620,9 +2075,22 @@ impl Renderer {
                 i.len() as u32,
             )
         });
+        // 3D Sky Traffic & Fly-Bys: depth-tested against 737 wing & 3D buildings, alpha-blended before clouds.
+        let flyby_layout = wgpu::VertexBufferLayout {
+            array_stride: std::mem::size_of::<flyby::Sprite3D>() as u64,
+            step_mode: wgpu::VertexStepMode::Instance,
+            attributes: &wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x4, 2 => Float32x4, 3 => Float32x4],
+        };
+        let flyby_pipe = pipeline(&lamp_pl, "flyby_vs", "flyby_fs", &[flyby_layout], false, wgpu::CompareFunction::Greater, Some(wgpu::BlendState::ALPHA_BLENDING), wgpu::PrimitiveTopology::TriangleStrip);
+        let flybys = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("flyby-3d-sprites"),
+            size: (flyby::MAX_FLYBY * std::mem::size_of::<flyby::Sprite3D>()) as u64,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
         // The cabin: the blind and the tap clock, one triangle over everything, drawn only while either shows.
         let cabin = pipeline(&lamp_pl, "sky_vs", "cabin_fs", &[], false, wgpu::CompareFunction::Always, Some(wgpu::BlendState::ALPHA_BLENDING), tri);
-        Renderer { device, queue, format, msaa, uniform, frame_bind, sky, ground, patches, cloud, cloud_bind, building, city, lamp, lamps, star, stars, tree, trees, haze_pipe, haze, cabin, wing_pipe, wing, cards, color, depth, post, bloom: scene.bloom, scale: scene.scale, close_bind, triptych, video_gpu }
+        Renderer { device, queue, format, msaa, uniform, frame_bind, sky, ground, patches, cloud, cloud_bind, building, city, lamp, lamps, star, stars, tree, trees, haze_pipe, haze, cabin, wing_pipe, wing, flyby_pipe, flybys, cards, color, depth, post, bloom: scene.bloom, scale: scene.scale, close_bind, triptych, video_gpu }
     }
 
     fn resize(&mut self, w: u32, h: u32) {
@@ -1738,7 +2206,8 @@ impl Renderer {
     }
 
     /// Render all 3 cabin windows (`Left | Center | Right`) side-by-side onto `out` separated by dark cabin mullions.
-    fn draw_triptych(&self, out: &wgpu::TextureView, total_w: u32, total_h: u32, frames: &[FrameUniform; 3], cards: &[clouds::Card], allow_bloom: bool) {
+    #[allow(clippy::too_many_arguments)]
+    fn draw_triptych(&self, out: &wgpu::TextureView, total_w: u32, total_h: u32, frames: &[FrameUniform; 3], cards: &[clouds::Card], flybys: &[flyby::Sprite3D], allow_bloom: bool) {
         let Some(t) = self.triptych.as_ref() else { return };
         let (pw, ph, pad, gap) = triptych_metrics(total_w, total_h);
         // Clear the cabin bulkhead background once.
@@ -1758,7 +2227,7 @@ impl Renderer {
             self.queue.submit([enc.finish()]);
         }
         for (idx, frame) in frames.iter().enumerate() {
-            self.draw(&t.pane_view, frame, cards, allow_bloom);
+            self.draw(&t.pane_view, frame, cards, flybys, allow_bloom);
             let mut enc = self.device.create_command_encoder(&Default::default());
             let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: None,
@@ -1781,10 +2250,13 @@ impl Renderer {
         }
     }
 
-    fn draw(&self, out: &wgpu::TextureView, frame: &FrameUniform, cards: &[clouds::Card], allow_bloom: bool) {
+    fn draw(&self, out: &wgpu::TextureView, frame: &FrameUniform, cards: &[clouds::Card], flybys: &[flyby::Sprite3D], allow_bloom: bool) {
         self.queue.write_buffer(&self.uniform, 0, bytemuck::bytes_of(frame));
         if !cards.is_empty() {
             self.queue.write_buffer(&self.cards, 0, bytemuck::cast_slice(cards));
+        }
+        if !flybys.is_empty() {
+            self.queue.write_buffer(&self.flybys, 0, bytemuck::cast_slice(flybys));
         }
         let mut enc = self.device.create_command_encoder(&Default::default());
         // Standby blackout (`groups.w > 0.5`) or 100% fully-closed blind (`ui.x >= 0.999`):
@@ -1903,6 +2375,11 @@ impl Renderer {
                 pass.set_vertex_buffer(0, buf.slice(..));
                 pass.draw(0..4, 0..*n);
             }
+            if !flybys.is_empty() {
+                pass.set_pipeline(&self.flyby_pipe);
+                pass.set_vertex_buffer(0, self.flybys.slice(..));
+                pass.draw(0..4, 0..flybys.len() as u32);
+            }
             if !cards.is_empty() {
                 pass.set_pipeline(&self.cloud);
                 pass.set_bind_group(1, &self.cloud_bind, &[]);
@@ -2010,24 +2487,33 @@ fn shot(a: &Args, path: &str) {
         }
     }
     let video_ready = r.sync_video(vid_stream.as_ref());
+    let out_view = out.create_view(&Default::default());
     if a.triptych {
         let f_l = decorate(scene.frame_pane(sec, pw, ph, Some(-1)), false);
         let f_c = decorate(scene.frame_pane(sec, pw, ph, Some(0)), true);
         let f_r = decorate(scene.frame_pane(sec, pw, ph, Some(1)), false);
         if video_ready {
-            r.draw_triptych_video(&out.create_view(&Default::default()), w, h, &[f_l, f_c, f_r]);
+            r.draw_triptych_video(&out_view, w, h, &[f_l, f_c, f_r]);
         } else {
-            let cards = scene.cards(sec, f_c.eye);
-            r.draw_triptych(&out.create_view(&Default::default()), w, h, &[f_l, f_c, f_r], cards, true);
+            let cards = scene.cards(sec, f_c.eye).to_vec();
+            let flybys = scene.flybys(sec, &f_c);
+            r.draw_triptych(&out_view, w, h, &[f_l, f_c, f_r], &cards, flybys, true);
         }
     } else {
         let f = decorate(scene.frame(sec, w, h), true);
         if video_ready {
-            r.draw_video(&out.create_view(&Default::default()), &f);
+            r.draw_video(&out_view, &f);
         } else {
-            let cards = scene.cards(sec, f.eye);
-            r.draw(&out.create_view(&Default::default()), &f, cards, true);
+            let cards = scene.cards(sec, f.eye).to_vec();
+            let flybys = scene.flybys(sec, &f);
+            r.draw(&out_view, &f, &cards, flybys, true);
         }
+    }
+    if let Ok(alpha_s) = std::env::var("AERO_SHOT_SPLASH")
+        && let Ok(alpha) = alpha_s.parse::<f32>()
+    {
+        let splash = BootSplashGpu::new(r.device.clone(), r.queue.clone(), format);
+        splash.draw(&out_view, w, h, 0.8, alpha, alpha >= 0.999);
     }
     let buf = r.device.create_buffer(&wgpu::BufferDescriptor { label: None, size: (w * h * 4) as u64, usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ, mapped_at_creation: false });
     let mut enc = r.device.create_command_encoder(&Default::default());
@@ -2088,6 +2574,26 @@ struct App {
     last_applied_ver: f64,
     wall_covering: bool,
     wall_hold_triggered: bool,
+    auto_random_at: Instant,
+    random_salt: u64,
+    /// Authentic `AERO WINDOW · ZYETA × SWA` startup boot screen + async cold-boot scene loader.
+    splash_gpu: Option<BootSplashGpu>,
+    boot_loader: Option<(Instant, String, std::thread::JoinHandle<Scene>)>,
+    boot_dissolve: f32,
+    boot_dissolve_last: Option<Instant>,
+    /// Shuffled destination deck + background pre-warmed standby `Scene` for 0.0 s instant departures!
+    deck: ShuffledDeck,
+    prewarm: Option<(Args, std::thread::JoinHandle<Scene>)>,
+    arrived_at: Instant,
+}
+
+impl Drop for App {
+    fn drop(&mut self) {
+        self.cabin_sound = None;
+        self.music = None;
+        self.video = None;
+        audio::kill_all_children();
+    }
 }
 
 /// A lone pane's gestures (cabin.ts loneGestures, and a hold): drag the blind down or up, pull past
@@ -2302,6 +2808,114 @@ impl App {
         self.sync_local_to_server();
     }
 
+    /// Depart smoothly under the blind to a freshly randomised flight experience (place, weather,
+    /// solar hour, altitude—including high above-clouds flights—and photographic filter).
+    /// Reuses the pre-warmed standby `Scene` when ready for a 0.0 s instant city swap!
+    fn depart_random(&mut self) {
+        if self.args.wall_locked || self.touch.departing {
+            return;
+        }
+        self.random_salt = self.random_salt.wrapping_add(1);
+        let mut r = pick_random_experience(entropy_seed(self.random_salt), Some(&self.args.place));
+        // Prefer the already pre-warmed city in RAM when ready so Randomise swaps in 0.0 s!
+        let prewarmed = if self.prewarm.as_ref().is_some_and(|(pa, h)| pa.place != self.args.place && h.is_finished()) {
+            let (pa, h) = self.prewarm.take().unwrap();
+            r.place = pa.place;
+            r.weather = pa.weather.unwrap_or(r.weather);
+            Some(h)
+        } else {
+            self.prewarm = None;
+            None
+        };
+        self.auto_random_at = Instant::now();
+        self.args.place = r.place.clone();
+        self.args.follow_place = false;
+        self.args.weather = Some(r.weather.clone());
+        self.args.clock = r.clock;
+        self.args.live = false;
+        self.args.live_clock = false;
+        self.args.alt = Some(r.alt);
+        self.args.filter = r.filter.clone();
+        self.args.under_clouds = r.under_clouds.clone();
+        self.args.blind_mode = false;
+        self.args.blank = false;
+        self.args.video = None;
+        self.video = None;
+        let mut a = self.args.clone();
+        a.sec = unix_now();
+        if a.seat.is_none() && !a.aero3_look {
+            a.seat = Some(if self.random_salt.is_multiple_of(2) { "over".into() } else { "behind".into() });
+        }
+        let fast_tag = if prewarmed.is_some() { " [0.0s pre-warmed]" } else { "" };
+        eprintln!(
+            "aero-rs: random experience -> {} ({}, {:.1}h, {:.0}m AGL, filter={}){fast_tag}",
+            r.place, r.weather, r.clock, r.alt, r.filter
+        );
+        self.touch.manual_clock_at = None;
+        self.next_place = Some(a.place.clone());
+        let handle = if let Some(h) = prewarmed {
+            let (clk, alt, flt, ucld) = (r.clock, r.alt, r.filter, r.under_clouds);
+            std::thread::spawn(move || {
+                let mut s = h.join().unwrap_or_else(|_| Scene::load(&a));
+                s.live = false;
+                s.set_clock(clk);
+                s.alt = Some(alt);
+                s.filter = flt;
+                s.under_clouds = ucld;
+                s
+            })
+        } else {
+            std::thread::spawn(move || Scene::load(&a))
+        };
+        self.next = Some((0.0, handle));
+        (self.touch.target, self.touch.departing) = (1.0, true);
+        self.sync_local_to_server();
+    }
+
+    /// Cycle through the curated photographic colour filters live (0 ms GPU update, `F` key).
+    fn cycle_filter(&mut self) {
+        const ORDER: [&str; 8] = ["natural", "polarized", "cinema", "vivid", "film", "cool", "noir", "ambient"];
+        let idx = ORDER.iter().position(|&n| n == self.args.filter).unwrap_or(0);
+        let next = ORDER[(idx + 1) % ORDER.len()];
+        self.args.filter = next.into();
+        if let Some(s) = self.scene.as_mut() {
+            s.filter = next.into();
+        }
+        eprintln!("aero-rs: filter -> {next}");
+        self.sync_local_to_server();
+    }
+
+    /// Trigger an immediate 3D sky fly-by across all 3 cabin windows (`T` key or `/admin` button).
+    fn trigger_flyby_now(&mut self) {
+        if self.args.flyby == "off" {
+            self.args.flyby = "auto".into();
+        }
+        self.args.flyby_seq = self.args.flyby_seq.wrapping_add(1).max(1);
+        if let Some(s) = self.scene.as_mut() {
+            s.flyby = self.args.flyby.clone();
+            s.flyby_seq = self.args.flyby_seq;
+        }
+        eprintln!("aero-rs: triggered 3D fly-by ({}, seq #{})", self.args.flyby, self.args.flyby_seq);
+        self.sync_local_to_server();
+    }
+
+    /// Cycle 3D Sky Traffic mode (`Y` key: `auto` -> `jet` -> `birds` -> `balloons` -> `meteors` -> `off`).
+    fn cycle_flyby_mode(&mut self) {
+        const MODES: [&str; 6] = ["auto", "jet", "birds", "balloons", "meteors", "off"];
+        let idx = MODES.iter().position(|&m| m == self.args.flyby).unwrap_or(0);
+        let next = MODES[(idx + 1) % MODES.len()];
+        self.args.flyby = next.into();
+        if next != "off" {
+            self.args.flyby_seq = self.args.flyby_seq.wrapping_add(1).max(1);
+        }
+        if let Some(s) = self.scene.as_mut() {
+            s.flyby = self.args.flyby.clone();
+            s.flyby_seq = self.args.flyby_seq;
+        }
+        eprintln!("aero-rs: 3D sky traffic -> {next}");
+        self.sync_local_to_server();
+    }
+
     /// Launch a curated Experience preset (keys `1`..`8` in standalone preview) under the blind.
     fn depart_preset(&mut self, name: &str, place: &str, weather: &str, clock: f64, alt: f64) {
         if self.args.wall_locked || self.touch.departing {
@@ -2326,16 +2940,8 @@ impl App {
         self.sync_local_to_server();
     }
 
-    /// Trigger a lone-pane departure to the next city in rotation (used by blind drag and `N` key).
-    fn depart_next(&mut self) {
-        if self.args.wall_locked || self.touch.departing {
-            return;
-        }
-        self.touch.departed = Some(Instant::now());
-        self.touch.flyby_index = self.touch.flyby_index.wrapping_add(1);
-        let cur_idx = flight::PLACE_IDS.iter().position(|&p| p == self.args.place).unwrap_or(0);
-        // Step through all 9 destinations in order (skipping current) so every fly-by is a fresh place.
-        let place = flight::PLACE_IDS[(cur_idx + 1) % flight::PLACE_IDS.len()];
+    /// Build `Args` for the next randomized city in `self.deck` so pre-warming and `depart_next` match 1:1.
+    fn plan_next_deck_args(&self, place: &str, next_flyby_idx: usize) -> Args {
         let mut a = self.args.clone();
         a.place = place.into();
         a.weather = None;
@@ -2343,21 +2949,79 @@ impl App {
         a.blind_mode = false;
         a.blank = false;
         a.sec = unix_now();
-        // Alternate wing-view seats ("over" <-> "behind") across fly-bys unless user pinned --seat.
         if a.seat.is_none() && !a.aero3_look {
-            a.seat = Some(if self.touch.flyby_index.is_multiple_of(2) { "over".into() } else { "behind".into() });
+            a.seat = Some(if next_flyby_idx.is_multiple_of(2) { "over".into() } else { "behind".into() });
         }
         a.clock = self.scene.as_ref().map_or(a.clock, |s| s.clock);
         a.live = self.scene.as_ref().is_some_and(|s| s.live);
-        eprintln!("aero-rs: blind down, departing for {place}");
+        a
+    }
+
+    /// Keep the next randomized city pre-warmed in background RAM (~2.2 s after arrival) so blind-drag,
+    /// `N`, `X`, and `/admin` `"Fly Next City"` swap to 40k buildings & HD tiles in 0.0 s!
+    fn poll_prewarm(&mut self) {
+        if let Some(ref srv) = self.server_handle
+            && let Some((ref pa, ref h)) = self.prewarm
+        {
+            srv.set_prepared_next(Some((pa.place.as_str(), h.is_finished())));
+        }
+        if self.scene.is_none()
+            || self.boot_loader.is_some()
+            || self.next.is_some()
+            || self.pending_scene_load.is_some()
+            || self.prewarm.is_some()
+            || self.touch.departing
+            || self.args.blank
+            || self.args.aero3_look
+            || self.args.seconds.is_some()
+            || self.args.csv.is_some()
+            || (self.args.wall_locked && self.server_handle.is_none())
+            || self.arrived_at.elapsed().as_secs_f64() < 2.2
+        {
+            return;
+        }
+        let next_city = self.deck.peek_next(&self.args.place, &mut self.random_salt);
+        let prep_args = self.plan_next_deck_args(next_city, self.touch.flyby_index.wrapping_add(1));
+        let spawn_args = prep_args.clone();
+        eprintln!("aero-rs: pre-warming next randomized city '{next_city}' in background RAM…");
+        if let Some(ref srv) = self.server_handle {
+            srv.set_prepared_next(Some((next_city, false)));
+        }
+        self.prewarm = Some((prep_args, std::thread::spawn(move || Scene::load(&spawn_args))));
+    }
+
+    /// Trigger a lone-pane departure to the next randomized city in `self.deck` (used by blind drag and `N` key).
+    /// Adopts `self.prewarm` directly for a 0.0 s instant city swap!
+    fn depart_next(&mut self) {
+        if self.args.wall_locked || self.touch.departing {
+            return;
+        }
+        self.touch.departed = Some(Instant::now());
+        self.touch.flyby_index = self.touch.flyby_index.wrapping_add(1);
+        let place = self.deck.pop_next(&self.args.place, &mut self.random_salt);
+        let a = self.plan_next_deck_args(place, self.touch.flyby_index);
+        let handle = match self.prewarm.take() {
+            Some((pa, h)) if pa.place == place => {
+                eprintln!("aero-rs: blind down, departing for {place} [pre-warmed ready!]");
+                h
+            }
+            _ => {
+                eprintln!("aero-rs: blind down, departing for {place}");
+                let spawn_a = a.clone();
+                std::thread::spawn(move || Scene::load(&spawn_a))
+            }
+        };
+        if let Some(ref srv) = self.server_handle {
+            srv.set_prepared_next(None);
+        }
         self.args.place = a.place.clone();
         self.args.follow_place = false;
         self.args.weather = None;
         self.args.alt = None;
         self.args.blind_mode = false;
         self.args.blank = false;
-        self.next_place = Some(a.place.clone());
-        self.next = Some((0.0, std::thread::spawn(move || Scene::load(&a))));
+        self.next_place = Some(a.place);
+        self.next = Some((0.0, handle));
         (self.touch.target, self.touch.departing) = (1.0, true);
         self.sync_local_to_server();
     }
@@ -2565,6 +3229,18 @@ impl App {
                 s.blank = a.blank;
                 s.blind_mode = a.blind_mode;
                 s.projection = a.projection;
+                s.filter = a.filter.clone();
+                s.exposure = a.exposure;
+                s.contrast = a.contrast;
+                s.saturation = a.saturation;
+                s.warmth = a.warmth;
+                s.clarity = a.clarity;
+                s.vignette = a.vignette;
+                s.under_clouds = a.under_clouds.clone();
+                s.cloud_floor = a.cloud_floor;
+                s.cloud_density = a.cloud_density;
+                s.flyby = a.flyby.clone();
+                s.flyby_seq = a.flyby_seq;
                 if !self.touch.departing && !self.wall_covering {
                     self.touch.target = if a.blind_mode { 1.0 } else { 0.0 };
                 }
@@ -2580,9 +3256,51 @@ impl App {
                 }
                 eprintln!("aero-rs: wall v{} applied live in-place ({})", w.version, a.place);
             } else {
-                eprintln!("aero-rs: wall v{} ({}) due in {:.1}s", w.version, a.place, due - now);
+                // Adopt pre-warmed standby scene immediately when `/admin` pushes that prepared city!
+                let prewarmed_match = match self.prewarm.take() {
+                    Some((pa, h)) if pa.place == a.place && (a.weather.is_none() || pa.weather == a.weather) && (pa.scale - a.scale).abs() < 0.01 => Some(h),
+                    other => {
+                        self.prewarm = other;
+                        None
+                    }
+                };
+                if prewarmed_match.is_some()
+                    && let Some(ref srv) = self.server_handle
+                {
+                    srv.set_prepared_next(None);
+                }
+                eprintln!(
+                    "aero-rs: wall v{} ({}) due in {:.1}s{}",
+                    w.version,
+                    a.place,
+                    due - now,
+                    if prewarmed_match.is_some() { " [pre-warmed ready!]" } else { "" }
+                );
                 self.next_place = Some(a.place.clone());
-                if self.next.as_ref().is_some_and(|(_, h)| !h.is_finished()) {
+                if let Some(h) = prewarmed_match {
+                    self.pending_scene_load = None;
+                    let live = a.live;
+                    let clk = a.clock;
+                    let alt = a.alt;
+                    let flt = a.filter.clone();
+                    let fby = a.flyby.clone();
+                    let fseq = a.flyby_seq;
+                    self.next = Some((
+                        due,
+                        std::thread::spawn(move || {
+                            let mut s = h.join().unwrap_or_else(|_| Scene::load(&a));
+                            s.live = live;
+                            if !live {
+                                s.set_clock(clk);
+                            }
+                            s.alt = alt;
+                            s.filter = flt;
+                            s.flyby = fby;
+                            s.flyby_seq = fseq;
+                            s
+                        }),
+                    ));
+                } else if self.next.as_ref().is_some_and(|(_, h)| !h.is_finished()) {
                     // Coalesce rapid preset taps so at most ONE heavy background `Scene::load` runs at a time.
                     self.pending_scene_load = Some((due, a));
                 } else {
@@ -2613,6 +3331,17 @@ impl App {
                 self.next_place = Some(a.place.clone());
                 self.next = Some((due, std::thread::spawn(move || Scene::load(&a))));
             }
+        }
+        // Periodic auto-randomise experience timer when enabled from CLI (`--auto-random <min>`) or Settings.
+        if self.args.auto_random_min >= 0.5
+            && !self.args.wall_locked
+            && !self.touch.departing
+            && !self.args.blank
+            && !self.args.blind_mode
+            && self.next.is_none()
+            && self.auto_random_at.elapsed().as_secs_f64() >= self.args.auto_random_min * 60.0
+        {
+            self.depart_random();
         }
         // Lower the blind smoothly on ALL panes (standalone and wall-locked!) when a wall scene changeover is due!
         let (covering, ready) = change_step(now, self.next.as_ref().map(|(due, h)| (*due, h.is_finished())), self.wall.is_some(), self.touch.departing, self.touch.blind);
@@ -2647,9 +3376,19 @@ impl App {
             eprintln!("aero-rs: arrived at {}", scene.place);
         }
         let end_target = if scene.blind_mode { 1.0 } else { 0.0 };
-        self.renderer = Some(Renderer::new(r.device.clone(), r.queue.clone(), cfg.format, self.args.msaa, &scene, cfg.width, cfg.height));
+        // Drop the previous GPU renderer & CPU scene BEFORE allocating the new scene's ~250 MB of textures
+        // so unified RAM / VRAM never spikes 2x during city swaps on Mac or Pi 5.
+        let (dev, queue) = (r.device.clone(), r.queue.clone());
+        let (fmt, w, h) = (cfg.format, cfg.width, cfg.height);
+        self.renderer = None;
+        self.scene = None;
+        self.renderer = Some(Renderer::new(dev, queue, fmt, self.args.msaa, &scene, w, h));
         scene.release_uploaded();
         self.scene = Some(scene);
+        self.arrived_at = Instant::now();
+        if self.prewarm.as_ref().is_some_and(|(pa, _)| pa.place == self.args.place) {
+            self.prewarm = None;
+        }
         self.chime_seq = self.chime_seq.wrapping_add(1);
         (self.touch.target, self.touch.departing, self.next_place) = (end_target, false, None);
     }
@@ -2662,10 +3401,11 @@ impl ApplicationHandler for App {
         }
         let mut attrs = if self.args.triptych {
             Window::default_attributes()
-                .with_title("aero-rs · 3-Window Cabin Wall (Left | Center | Right) — [ , / . ] Yaw · [ [ / ] ] Row Spacing")
+                .with_title(format!("Aero Window · 3-Pane Wall — [S] Settings ({}) · [X] Randomise · [F] Filter · [T] Fly-By · [B] Blind", self.local_admin_url))
                 .with_inner_size(winit::dpi::LogicalSize::new(1720.0, 560.0))
         } else {
-            Window::default_attributes().with_title("aero-rs")
+            Window::default_attributes()
+                .with_title(format!("Aero Window — [S] Settings ({}) · [X] Randomise · [F] Filter · [T] Fly-By · [B] Blind", self.local_admin_url))
         };
         if !self.args.windowed {
             // The Pi's X has no window manager (aero-xserver.service: xinit, sleep infinity), so
@@ -2681,7 +3421,6 @@ impl ApplicationHandler for App {
         if self.args.windowed {
             window.focus_window();
         }
-        let mut scene = Scene::load(&self.args);
         let inst = instance(Some(el.owned_display_handle()));
         let surface = inst.create_surface(window.clone()).expect("surface");
         let (adapter, device, queue) = pollster::block_on(adapter_device(&inst, Some(&surface)));
@@ -2703,24 +3442,39 @@ impl ApplicationHandler for App {
         surface.configure(&device, &config);
         let info = adapter.get_info();
         let aniso = if adapter.get_downlevel_capabilities().flags.contains(wgpu::DownlevelFlags::ANISOTROPIC_FILTERING) { 4 } else { 1 };
-        let label = format!(
-            "gpu=\"{}\" type={:?} backend={:?} size={}x{} present={:?} msaa={} aniso={} place={} clock={} alt={} weather={} clouds={}({} puffs) buildings={} lamps={}",
-            info.name, info.device_type, info.backend, config.width, config.height, config.present_mode, self.args.msaa, aniso,
-            self.args.place, self.args.clock, self.args.alt.map_or("visit".into(), |a| a.to_string()),
-            scene.weather.name, self.args.clouds, scene.clouds.len(), scene.buildings.as_ref().map_or(0, |b| b.count), scene.lamps.len()
-        );
-        println!("RUN {label}");
-        self.renderer = Some(Renderer::new(device, queue, format, self.args.msaa, &scene, config.width, config.height));
-        scene.release_uploaded();
-        // The meter starts here, after the ground has loaded: warm-up and run length both count
-        // from the first frame, not from a load that takes tens of seconds on a Pi.
-        let mut meter = meter::Meter::new(self.args.csv.as_deref());
-        meter.label = label;
-        self.scene = Some(scene);
+        let bench_mode = self.args.aero3_look || self.args.seconds.is_some() || self.args.csv.is_some();
+        if bench_mode {
+            let mut scene = Scene::load(&self.args);
+            let label = format!(
+                "gpu=\"{}\" type={:?} backend={:?} size={}x{} present={:?} msaa={} aniso={} place={} clock={} alt={} weather={} clouds={}({} puffs) buildings={} lamps={}",
+                info.name, info.device_type, info.backend, config.width, config.height, config.present_mode, self.args.msaa, aniso,
+                self.args.place, self.args.clock, self.args.alt.map_or("visit".into(), |a| a.to_string()),
+                scene.weather.name, self.args.clouds, scene.clouds.len(), scene.buildings.as_ref().map_or(0, |b| b.count), scene.lamps.len()
+            );
+            println!("RUN {label}");
+            self.renderer = Some(Renderer::new(device, queue, format, self.args.msaa, &scene, config.width, config.height));
+            scene.release_uploaded();
+            let keep_all_samples = self.args.seconds.is_some() || self.args.csv.is_some();
+            let mut meter = meter::Meter::new_with_mode(self.args.csv.as_deref(), keep_all_samples);
+            meter.label = label;
+            self.scene = Some(scene);
+            self.meter = Some(meter);
+            self.arrived_at = Instant::now();
+        } else {
+            // Instant-on appliance boot (< 40 ms): present the official `AERO WINDOW · ZYETA × SWA`
+            // startup screen (`deploy/pi/branding/aero-splash.png`) at 60 FPS while the first city builds!
+            let label_prefix = format!(
+                "gpu=\"{}\" type={:?} backend={:?} size={}x{} present={:?} msaa={} aniso={}",
+                info.name, info.device_type, info.backend, config.width, config.height, config.present_mode, self.args.msaa, aniso
+            );
+            let boot_args = self.args.clone();
+            self.splash_gpu = Some(BootSplashGpu::new(device, queue, format));
+            self.boot_loader = Some((Instant::now(), label_prefix, std::thread::spawn(move || Scene::load(&boot_args))));
+            self.boot_dissolve = 1.0;
+        }
         self.surface = Some(surface);
         self.config = Some(config);
         self.window = Some(window.clone());
-        self.meter = Some(meter);
         self.start = Instant::now();
         window.request_redraw();
     }
@@ -2730,12 +3484,19 @@ impl ApplicationHandler for App {
         self.cabin_sound = None;
         self.music = None;
         self.video = None;
+        audio::kill_all_children();
     }
 
     fn window_event(&mut self, el: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
         match event {
             WindowEvent::CloseRequested
             | WindowEvent::KeyboardInput { event: KeyEvent { logical_key: Key::Named(NamedKey::Escape), state: ElementState::Pressed, .. }, .. } => {
+                // Stop audio/video subprocesses IMMEDIATELY before tearing down the event loop so
+                // closing the window on macOS/Linux never leaves orphaned ffplay/mpv sound playing!
+                self.cabin_sound = None;
+                self.music = None;
+                self.video = None;
+                audio::kill_all_children();
                 if let Some(m) = self.meter.as_mut() {
                     m.summary();
                 }
@@ -2744,8 +3505,22 @@ impl ApplicationHandler for App {
             WindowEvent::KeyboardInput { event: KeyEvent { logical_key: Key::Character(ref ch), state: ElementState::Pressed, .. }, .. } if ch.eq_ignore_ascii_case("q") => {
                 self.toggle_qr(90);
             }
-            WindowEvent::KeyboardInput { event: KeyEvent { logical_key: Key::Character(ref ch), state: ElementState::Pressed, .. }, .. } if ch.eq_ignore_ascii_case("o") || ch.eq_ignore_ascii_case("a") => {
+            WindowEvent::KeyboardInput { event: KeyEvent { logical_key: Key::Character(ref ch), state: ElementState::Pressed, .. }, .. }
+                if ch.eq_ignore_ascii_case("o") || ch.eq_ignore_ascii_case("a") || ch.eq_ignore_ascii_case("s") =>
+            {
                 self.open_admin_browser();
+            }
+            WindowEvent::KeyboardInput { event: KeyEvent { logical_key: Key::Character(ref ch), state: ElementState::Pressed, .. }, .. } if ch.eq_ignore_ascii_case("x") && !self.args.wall_locked => {
+                self.depart_random();
+            }
+            WindowEvent::KeyboardInput { event: KeyEvent { logical_key: Key::Character(ref ch), state: ElementState::Pressed, .. }, .. } if ch.eq_ignore_ascii_case("f") && !self.args.wall_locked => {
+                self.cycle_filter();
+            }
+            WindowEvent::KeyboardInput { event: KeyEvent { logical_key: Key::Character(ref ch), state: ElementState::Pressed, .. }, .. } if ch.eq_ignore_ascii_case("t") && !self.args.wall_locked => {
+                self.trigger_flyby_now();
+            }
+            WindowEvent::KeyboardInput { event: KeyEvent { logical_key: Key::Character(ref ch), state: ElementState::Pressed, .. }, .. } if ch.eq_ignore_ascii_case("y") && !self.args.wall_locked => {
+                self.cycle_flyby_mode();
             }
             WindowEvent::KeyboardInput { event: KeyEvent { logical_key: Key::Character(ref ch), state: ElementState::Pressed, .. }, .. } if ch.eq_ignore_ascii_case("p") => {
                 if let Some(s) = self.scene.as_mut() {
@@ -2918,13 +3693,76 @@ impl ApplicationHandler for App {
                 _ => {}
             },
             WindowEvent::Resized(s) if s.width > 0 && s.height > 0 => {
-                let (Some(cfg), Some(surface), Some(r)) = (self.config.as_mut(), self.surface.as_ref(), self.renderer.as_mut()) else { return };
+                let (Some(cfg), Some(surface)) = (self.config.as_mut(), self.surface.as_ref()) else { return };
                 (cfg.width, cfg.height) = (s.width, s.height);
-                surface.configure(&r.device, cfg);
-                r.resize(s.width, s.height);
+                if let Some(r) = self.renderer.as_mut() {
+                    surface.configure(&r.device, cfg);
+                    r.resize(s.width, s.height);
+                } else if let Some(sp) = self.splash_gpu.as_ref() {
+                    surface.configure(&sp.device, cfg);
+                }
             }
             WindowEvent::RedrawRequested => {
+                // Complete cold-boot background load once both `Scene::load` finished AND the startup
+                // `AERO WINDOW · ZYETA × SWA` lockup has shone cleanly for at least `BOOT_MIN_SPLASH_SEC`.
+                if self.boot_loader.as_ref().is_some_and(|(t0, _, h)| h.is_finished() && t0.elapsed().as_secs_f64() >= BOOT_MIN_SPLASH_SEC)
+                    && let (Some((_, prefix, h)), Some(sp), Some(cfg)) = (self.boot_loader.take(), self.splash_gpu.as_ref(), self.config.as_ref())
+                    && let Ok(mut scene) = h.join()
+                {
+                    let label = format!(
+                        "{prefix} place={} clock={} alt={} weather={} clouds={}({} puffs) buildings={} lamps={}",
+                        self.args.place,
+                        self.args.clock,
+                        self.args.alt.map_or("visit".into(), |a| a.to_string()),
+                        scene.weather.name,
+                        self.args.clouds,
+                        scene.clouds.len(),
+                        scene.buildings.as_ref().map_or(0, |b| b.count),
+                        scene.lamps.len()
+                    );
+                    println!("RUN {label}");
+                    self.renderer = Some(Renderer::new(sp.device.clone(), sp.queue.clone(), cfg.format, self.args.msaa, &scene, cfg.width, cfg.height));
+                    scene.release_uploaded();
+                    let mut meter = meter::Meter::new_with_mode(self.args.csv.as_deref(), false);
+                    meter.label = label;
+                    self.scene = Some(scene);
+                    self.meter = Some(meter);
+                    self.start = Instant::now();
+                    self.arrived_at = Instant::now();
+                    self.boot_dissolve = 1.0;
+                    self.boot_dissolve_last = Some(Instant::now());
+                    self.chime_seq = self.chime_seq.wrapping_add(1);
+                }
+
+                // While the first city is still loading, render the `AERO WINDOW · ZYETA × SWA` startup screen at 60 FPS!
+                if self.renderer.is_none() {
+                    let (Some(surface), Some(sp), Some(cfg), Some(window)) = (&self.surface, &self.splash_gpu, &self.config, &self.window) else { return };
+                    match surface.get_current_texture() {
+                        wgpu::CurrentSurfaceTexture::Success(frame) | wgpu::CurrentSurfaceTexture::Suboptimal(frame) => {
+                            let out_view = frame.texture.create_view(&Default::default());
+                            sp.draw(&out_view, cfg.width, cfg.height, self.start.elapsed().as_secs_f32(), 1.0, true);
+                            window.pre_present_notify();
+                            sp.queue.present(frame);
+                            self.frames.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            if !self.notified_ready {
+                                self.notified_ready = true;
+                                notify_systemd("READY=1");
+                            }
+                        }
+                        wgpu::CurrentSurfaceTexture::Occluded => {
+                            self.occluded_flag.store(true, std::sync::atomic::Ordering::Relaxed);
+                            std::thread::sleep(std::time::Duration::from_millis(80));
+                        }
+                        _ => {
+                            surface.configure(&sp.device, cfg);
+                        }
+                    }
+                    window.request_redraw();
+                    return;
+                }
+
                 self.changeover();
+                self.poll_prewarm();
                 let ui = self.cabin();
                 let (Some(surface), Some(r), Some(scene), Some(cfg), Some(window)) = (&self.surface, &self.renderer, self.scene.as_mut(), &self.config, &self.window) else { return };
                 let frame = match surface.get_current_texture() {
@@ -3012,16 +3850,32 @@ impl ApplicationHandler for App {
                     if video_live {
                         r.draw_triptych_video(&out_view, cfg.width, cfg.height, &[f_l, f_c, f_r]);
                     } else {
-                        let cards = scene.cards(sec, f_c.eye);
-                        r.draw_triptych(&out_view, cfg.width, cfg.height, &[f_l, f_c, f_r], cards, allow_bloom);
+                        let cards = scene.cards(sec, f_c.eye).to_vec();
+                        let flybys = scene.flybys(sec, &f_c);
+                        r.draw_triptych(&out_view, cfg.width, cfg.height, &[f_l, f_c, f_r], &cards, flybys, allow_bloom);
                     }
                 } else {
                     let f = apply_overlays(scene.frame(sec, pw, ph), true);
                     if video_live {
                         r.draw_video(&out_view, &f);
                     } else {
-                        let cards = scene.cards(sec, f.eye);
-                        r.draw(&out_view, &f, cards, allow_bloom);
+                        let cards = scene.cards(sec, f.eye).to_vec();
+                        let flybys = scene.flybys(sec, &f);
+                        r.draw(&out_view, &f, &cards, flybys, allow_bloom);
+                    }
+                }
+                // Smoothly dissolve the `AERO WINDOW · ZYETA × SWA` startup screen into the live 3D cabin window
+                // over `BOOT_DISSOLVE_SEC` (`1.1 s`, matching `BootLockup.svelte`), then drop its GPU resources!
+                if self.boot_dissolve > 0.002 {
+                    let now_d = Instant::now();
+                    let dt_d = self.boot_dissolve_last.replace(now_d).map_or(0.016, |p| now_d.duration_since(p).as_secs_f32().clamp(0.0, 0.1));
+                    self.boot_dissolve = (self.boot_dissolve - dt_d / BOOT_DISSOLVE_SEC).max(0.0);
+                    let smooth_a = self.boot_dissolve * self.boot_dissolve * (3.0 - 2.0 * self.boot_dissolve);
+                    if let Some(ref sp) = self.splash_gpu {
+                        sp.draw(&out_view, cfg.width, cfg.height, self.start.elapsed().as_secs_f32(), smooth_a, false);
+                    }
+                    if self.boot_dissolve <= 0.002 {
+                        self.splash_gpu = None;
                     }
                 }
                 // Feed live flight, weather, lightning, blind & volume state into the 24 kHz cabin DSP synthesizer!
@@ -3204,6 +4058,7 @@ fn watchdog_and_heartbeat(
                     if let Some(ref o) = status_origin {
                         let _ = wall::post(o, "/api/error", msg);
                     }
+                    audio::kill_all_children();
                     std::process::exit(1);
                 }
             }
@@ -3220,6 +4075,8 @@ fn watchdog_and_heartbeat(
 }
 
 fn main() {
+    audio::install_signal_handlers();
+    audio::cleanup_stale_drone_wavs();
     let mut a = args();
     if let Some(path) = a.shot.clone() {
         return shot(&a, &path);
@@ -3281,20 +4138,20 @@ fn main() {
     // Build the scannable LAN QR code (`/` serves `/admin` directly -> shorter 24-byte crisp QR!).
     let lan_ip = qr::local_lan_ip();
     let (admin_url, local_admin_url) = if let Some(port) = bound_port {
-        (format!("http://{lan_ip}:{port}"), format!("http://127.0.0.1:{port}/admin"))
+        (format!("http://{lan_ip}:{port}"), format!("http://127.0.0.1:{port}/settings"))
     } else if let Some(ref w) = a.wall {
         let port = wall::origin_port(w);
         let host = w.strip_prefix("http://").unwrap_or(w).split(':').next().unwrap_or(&lan_ip);
         let real_host = if host == "127.0.0.1" || host == "localhost" { lan_ip.as_str() } else { host };
-        (format!("http://{real_host}:{port}"), format!("http://{host}:{port}/admin"))
+        (format!("http://{real_host}:{port}"), format!("http://{host}:{port}/settings"))
     } else {
-        (format!("http://{lan_ip}:3000"), "http://127.0.0.1:3000/admin".into())
+        (format!("http://{lan_ip}:3000"), "http://127.0.0.1:3000/settings".into())
     };
     let mdns_note = qr::local_mdns_host().map_or_else(String::new, |h| {
         let p = bound_port.unwrap_or(3000);
         format!(" (or http://{h}:{p})")
     });
-    eprintln!("aero-rs: QR remote -> {admin_url}{mdns_note} | triple-click, press Q (toggle QR), or press O / click QR (open browser)");
+    eprintln!("aero-rs: Settings -> {local_admin_url} | LAN QR -> {admin_url}{mdns_note} | press S/O (open Settings), X (randomise), F (filter), Q (toggle QR)");
     let qr_bits = qr::encode_uniform(&admin_url, true);
     // Show QR for 25s on launch so a phone (or click) can open `/admin` right away; triple-click or press Q anytime.
     let qr_until = (!a.wall_locked && qr_bits.is_some()).then(|| Instant::now() + std::time::Duration::from_secs(25));
@@ -3314,6 +4171,7 @@ fn main() {
     let music = if video.is_some() { None } else { music_for(&a) };
     let init_blind = if a.blind_mode { 1.0 } else { 0.0 };
     let init_ver = last_wall.as_ref().map_or(0.0, |w| w.version);
+    let init_place = a.place.clone();
     let mut app = App {
         args: a,
         scene: None,
@@ -3350,6 +4208,15 @@ fn main() {
         last_applied_ver: init_ver,
         wall_covering: false,
         wall_hold_triggered: false,
+        auto_random_at: Instant::now(),
+        random_salt: 1,
+        splash_gpu: None,
+        boot_loader: None,
+        boot_dissolve: 0.0,
+        boot_dissolve_last: None,
+        deck: ShuffledDeck::new(entropy_seed(77), &init_place),
+        prewarm: None,
+        arrived_at: Instant::now(),
     };
     el.run_app(&mut app).expect("run");
 }
@@ -3533,5 +4400,68 @@ mod tests {
         let stby_w = crate::wall::parse(r#"{"version":5,"applyAt":1790000310,"mode":"standby"}"#).unwrap();
         let stby_a = reset.plan(Some(&stby_w), 1_790_000_310.0);
         assert!(stby_a.blank && !stby_a.blind_mode);
+    }
+
+    #[test]
+    fn inward_bank_looks_more_at_ground_and_outward_bank_looks_more_at_sky() {
+        let mut a = super::args();
+        a.place = "mumbai".into();
+        a.buildings = false;
+        a.wing = false;
+        a.sharp = false;
+        a.paint_roads = false;
+        a.clouds = 0.0;
+        a.ride = true;
+        let mut scene = super::Scene::load(&a);
+
+        // Compare level flight (`ride = false`) vs coordinated S-curve banking (`ride = true`) across one full orbit.
+        scene.ride = false;
+        let mut level_min_y = 1.0f32;
+        let mut level_max_y = -1.0f32;
+        for i in 0..120 {
+            let t = 1_790_000_000.0 + i as f64 * 5.0;
+            let f = scene.frame(t, 1920, 1080);
+            let right = glam::Vec3::new(f.right[0], f.right[1], f.right[2]);
+            let up = glam::Vec3::new(f.up[0], f.up[1], f.up[2]);
+            let fwd = right.cross(up).normalize();
+            level_min_y = level_min_y.min(fwd.y);
+            level_max_y = level_max_y.max(fwd.y);
+        }
+
+        scene.ride = true;
+        let mut banked_min_y = 1.0f32;
+        let mut banked_max_y = -1.0f32;
+        for i in 0..120 {
+            let t = 1_790_000_000.0 + i as f64 * 5.0;
+            let f = scene.frame(t, 1920, 1080);
+            let right = glam::Vec3::new(f.right[0], f.right[1], f.right[2]);
+            let up = glam::Vec3::new(f.up[0], f.up[1], f.up[2]);
+            let fwd = right.cross(up).normalize();
+            banked_min_y = banked_min_y.min(fwd.y);
+            banked_max_y = banked_max_y.max(fwd.y);
+        }
+        // Inward turns dip gaze deeper into the ground (`banked_min_y` substantially below `level_min_y`),
+        // and outward turns lift gaze higher into the sky (`banked_max_y` substantially above `level_max_y`)!
+        assert!(banked_min_y < level_min_y - 0.14, "inward turn did not dip toward ground: {banked_min_y} vs {level_min_y}");
+        assert!(banked_max_y > level_max_y + 0.12, "outward turn did not lift toward sky: {banked_max_y} vs {level_max_y}");
+
+        // ShuffledDeck never repeats any city back-to-back across 40 consecutive departures.
+        let mut salt = 7u64;
+        let mut cur = "mumbai";
+        let mut deck = super::ShuffledDeck::new(1234567, cur);
+        for _ in 0..40 {
+            let peeked = deck.peek_next(cur, &mut salt);
+            let popped = deck.pop_next(cur, &mut salt);
+            assert_eq!(peeked, popped);
+            assert_ne!(popped, cur, "ShuffledDeck repeated {cur} back-to-back!");
+            cur = popped;
+        }
+
+        // Pushable 3D fly-bys emit sprites immediately when boosted (`flyby_seq > 0`).
+        scene.flyby = "jet".into();
+        scene.flyby_seq = 1;
+        let f0 = scene.frame(1_790_000_050.0, 1920, 1080);
+        let sprites = scene.flybys(1_790_000_050.0, &f0);
+        assert!(sprites.len() >= 10, "expected jet + contrails + beacons, got {}", sprites.len());
     }
 }

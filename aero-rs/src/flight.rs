@@ -237,6 +237,23 @@ impl Track {
         (ex * self.cos_t - ez * self.sin_t, ex * self.sin_t + ez * self.cos_t)
     }
 
+    /// Scenic S-curving path (used in default `aero-rs` look): weaves smoothly inward toward the
+    /// city core and outward toward the horizon so the aircraft executes genuine coordinated inward
+    /// AND outward turns while keeping the passenger seated on their fixed window side (`-self.dir`)!
+    fn at_scenic(&self, sec: f64, weave_on: bool) -> (f64, f64) {
+        let theta = self.phase + self.theta_offset + self.dir * sec * SPEED_M_S / self.orbit_m;
+        let r = if weave_on {
+            // S-curve radial modulation creates alternating concave (inward turn) and convex (outward turn) arcs!
+            let s3 = (3.0 * theta + self.phase).sin();
+            let s5 = (5.0 * theta + self.phase * 1.7 + 1.1).sin();
+            self.orbit_m * (1.0 + 0.12 * s3 + 0.19 * s5)
+        } else {
+            self.orbit_m * (1.0 + 0.06 * (3.0 * theta + self.phase).sin())
+        };
+        let (ex, ez) = (r * self.aspect * theta.cos(), r * theta.sin());
+        (ex * self.cos_t - ez * self.sin_t, ex * self.sin_t + ez * self.cos_t)
+    }
+
     pub fn pose(&self, sec: f64) -> Pose {
         let ((x0, z0), (x, z), (x1, z1)) = (self.at(sec - 1.0), self.at(sec), self.at(sec + 1.0));
         let (h0, h1) = ((x - x0).atan2(z - z0), (x1 - x).atan2(z1 - z));
@@ -250,6 +267,32 @@ impl Track {
         let sweep = 18.0 * RAD * (2.0 * PI * sec.rem_euclid(DWELL_SEC) / DWELL_SEC).cos();
         let side = if turn != 0.0 { turn.signum() } else { self.dir };
         Pose { x, z, climb_m, heading: (x1 - x0).atan2(z1 - z0), bank, look: side * 90.0 * RAD + sweep }
+    }
+
+    /// Aerodynamically coordinated scenic pose:
+    /// - Passenger stays on their physical cabin side (`window_side = -self.dir`: port `-1` when `dir > 0`, starboard `+1` when `dir < 0`).
+    /// - Coordinated roll angle `bank = atan(V * ω / g) * 0.58` comes directly from true path turn rate `ω`
+    ///   (smoothed over ±2.5 s for realistic airliner roll inertia):
+    ///   * Turning INWARD toward the window (`window_side * bank > 0`): wing dips down -> window sees MORE GROUND!
+    ///   * Turning AWAY from the window (`window_side * bank < 0`): wing rises up -> window sees MORE SKY!
+    pub fn pose_scenic(&self, sec: f64, ride_on: bool) -> Pose {
+        let dt = 2.5;
+        let ((x0, z0), (x, z), (x1, z1)) = (self.at_scenic(sec - dt, ride_on), self.at_scenic(sec, ride_on), self.at_scenic(sec + dt, ride_on));
+        let (h0, h1) = ((x - x0).atan2(z - z0), (x1 - x).atan2(z1 - z));
+        let turn_rate = (h1 - h0).sin().atan2((h1 - h0).cos()) / dt;
+        let max_bank = 21.0 * RAD;
+        let bank = if ride_on {
+            ((SPEED_M_S * turn_rate / 9.81).atan() * 0.58).clamp(-max_bank, max_bank)
+        } else {
+            0.0
+        };
+        let t = sec.rem_euclid(DWELL_SEC) / DWELL_SEC;
+        let climb_m = self.step * (t * t * (3.0 - 2.0 * t) - 0.5)
+            + CLIMB_M * (2.0 * PI * sec / (2.0 * DWELL_SEC) + self.phase).sin()
+            + 150.0 * (2.0 * noise1(self.seed, sec / 240.0) - 1.0);
+        let sweep = 14.0 * RAD * (2.0 * PI * sec.rem_euclid(DWELL_SEC) / DWELL_SEC).cos();
+        let window_side = -self.dir.signum();
+        Pose { x, z, climb_m, heading: (x1 - x0).atan2(z1 - z0), bank, look: window_side * 90.0 * RAD + sweep }
     }
 }
 
@@ -411,5 +454,22 @@ mod tests {
         assert_eq!(t.dir_name(), orig_dir);
         let p3 = t.pose(later);
         assert!((p3.x - p2.x).abs() < 1e-5 && (p3.z - p2.z).abs() < 1e-5);
+    }
+
+    #[test]
+    fn scenic_pose_banks_both_inward_to_ground_and_outward_to_sky() {
+        let t = path_for(12345.0, ORBIT_M);
+        let mut max_inward = 0.0f64;
+        let mut min_outward = 0.0f64;
+        for i in 0..600 {
+            let p = t.pose_scenic(i as f64 * 1.5, true);
+            let win_side = if p.look.sin() < 0.0 { -1.0 } else { 1.0 };
+            // Positive `inward_dip` means wing dips toward ground; negative means wing lifts toward sky!
+            let inward_dip = win_side * p.bank;
+            max_inward = max_inward.max(inward_dip);
+            min_outward = min_outward.min(inward_dip);
+        }
+        assert!(max_inward > 10.0 * RAD, "must bank inward toward ground (>10°): {:.1}°", max_inward.to_degrees());
+        assert!(min_outward < -6.0 * RAD, "must also turn & bank outward toward sky (<-6°): {:.1}°", min_outward.to_degrees());
     }
 }
