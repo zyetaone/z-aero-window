@@ -4404,8 +4404,14 @@ fn main() {
         admin_url.clone()
     };
     let qr_bits = qr::encode_uniform(&qr_target, true);
-    // Show QR for 25s on launch so a phone (or click) can open `/admin` right away; triple-click or press Q anytime.
-    let qr_until = (!a.wall_locked && qr_bits.is_some()).then(|| Instant::now() + std::time::Duration::from_secs(25));
+    // Show QR for 45s on launch on Solo & Center Lead Pis (covering both instant LAN join and the 25s
+    // WiFi Assist `Aero-Window` hotspot fallback on headless TVs); triple-click, hold 4s, or press Q anytime.
+    let show_boot_qr = !matches!(a.role.as_deref(), Some("left" | "right"))
+        && !a.aero3_look
+        && a.shot.is_none()
+        && a.seconds.is_none()
+        && qr_bits.is_some();
+    let qr_until = show_boot_qr.then(|| Instant::now() + std::time::Duration::from_secs(45));
 
     let video = video_for(&a);
     let frames = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));

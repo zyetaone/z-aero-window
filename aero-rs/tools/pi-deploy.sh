@@ -104,44 +104,12 @@ echo "==> Copying bundle to $TARGET:~/aero-rs-deploy/ (role=${ROLE}) ..."
 rsync -a --partial dist/ "$TARGET:aero-rs-deploy/"
 
 if [[ "$SYNC_DATA" -eq 1 ]]; then
-	DATA_ROOT=""
-	for cand in ".." "../../z-aero-window"; do
-		if [[ -d "$cand/data/tiles/sentinel2" && -d "$cand/aero-3/data/buildings" ]]; then
-			DATA_ROOT="$cand"
-			break
-		fi
-	done
-	if [[ -z "$DATA_ROOT" ]]; then
-		echo "error: could not locate 9-city offline data pack (../data or ../../z-aero-window/data)" >&2
-		exit 1
+	if [[ ! -f dist/offline-data.tar.gz ]]; then
+		python3 tools/pack-offline-data.py dist/offline-data.tar.gz
 	fi
-	echo "==> Syncing 9-city offline tiles, 40k buildings & 737 wing model from $DATA_ROOT to $TARGET:/opt/aero-window/ ..."
-	ssh "$TARGET" "sudo mkdir -p /opt/aero-window/data/tiles /opt/aero-window/aero-2/data/tiles /opt/aero-window/aero-2/static /opt/aero-window/aero-3/data && sudo chown -R ${PI_USER}:${PI_USER} /opt/aero-window"
-	rsync -a --info=progress2 "$DATA_ROOT/data/tiles/sentinel2" "$TARGET:/opt/aero-window/data/tiles/"
-	rsync -a --info=progress2 "$DATA_ROOT/data/roads" "$TARGET:/opt/aero-window/data/"
-	rsync -a --info=progress2 "$DATA_ROOT/aero-2/data/tiles/terrarium" "$DATA_ROOT/aero-2/data/tiles/viirs" "$TARGET:/opt/aero-window/aero-2/data/tiles/"
-	rsync -a --info=progress2 "$DATA_ROOT/aero-2/static/models" "$TARGET:/opt/aero-window/aero-2/static/"
-	rsync -a --info=progress2 "$DATA_ROOT/aero-3/data/buildings" "$TARGET:/opt/aero-window/aero-3/data/"
-	for us_src in "../data/tiles/usgs_naip" "../../z-aero-window/data/tiles/usgs_naip"; do
-		if [[ -d "$us_src" ]]; then
-			echo "==> Syncing USGS NAIP z11-z15 US aerial imagery ($us_src)..."
-			rsync -a --info=progress2 "$us_src" "$TARGET:/opt/aero-window/data/tiles/"
-			break
-		fi
-	done
-	for ub_src in "../data/buildings_usa" "../../z-aero-window/data/buildings_usa"; do
-		if [[ -d "$ub_src" ]]; then
-			echo "==> Syncing US 3D downtown skyline packs ($ub_src)..."
-			rsync -a --info=progress2 "$ub_src" "$TARGET:/opt/aero-window/data/"
-			break
-		fi
-	done
-	for ur_src in "../data/roads_usa" "../../z-aero-window/data/roads_usa"; do
-		if [[ -d "$ur_src" ]]; then
-			rsync -a --info=progress2 "$ur_src" "$TARGET:/opt/aero-window/data/"
-			break
-		fi
-	done
+	echo "==> Streaming compact 9-city offline dataset (dist/offline-data.tar.gz) to $TARGET:/opt/aero-window/ ..."
+	ssh "$TARGET" "sudo mkdir -p /opt/aero-window && sudo chown -R ${PI_USER}:${PI_USER} /opt/aero-window"
+	cat dist/offline-data.tar.gz | ssh "$TARGET" "tar -xzf - -C /opt/aero-window"
 fi
 
 echo "==> Installing systemd kiosk + OTA/USB updater on $TARGET ..."
