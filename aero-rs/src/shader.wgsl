@@ -742,22 +742,31 @@ fn cabin_fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     }
     // Past aero-3: Aero-1 sculpted aircraft window recess, night-reactive rim darkening,
     // subtle curved acrylic sheen, and soft blind cast shadow (gated on f.look.w so --look aero3 is untouched).
-    let aspect = f.screen.x / max(f.screen.y, 1.0);
-    let p_win = vec2(e.x * aspect, e.y);
-    let b_win = vec2(max(aspect - 0.24, 0.1), 0.76);
-    let q_win = abs(p_win) - b_win;
-    let r_sd = length(max(q_win, vec2(0.0))) + min(max(q_win.x, q_win.y), 0.0) - 0.24;
-    let rim_depth = 0.40 + 0.24 * f.sun.w;
-    let rim = smoothstep(-0.18, 0.02, r_sd) * rim_depth;
-    let bezel = smoothstep(0.0, 0.055, r_sd) * 0.52;
-    let corner = smoothstep(0.78, 1.48, length(e)) * (0.26 + 0.14 * f.sun.w);
-    let vig = (1.0 - (1.0 - rim) * (1.0 - bezel) * (1.0 - corner)) * f.look.w;
-    // Soft cast shadow on the glass just beneath the pulled blind's bottom lip.
-    let blind_shadow = (1.0 - smoothstep(edge, edge + 28.0, pos.y)) * smoothstep(0.0, 12.0, edge) * 0.48 * f.look.w;
-    // Subtle curved acrylic glass reflection arc (stronger at dusk/night, masked inside the bezel).
-    let glass_in = 1.0 - smoothstep(-0.02, 0.03, r_sd);
-    let sheen_band = exp(-pow((e.x * 0.65 + e.y * 0.85 + 0.58) * 2.4, 2.0));
-    let sheen = sheen_band * glass_in * (0.012 + 0.030 * f.sun.w) * f.look.w;
+    // In Projection Surface mode (`f.qr[7].z != 0u`), strip the cabin bezel & acrylic sheen for borderless
+    // architectural wall/ceiling projection with a soft 4.5% optical edge-blend feather.
+    let proj_mode = f.qr[7].z != 0u;
+    var vig = 0.0;
+    var blind_shadow = 0.0;
+    var sheen = 0.0;
+    if proj_mode {
+        let edge_d = max(abs(e.x), abs(e.y));
+        vig = smoothstep(0.955, 1.0, edge_d) * 0.42 * f.look.w;
+    } else {
+        let aspect = f.screen.x / max(f.screen.y, 1.0);
+        let p_win = vec2(e.x * aspect, e.y);
+        let b_win = vec2(max(aspect - 0.24, 0.1), 0.76);
+        let q_win = abs(p_win) - b_win;
+        let r_sd = length(max(q_win, vec2(0.0))) + min(max(q_win.x, q_win.y), 0.0) - 0.24;
+        let rim_depth = 0.40 + 0.24 * f.sun.w;
+        let rim = smoothstep(-0.18, 0.02, r_sd) * rim_depth;
+        let bezel = smoothstep(0.0, 0.055, r_sd) * 0.52;
+        let corner = smoothstep(0.78, 1.48, length(e)) * (0.26 + 0.14 * f.sun.w);
+        vig = (1.0 - (1.0 - rim) * (1.0 - bezel) * (1.0 - corner)) * f.look.w;
+        blind_shadow = (1.0 - smoothstep(edge, edge + 28.0, pos.y)) * smoothstep(0.0, 12.0, edge) * 0.48 * f.look.w;
+        let glass_in = 1.0 - smoothstep(-0.02, 0.03, r_sd);
+        let sheen_band = exp(-pow((e.x * 0.65 + e.y * 0.85 + 0.58) * 2.4, 2.0));
+        sheen = sheen_band * glass_in * (0.012 + 0.030 * f.sun.w) * f.look.w;
+    }
 
     var clock_a = 0.0;
     if f.ui.z >= 0.5 {

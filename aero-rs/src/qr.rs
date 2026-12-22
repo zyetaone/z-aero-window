@@ -7,21 +7,54 @@
 //! - Error correction: 15 Reed-Solomon codewords over GF(256) (poly 0x11D), 1 single block.
 //! - Alignment pattern centre: (22, 22).
 
-use std::net::UdpSocket;
+use std::net::{IpAddr, Ipv4Addr, UdpSocket};
+use std::process::Command;
 
 pub const SIZE: usize = 29;
 const DATA_BYTES: usize = 55;
 const ECC_BYTES: usize = 15;
 
+fn is_private_lan_v4(ip: Ipv4Addr) -> bool {
+    let o = ip.octets();
+    o[0] == 10 || (o[0] == 172 && (16..=31).contains(&o[1])) || (o[0] == 192 && o[1] == 168)
+}
+
 /// Detect this machine's primary LAN IPv4 address without sending any packets on the wire.
+/// Probes RFC1918 LAN targets before `8.8.8.8` so VPN / Tailscale (`100.64.0.0/10`) default routes
+/// do not hide the local WiFi / Ethernet address from phones on the same LAN.
 pub fn local_lan_ip() -> String {
-    UdpSocket::bind("0.0.0.0:0")
-        .and_then(|s| {
-            s.connect("8.8.8.8:80")?;
-            s.local_addr()
-        })
-        .map(|a| a.ip().to_string())
-        .unwrap_or_else(|_| "127.0.0.1".into())
+    let mut fallback: Option<Ipv4Addr> = None;
+    for target in ["192.168.1.1:80", "192.168.0.1:80", "10.0.0.1:80", "172.16.0.1:80", "8.8.8.8:80"] {
+        if let Ok(sock) = UdpSocket::bind("0.0.0.0:0")
+            && sock.connect(target).is_ok()
+            && let Ok(addr) = sock.local_addr()
+            && let IpAddr::V4(v4) = addr.ip()
+            && !v4.is_loopback()
+        {
+            if is_private_lan_v4(v4) {
+                return v4.to_string();
+            }
+            fallback.get_or_insert(v4);
+        }
+    }
+    fallback.map_or_else(|| "127.0.0.1".into(), |ip| ip.to_string())
+}
+
+/// Return this machine's Bonjour / Avahi `.local` hostname (e.g. `aero-center.local` or `ZY-MAC-04.local`)
+/// so phones can reach `/admin` via mDNS even when DHCP reassigns IPs.
+pub fn local_mdns_host() -> Option<String> {
+    let raw = if cfg!(target_os = "macos") {
+        Command::new("scutil")
+            .args(["--get", "LocalHostName"])
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .and_then(|o| String::from_utf8(o.stdout).ok())
+    } else {
+        std::fs::read_to_string("/etc/hostname").ok()
+    }?;
+    let clean = raw.trim().trim_end_matches(".local");
+    (!clean.is_empty() && clean != "localhost").then(|| format!("{clean}.local"))
 }
 
 fn gf_mul(mut a: u8, mut b: u8) -> u8 {

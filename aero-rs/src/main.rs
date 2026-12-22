@@ -99,8 +99,9 @@ struct Args {
     follow_place: bool,
     live_clock: bool,
     live: bool,
-    /// The wall's mode is "blind" (not standby).
+    /// The wall's mode is "blind" (not standby), or borderless "projection" surface mode.
     blind_mode: bool,
+    projection: bool,
     /// The kiosk server on this machine that takes the pane's fps and errors (loopback only there).
     status: Option<String>,
     /// Broadcast a UDP LAN beacon so outer panes (`--wall auto`) find this lead Pi without fixed IPs.
@@ -160,6 +161,7 @@ fn args() -> Args {
         glow: num("--glow").unwrap_or(GLOW).clamp(0.0, 1.0),
         blank: false,
         blind_mode: false,
+        projection: v.iter().any(|a| a == "--projection"),
         aero3_look: get("--look").as_deref() == Some("aero3"),
         ride: num("--ride") != Some(0.0),
         wing: num("--wing") != Some(0.0),
@@ -211,8 +213,9 @@ impl Args {
             groups: [w.street.unwrap_or(1.0), w.building.unwrap_or(1.0), w.far.unwrap_or(1.0)],
             haze_mix: w.haze.unwrap_or(0.12),
             glow: w.glow.unwrap_or(GLOW),
-            blank: w.mode.is_some(),
+            blank: matches!(w.mode.as_deref(), Some("blind" | "standby")),
             blind_mode: w.mode.as_deref() == Some("blind"),
+            projection: w.mode.as_deref() == Some("projection") || (w.mode.is_none() && self.projection),
             tracks: w.audio.clone(),
             volume: w.volume.unwrap_or(0.6),
             scale: w.scale.unwrap_or(self.scale).clamp(1.0, 3.0),
@@ -313,8 +316,10 @@ struct Scene {
     clock: f64,
     /// The clock follows the real sun (no hour pinned); the place and the run's day, for the ephemeris.
     live: bool,
-    /// The wall's blind mode: the blind stays down over a black pane. And the place's id, for the blind.
+    /// The wall's blind mode: the blind stays down over a black pane, or borderless projection surface mode.
     blind_mode: bool,
+    projection: bool,
+    show_wing: bool,
     bloom: bool,
     scale: f64,
     speed: f64,
@@ -467,6 +472,8 @@ impl Scene {
             clock,
             live: a.live,
             blind_mode: a.blind_mode,
+            projection: a.projection,
+            show_wing: a.wing,
             bloom: a.bloom && !a.aero3_look,
             scale: if a.aero3_look { 1.0 } else { a.scale.clamp(1.0, 3.0) },
             speed: if a.aero3_look { 1.0 } else { a.speed.clamp(0.4, 4.0) },
@@ -697,6 +704,9 @@ impl Scene {
         let cam_up = fwd.cross(right);
         let vp = proj_reverse_lh(FOV_Y, aspect, 10.0) * view_lh(eye, fwd, up);
         let (moon, _, _, moon_share) = self.moon();
+        let mut qr_meta = [[0u32; 4]; 8];
+        qr_meta[7][2] = u32::from(self.projection);
+        qr_meta[7][3] = u32::from(!self.show_wing);
         FrameUniform {
             view_proj: vp.to_cols_array_2d(),
             inv_view_proj: vp.inverse().to_cols_array_2d(),
@@ -717,7 +727,7 @@ impl Scene {
             label: flight::label(&self.place),
             origin: [[0.0; 4]; 4],
             close: self.ground.close_bounds,
-            qr: [[0; 4]; 8],
+            qr: qr_meta,
             // w: the sky's own high cloud: whole part its cover in hundredths (the day's cirrus tier), fraction its kind.
             ui: [0.0, self.clock as f32, 0.0, (self.weather.cover[2] * 40.0).min(99.0).floor() as f32 + (flight::hash(self.weather.seed + 21.0) * 0.98) as f32],
         }
@@ -1493,7 +1503,7 @@ impl Renderer {
             pass.set_bind_group(0, &self.frame_bind, &[]);
             pass.set_pipeline(&self.sky);
             pass.draw(0..3, 0..1);
-            if let Some((vb, ib, n)) = &self.wing {
+            if let Some((vb, ib, n)) = self.wing.as_ref().filter(|_| frame.qr[7][3] == 0) {
                 pass.set_pipeline(&self.wing_pipe);
                 pass.set_vertex_buffer(0, vb.slice(..));
                 pass.set_index_buffer(ib.slice(..), wgpu::IndexFormat::Uint32);
@@ -1632,8 +1642,10 @@ fn shot(a: &Args, path: &str) {
         }
         if show_qr
             && let Ok(url) = std::env::var("AERO_SHOT_QR")
-            && let Some(q) = qr::encode_uniform(&url, true)
+            && let Some(mut q) = qr::encode_uniform(&url, true)
         {
+            q[7][2] = f.qr[7][2];
+            q[7][3] = f.qr[7][3];
             f.qr = q;
         }
         f
@@ -1685,17 +1697,19 @@ struct App {
     last_wall: Option<wall::Wall>,
     /// Where the scene being built is, for the blind's label.
     next_place: Option<String>,
-    /// Frames presented and blank state, for the watchdog / heartbeat thread.
+    /// Frames presented, blank state, and occluded state, for the watchdog / heartbeat thread.
     frames: std::sync::Arc<std::sync::atomic::AtomicU32>,
     blank_flag: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    occluded_flag: std::sync::Arc<std::sync::atomic::AtomicBool>,
     notified_ready: bool,
     touch: Touch,
     sound: Option<audio::Sound>,
     video: Option<audio::Sound>,
     thermal: meter::ThermalGuard,
-    /// Pre-encoded 29×29 `/admin` QR matrix (slot [7][1] toggled when shown), and hide deadline.
+    /// Pre-encoded 29×29 `/admin` QR matrix (slot [7][1] toggled when shown), hide deadline, and local browser URL.
     qr_bits: Option<[[u32; 4]; 8]>,
     qr_until: Option<Instant>,
+    local_admin_url: String,
     wall_hold_triggered: bool,
 }
 
@@ -1767,21 +1781,57 @@ fn route(finger: &mut Option<(u64, f64)>, id: u64, phase: winit::event::TouchPha
 const DEPART_COOLDOWN_SEC: f64 = 1.5;
 /// A hold stops running the day after this long: something leaning on the glass, not a finger.
 const HOLD_MAX_SEC: f64 = 45.0;
-/// Three clicks/taps within this window reset the window to live solar time & natural flight.
-const TRIPLE_TAP_WINDOW_SEC: f64 = 0.65;
+/// Three clicks/taps within this window toggle the on-glass `/admin` QR remote.
+const TRIPLE_TAP_WINDOW_SEC: f64 = 0.90;
 /// Seconds of idle after a manual time scrub before automatically gliding back to real live solar time.
 const AUTO_LIVE_RESET_SEC: f64 = 90.0;
 
 impl App {
+    fn qr_visible(&self) -> bool {
+        self.qr_bits.is_some() && self.qr_until.is_some_and(|u| Instant::now() < u)
+    }
+
     fn toggle_qr(&mut self, secs: u64) {
         if self.qr_bits.is_none() {
             return;
         }
-        if self.qr_until.is_some_and(|u| Instant::now() < u) {
+        if self.qr_visible() {
             self.qr_until = None;
         } else {
             self.qr_until = Some(Instant::now() + std::time::Duration::from_secs(secs));
         }
+    }
+
+    fn open_admin_browser(&self) {
+        let url = self.local_admin_url.clone();
+        eprintln!("aero-rs: opening {url}");
+        let bin = if cfg!(target_os = "macos") { "open" } else { "xdg-open" };
+        let _ = std::process::Command::new(bin)
+            .arg(&url)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn();
+    }
+
+    /// True if physical window coordinates `(x, y)` fall inside the visible on-glass QR card.
+    fn hit_qr_card(&self, x: f64, y: f64) -> bool {
+        if !self.qr_visible() {
+            return false;
+        }
+        let Some(cfg) = self.config.as_ref() else { return false };
+        let (pane_x, pw, ph) = if self.args.triptych {
+            let (pw, ph, pad, gap) = triptych_metrics(cfg.width, cfg.height);
+            // QR is displayed on the Center window (idx 1) in triptych mode.
+            ((pad + pw + gap) as f64, pw as f64, ph as f64)
+        } else {
+            (0.0, cfg.width as f64, cfg.height as f64)
+        };
+        let (lx, ly) = (x - pane_x, if self.args.triptych { y - triptych_metrics(cfg.width, cfg.height).2 as f64 } else { y });
+        let side = (ph * 0.23).clamp(168.0, 276.0);
+        let margin = ph * 0.065;
+        let (min_x, min_y) = (pw - side - margin, ph - side - margin);
+        lx >= min_x && lx <= min_x + side && ly >= min_y && ly <= min_y + side
     }
 
     fn press(&mut self) {
@@ -1798,8 +1848,8 @@ impl App {
             return;
         }
         let (Some((_, (x0, y0))), Some(cfg)) = (self.touch.press, self.config.as_ref()) else { return };
-        // cabin.ts: 12 px of travel makes it a drag, not a tap or a hold.
-        if (x - x0).hypot(y - y0) > 12.0 {
+        // 32 physical px of travel makes it a drag (generous on 2x Retina trackpads so triple-taps never misfire).
+        if (x - x0).hypot(y - y0) > 32.0 {
             self.touch.dragging = true;
         }
         if self.touch.dragging {
@@ -1871,14 +1921,20 @@ impl App {
     fn release(&mut self) {
         let Some((t0, (x0, y0))) = self.touch.press.take() else { return };
         let (dx, dy, dt) = (self.touch.at.0 - x0, self.touch.at.1 - y0, t0.elapsed().as_secs_f64());
+        // Clicking directly on the visible QR card in `--windowed` desktop preview opens `/admin` immediately!
+        if self.args.windowed && !self.touch.dragging && dx.hypot(dy) <= 32.0 && dt < 0.55 && self.hit_qr_card(self.touch.at.0, self.touch.at.1) {
+            self.open_admin_browser();
+            self.touch.dragging = false;
+            return;
+        }
         // Triple-click / triple-tap toggles the `/admin` QR code on ALL panes (standalone and wall-locked).
-        if !self.touch.dragging && dx.hypot(dy) <= 16.0 && dt < 0.4 {
+        if !self.touch.dragging && dx.hypot(dy) <= 32.0 && dt < 0.55 {
             let now = Instant::now();
             self.touch.taps.retain(|t| now.duration_since(*t).as_secs_f64() <= TRIPLE_TAP_WINDOW_SEC);
             self.touch.taps.push(now);
             if self.touch.taps.len() >= 3 {
                 self.touch.taps.clear();
-                self.toggle_qr(45);
+                self.toggle_qr(90);
                 self.touch.dragging = false;
                 return;
             }
@@ -1984,23 +2040,60 @@ impl App {
                 a.wall = Some(live_origin);
             }
             (self.slot, self.last_wall) = (flight::slot_at(due), Some(w.clone()));
-            // Start or stop fullscreen mpv video playback; video pauses 3D rendering and cabin audio.
-            self.video = None;
-            self.sound = None;
-            if let Some(v) = video_for(&a) {
-                self.video = Some(v);
+            // Start or stop fullscreen mpv/ffplay video or audio stream immediately.
+            let prev_tracks = self.args.tracks.clone();
+            let prev_video = self.args.video.clone();
+            let prev_vol = self.args.volume;
+            let prev_blank = self.args.blank;
+            if a.video.is_some() {
                 a.blank = true;
-            } else {
-                self.sound = sound_for(&a);
             }
+            let media_changed = a.video != prev_video || a.tracks != prev_tracks || (a.volume - prev_vol).abs() > 0.01 || a.blank != prev_blank;
+            if media_changed {
+                self.video = None;
+                self.sound = None;
+                if let Some(v) = video_for(&a) {
+                    self.video = Some(v);
+                    a.blank = true;
+                } else {
+                    self.sound = sound_for(&a);
+                }
+            }
+            (self.args.tracks, self.args.video, self.args.volume, self.args.blank) = (a.tracks.clone(), a.video.clone(), a.volume, a.blank);
             self.blank_flag.store(a.blank, std::sync::atomic::Ordering::Relaxed);
-            eprintln!("aero-rs: wall v{} ({}) due in {:.1}s", w.version, a.place, due - now);
-            // Never drop a field silently: say it here and on /admin, where a pane's last error shows.
             if let Some(o) = &a.wall {
                 report_unmet(&w, o);
             }
-            self.next_place = Some(a.place.clone());
-            self.next = Some((due, std::thread::spawn(move || Scene::load(&a))));
+            // Fast path: if `place`, `weather`, and `scale` match the already-loaded 3D scene,
+            // apply clock, altitude, parallax, projection mode, blind/standby, and gains LIVE in 0 ms!
+            let needs_reload = self.scene.as_ref().is_none_or(|s| {
+                let target_weather = a.weather.as_deref().unwrap_or(s.weather.name);
+                s.place != a.place || s.weather.name != target_weather || (s.scale - a.scale).abs() > 0.01
+            });
+            if !needs_reload {
+                if let Some(s) = self.scene.as_mut() {
+                    s.live = a.live;
+                    if !a.live {
+                        s.set_clock(a.clock);
+                    }
+                    s.alt = a.alt;
+                    s.yaw = a.yaw;
+                    s.yaw_deg = a.yaw_deg;
+                    s.seat_spread = a.seat_spread;
+                    s.groups = a.groups;
+                    s.haze_mix = a.haze_mix;
+                    s.glow = a.glow;
+                    s.blank = a.blank;
+                    s.blind_mode = a.blind_mode;
+                    s.projection = a.projection;
+                    self.touch.target = if a.blind_mode { 1.0 } else { 0.0 };
+                }
+                eprintln!("aero-rs: wall v{} applied live in-place ({})", w.version, a.place);
+            } else {
+                eprintln!("aero-rs: wall v{} ({}) due in {:.1}s", w.version, a.place, due - now);
+                self.next_place = Some(a.place.clone());
+                self.next = Some((due, std::thread::spawn(move || Scene::load(&a))));
+            }
         }
         // main.ts: every 10-minute slot is a fresh flight (a new city when following the rotation, new
         // weather, a new track). The next visit is built ahead and swapped in on the slot's second, the
@@ -2135,7 +2228,23 @@ impl ApplicationHandler for App {
                 el.exit();
             }
             WindowEvent::KeyboardInput { event: KeyEvent { logical_key: Key::Character(ref ch), state: ElementState::Pressed, .. }, .. } if ch.eq_ignore_ascii_case("q") => {
-                self.toggle_qr(45);
+                self.toggle_qr(90);
+            }
+            WindowEvent::KeyboardInput { event: KeyEvent { logical_key: Key::Character(ref ch), state: ElementState::Pressed, .. }, .. } if ch.eq_ignore_ascii_case("o") || ch.eq_ignore_ascii_case("a") => {
+                self.open_admin_browser();
+            }
+            WindowEvent::KeyboardInput { event: KeyEvent { logical_key: Key::Character(ref ch), state: ElementState::Pressed, .. }, .. } if ch.eq_ignore_ascii_case("p") => {
+                if let Some(s) = self.scene.as_mut() {
+                    s.projection = !s.projection;
+                    self.args.projection = s.projection;
+                    eprintln!("aero-rs: display mode -> {}", if s.projection { "Projection Surface (borderless)" } else { "Cabin Window (bezel)" });
+                }
+            }
+            WindowEvent::KeyboardInput { event: KeyEvent { logical_key: Key::Character(ref ch), state: ElementState::Pressed, .. }, .. } if ch.eq_ignore_ascii_case("w") => {
+                if let Some(s) = self.scene.as_mut() {
+                    s.show_wing = !s.show_wing;
+                    eprintln!("aero-rs: wing visible={}", s.show_wing);
+                }
             }
             // Standalone/windowed preview shortcuts (disabled on wall-synced kiosk panes).
             WindowEvent::KeyboardInput { event: KeyEvent { logical_key, state: ElementState::Pressed, .. }, .. } if !self.args.wall_locked => match logical_key {
@@ -2257,7 +2366,8 @@ impl ApplicationHandler for App {
                     wgpu::CurrentSurfaceTexture::Success(t) | wgpu::CurrentSurfaceTexture::Suboptimal(t) => t,
                     wgpu::CurrentSurfaceTexture::Occluded => {
                         // Window is behind another app or minimized (common at launch on macOS):
-                        // wait calmly instead of counting it as a lost GPU surface.
+                        // flag occluded so the watchdog never mistakes this for a wedged GPU!
+                        self.occluded_flag.store(true, std::sync::atomic::Ordering::Relaxed);
                         std::thread::sleep(std::time::Duration::from_millis(100));
                         window.request_redraw();
                         return;
@@ -2279,6 +2389,7 @@ impl ApplicationHandler for App {
                     }
                 };
                 self.lost = 0;
+                self.occluded_flag.store(false, std::sync::atomic::Ordering::Relaxed);
                 // CPU ms: from a free swapchain image to submitted work, vsync wait excluded.
                 let cpu = Instant::now();
                 // A wall pane flies on the lead-locked clock so all 3 panes stay synced even without NTP.
@@ -2308,11 +2419,15 @@ impl ApplicationHandler for App {
                 }
                 let apply_overlays = |mut f: FrameUniform, show_qr: bool| {
                     f.ui = [ui[0], ui[1], ui[2], f.ui[3]];
+                    let proj_flag = f.qr[7][2];
+                    let wing_flag = f.qr[7][3];
                     if show_qr
                         && let Some(mut q) = self.qr_bits
                         && self.qr_until.is_some_and(|u| Instant::now() < u)
                     {
                         q[7][1] = 1;
+                        q[7][2] = proj_flag;
+                        q[7][3] = wing_flag;
                         f.qr = q;
                     }
                     if let Some(p) = self.next_place.as_ref().filter(|p| **p != scene.place) {
@@ -2326,8 +2441,8 @@ impl ApplicationHandler for App {
                 let out_view = frame.texture.create_view(&Default::default());
                 if self.args.triptych {
                     let f_l = apply_overlays(scene.frame_pane(sec, pw, ph, Some(-1)), false);
-                    let f_c = apply_overlays(scene.frame_pane(sec, pw, ph, Some(0)), false);
-                    let f_r = apply_overlays(scene.frame_pane(sec, pw, ph, Some(1)), true);
+                    let f_c = apply_overlays(scene.frame_pane(sec, pw, ph, Some(0)), true);
+                    let f_r = apply_overlays(scene.frame_pane(sec, pw, ph, Some(1)), false);
                     let cards = scene.cards(sec, f_c.eye);
                     r.draw_triptych(&out_view, cfg.width, cfg.height, &[f_l, f_c, f_r], cards, allow_bloom);
                 } else {
@@ -2438,7 +2553,9 @@ fn watchdog_and_heartbeat(
     status_origin: Option<String>,
     frames: std::sync::Arc<std::sync::atomic::AtomicU32>,
     blank: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    occluded: std::sync::Arc<std::sync::atomic::AtomicBool>,
 ) {
+    let under_systemd = std::env::var_os("NOTIFY_SOCKET").is_some();
     if let Some(o) = status_origin.clone() {
         let hook = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |info| {
@@ -2457,10 +2574,11 @@ fn watchdog_and_heartbeat(
             let n = frames.swap(0, std::sync::atomic::Ordering::Relaxed);
             accum_frames = accum_frames.saturating_add(n);
             let is_blank = blank.load(std::sync::atomic::Ordering::Relaxed);
-            if n > 0 || is_blank {
+            let is_occluded = occluded.load(std::sync::atomic::Ordering::Relaxed);
+            if n > 0 || is_blank || is_occluded {
                 stalled_ticks = 0;
                 notify_systemd("WATCHDOG=1");
-            } else {
+            } else if under_systemd {
                 stalled_ticks += 1;
                 if stalled_ticks >= 4 {
                     let msg = "aero-rs: renderer wedged (0 frames for 60s), exiting for systemd restart";
@@ -2540,22 +2658,26 @@ fn main() {
         }
         None => (a, None, None),
     };
-    // Build the scannable LAN `/admin` QR code (pointing to this Pi/Mac or the discovered lead Pi).
+    // Build the scannable LAN QR code (`/` serves `/admin` directly -> shorter 24-byte crisp QR!).
     let lan_ip = qr::local_lan_ip();
-    let admin_url = if let Some(port) = bound_port {
-        format!("http://{lan_ip}:{port}/admin")
+    let (admin_url, local_admin_url) = if let Some(port) = bound_port {
+        (format!("http://{lan_ip}:{port}"), format!("http://127.0.0.1:{port}/admin"))
     } else if let Some(ref w) = a.wall {
         let port = wall::origin_port(w);
         let host = w.strip_prefix("http://").unwrap_or(w).split(':').next().unwrap_or(&lan_ip);
         let real_host = if host == "127.0.0.1" || host == "localhost" { lan_ip.as_str() } else { host };
-        format!("http://{real_host}:{port}/admin")
+        (format!("http://{real_host}:{port}"), format!("http://{host}:{port}/admin"))
     } else {
-        format!("http://{lan_ip}:3000/admin")
+        (format!("http://{lan_ip}:3000"), "http://127.0.0.1:3000/admin".into())
     };
-    eprintln!("aero-rs: triple-click/tap (or press Q) for QR remote -> {admin_url}");
+    let mdns_note = qr::local_mdns_host().map_or_else(String::new, |h| {
+        let p = bound_port.unwrap_or(3000);
+        format!(" (or http://{h}:{p})")
+    });
+    eprintln!("aero-rs: QR remote -> {admin_url}{mdns_note} | triple-click, press Q (toggle QR), or press O / click QR (open browser)");
     let qr_bits = qr::encode_uniform(&admin_url, true);
-    // Show QR for 12s on standalone launch so a phone can scan immediately; press Q anytime to toggle.
-    let qr_until = (!a.wall_locked && qr_bits.is_some()).then(|| Instant::now() + std::time::Duration::from_secs(12));
+    // Show QR for 25s on launch so a phone (or click) can open `/admin` right away; triple-click or press Q anytime.
+    let qr_until = (!a.wall_locked && qr_bits.is_some()).then(|| Instant::now() + std::time::Duration::from_secs(25));
 
     let video = video_for(&a);
     if video.is_some() {
@@ -2563,8 +2685,9 @@ fn main() {
     }
     let frames = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
     let blank_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(a.blank));
+    let occluded_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     if a.status.is_some() || std::env::var("NOTIFY_SOCKET").is_ok() {
-        watchdog_and_heartbeat(a.status.clone(), frames.clone(), blank_flag.clone());
+        watchdog_and_heartbeat(a.status.clone(), frames.clone(), blank_flag.clone(), occluded_flag.clone());
     }
     let slot_now = wall.as_ref().map_or_else(unix_now, wall::WallSync::wall_now);
     let el = EventLoop::new().expect("event loop");
@@ -2586,6 +2709,7 @@ fn main() {
         next_place: None,
         frames,
         blank_flag,
+        occluded_flag,
         notified_ready: false,
         touch: Touch::default(),
         sound,
@@ -2593,6 +2717,7 @@ fn main() {
         thermal: meter::ThermalGuard::new(),
         qr_bits,
         qr_until,
+        local_admin_url,
         wall_hold_triggered: false,
     };
     el.run_app(&mut app).expect("run");

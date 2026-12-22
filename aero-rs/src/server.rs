@@ -18,13 +18,14 @@
 
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
-use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::net::{Shutdown, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-const SCENE_APPLY_SEC: f64 = 5.0;
+const SCENE_APPLY_SEC: f64 = 3.5;
+const LIVE_APPLY_SEC: f64 = 0.0;
 const MAX_UPLOAD_BYTES: usize = 150 * 1024 * 1024; // 150 MB
 
 #[derive(Clone, Default)]
@@ -39,6 +40,8 @@ struct State {
     version: u64,
     panes: BTreeMap<String, PaneHealth>,
     media_dir: PathBuf,
+    port: u16,
+    mdns_host: Option<String>,
 }
 
 fn unix_sec() -> f64 {
@@ -164,7 +167,8 @@ pub fn start(preferred_port: u16) -> Option<u16> {
     })
     .to_string();
     let media_dir = default_media_dir();
-    let state = Arc::new(Mutex::new(State { wall_json: initial, version: 1, panes: BTreeMap::new(), media_dir }));
+    let mdns_host = crate::qr::local_mdns_host();
+    let state = Arc::new(Mutex::new(State { wall_json: initial, version: 1, panes: BTreeMap::new(), media_dir, port, mdns_host }));
     std::thread::spawn(move || {
         for stream in listener.incoming().flatten() {
             let st = Arc::clone(&state);
@@ -227,8 +231,43 @@ fn list_media(dir: &Path) -> Vec<Value> {
     items
 }
 
+fn parse_byte_range(head: &str, total: u64) -> Option<(u64, u64)> {
+    if total == 0 {
+        return None;
+    }
+    let range_val = head.lines().find_map(|l| {
+        let (k, v) = l.split_once(':')?;
+        k.trim().eq_ignore_ascii_case("range").then(|| v.trim())
+    })?;
+    let spec = range_val.strip_prefix("bytes=")?;
+    let (start_s, end_s) = spec.split(',').next()?.split_once('-')?;
+    if start_s.is_empty() {
+        let suffix: u64 = end_s.parse().ok()?;
+        let start = total.saturating_sub(suffix.max(1));
+        Some((start, total - 1))
+    } else {
+        let start: u64 = start_s.parse().ok()?;
+        let end: u64 = if end_s.is_empty() { total - 1 } else { end_s.parse().ok()? };
+        (start < total && start <= end).then_some((start, end.min(total - 1)))
+    }
+}
+
+fn finish_stream(s: &mut TcpStream) {
+    let _ = s.flush();
+    let _ = s.shutdown(Shutdown::Write);
+}
+
+/// Returns true only when `place`, `weather`, or `scale` changed (requiring a 3D scene rebuild).
+fn requires_scene_reload(prev_json: &str, next_json: &str) -> bool {
+    let (Some(a), Some(b)) = (crate::wall::parse(prev_json), crate::wall::parse(next_json)) else {
+        return true;
+    };
+    a.place != b.place || a.weather != b.weather || a.scale != b.scale
+}
+
 fn handle(mut s: TcpStream, state: &Arc<Mutex<State>>) {
-    let _ = s.set_read_timeout(Some(Duration::from_secs(30)));
+    let _ = s.set_nodelay(true);
+    let _ = s.set_read_timeout(Some(Duration::from_secs(15)));
     let _ = s.set_write_timeout(Some(Duration::from_secs(30)));
     let peer_ip = s.peer_addr().map_or_else(|_| "unknown".into(), |a| a.ip().to_string());
 
@@ -261,6 +300,16 @@ fn handle(mut s: TcpStream, state: &Arc<Mutex<State>>) {
             k.trim().eq_ignore_ascii_case("content-length").then(|| v.trim().parse().ok()).flatten()
         })
         .unwrap_or(0);
+
+    if method == "OPTIONS" {
+        let date = format_http_date(unix_sec() as u64);
+        let _ = write!(
+            s,
+            "HTTP/1.1 204 No Content\r\nDate: {date}\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, DELETE, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type, Range\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        );
+        finish_stream(&mut s);
+        return;
+    }
 
     // Media file upload streams directly to disk up to 150 MB
     if method == "POST" && path == "/api/media" {
@@ -306,7 +355,7 @@ fn handle(mut s: TcpStream, state: &Arc<Mutex<State>>) {
         return respond(&mut s, "200 OK", "application/json", resp.as_bytes());
     }
 
-    // Serve uploaded media files to local/LAN mpv & ffplay
+    // Serve uploaded media files to local/LAN mpv, ffplay & mobile Safari/Chrome (with HTTP 206 Byte-Range streaming)
     if method == "GET" && let Some(raw_id) = path.strip_prefix("/media/") {
         let decoded = url_decode(raw_id);
         let Some(safe_name) = sanitize_media_name(&decoded) else {
@@ -318,14 +367,27 @@ fn handle(mut s: TcpStream, state: &Arc<Mutex<State>>) {
             return respond(&mut s, "404 Not Found", "text/plain", b"media not found");
         };
         let Ok(meta) = file.metadata() else { return };
+        let total = meta.len();
         let date = format_http_date(unix_sec() as u64);
         let ctype = content_type_for(&safe_name);
-        let _ = write!(
-            s,
-            "HTTP/1.0 200 OK\r\nDate: {date}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nAccept-Ranges: none\r\nConnection: close\r\n\r\n",
-            meta.len()
-        );
-        let _ = std::io::copy(&mut file, &mut s);
+        if let Some((start, end)) = parse_byte_range(&head, total) {
+            if file.seek(SeekFrom::Start(start)).is_err() {
+                return;
+            }
+            let len = end - start + 1;
+            let _ = write!(
+                s,
+                "HTTP/1.1 206 Partial Content\r\nDate: {date}\r\nContent-Type: {ctype}\r\nContent-Length: {len}\r\nContent-Range: bytes {start}-{end}/{total}\r\nAccept-Ranges: bytes\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n"
+            );
+            let _ = std::io::copy(&mut file.take(len), &mut s);
+        } else {
+            let _ = write!(
+                s,
+                "HTTP/1.1 200 OK\r\nDate: {date}\r\nContent-Type: {ctype}\r\nContent-Length: {total}\r\nAccept-Ranges: bytes\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n"
+            );
+            let _ = std::io::copy(&mut file, &mut s);
+        }
+        finish_stream(&mut s);
         return;
     }
 
@@ -355,13 +417,18 @@ fn handle(mut s: TcpStream, state: &Arc<Mutex<State>>) {
                 Err(_) => return respond(&mut s, "500 Internal Server Error", "text/plain", b"lock error"),
             };
             let next_v = guard.version + 1;
-            let apply_at = (unix_sec() + SCENE_APPLY_SEC).ceil();
+            let probe = stamp_push(&body_str, next_v, unix_sec());
+            let Some(probe_json) = probe else {
+                return respond(&mut s, "400 Bad Request", "text/plain", b"invalid wall push");
+            };
+            let lead = if requires_scene_reload(&guard.wall_json, &probe_json) { SCENE_APPLY_SEC } else { LIVE_APPLY_SEC };
+            let apply_at = (unix_sec() + lead).ceil();
             match stamp_push(&body_str, next_v, apply_at) {
                 Some(stamped) => {
                     guard.version = next_v;
                     guard.wall_json = stamped.clone();
                     drop(guard);
-                    eprintln!("aero-rs: /admin pushed wall v{next_v}");
+                    eprintln!("aero-rs: /admin pushed wall v{next_v} (lead {lead:.1}s)");
                     respond(&mut s, "200 OK", "application/json", stamped.as_bytes());
                 }
                 None => respond(&mut s, "400 Bad Request", "text/plain", b"invalid wall push"),
@@ -396,6 +463,7 @@ fn handle(mut s: TcpStream, state: &Arc<Mutex<State>>) {
             respond(&mut s, "200 OK", "text/plain", b"ok");
         }
         ("GET", "/api/status") => {
+            let lan_ip = crate::qr::local_lan_ip();
             let payload = if let Ok(g) = state.lock() {
                 let wall_val: Value = serde_json::from_str(&g.wall_json).unwrap_or(Value::Null);
                 let panes: Vec<Value> = g
@@ -410,7 +478,9 @@ fn handle(mut s: TcpStream, state: &Arc<Mutex<State>>) {
                         })
                     })
                     .collect();
-                json!({ "wall": wall_val, "panes": panes }).to_string()
+                let lan_url = format!("http://{lan_ip}:{}", g.port);
+                let mdns_url = g.mdns_host.as_ref().map(|h| format!("http://{h}:{}", g.port));
+                json!({ "wall": wall_val, "panes": panes, "lanUrl": lan_url, "mdnsUrl": mdns_url }).to_string()
             } else {
                 "{}".into()
             };
@@ -424,10 +494,11 @@ fn respond(s: &mut TcpStream, status: &str, ctype: &str, body: &[u8]) {
     let date = format_http_date(unix_sec() as u64);
     let _ = write!(
         s,
-        "HTTP/1.0 {status}\r\nDate: {date}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 {status}\r\nDate: {date}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n",
         body.len()
     );
     let _ = s.write_all(body);
+    finish_stream(s);
 }
 
 const ADMIN_HTML: &str = r#"<!doctype html>
@@ -541,7 +612,8 @@ const ADMIN_HTML: &str = r#"<!doctype html>
     <button onclick="setAlt(5400)">High Cruise 5.4 km</button>
   </div>
   <div class="chips">
-    <button onclick="setMode(null)" id="mode-fly">Window Open (Fly)</button>
+    <button onclick="setMode(null)" id="mode-fly">✈ Cabin Window (Bezel)</button>
+    <button onclick="setMode('projection')" id="mode-proj">📽 Projection Surface (Borderless)</button>
     <button onclick="setMode('blind')" id="mode-blind">Pull Blinds Down</button>
     <button onclick="setMode('standby')" id="mode-standby">Standby Blackout</button>
     <button onclick="resetAll()">Reset All to Live Auto</button>
@@ -568,7 +640,8 @@ const ADMIN_HTML: &str = r#"<!doctype html>
 </section>
 
 <section>
-  <h2>Connected Panels on WiFi/LAN</h2>
+  <h2>Connected Panels &amp; Direct Addresses (Wired Ethernet or WiFi)</h2>
+  <div id="conn-urls" style="font-size:12px;color:var(--sub);margin-bottom:8px"></div>
   <div class="panes" id="panes">Listening for panel heartbeats…</div>
 </section>
 
@@ -630,6 +703,7 @@ function renderUI() {
   document.getElementById("clock-val").textContent = fmtClock(state.clock);
   document.getElementById("alt-auto").className = state.alt === null ? "active" : "";
   document.getElementById("mode-fly").className = state.mode === null ? "active" : "";
+  document.getElementById("mode-proj").className = state.mode === "projection" ? "active" : "";
   document.getElementById("mode-blind").className = state.mode === "blind" ? "active" : "";
   document.getElementById("mode-standby").className = state.mode === "standby" ? "active" : "";
 
@@ -731,6 +805,10 @@ async function poll() {
     if (d.wall && d.wall.version > 1) {
       document.getElementById("ver").textContent = "Wall v" + d.wall.version + (d.wall.media && d.wall.media.video ? " · 🎬 Video" : " · ✈ Flying");
     }
+    if (d.lanUrl) {
+      document.getElementById("conn-urls").innerHTML =
+        `LAN URL: <code>${d.lanUrl}</code>` + (d.mdnsUrl ? ` · mDNS: <code>${d.mdnsUrl}</code>` : "");
+    }
     if (d.panes && d.panes.length) {
       document.getElementById("panes").innerHTML = d.panes.map(p =>
         `<div class="pane"><strong>${p.ip}</strong> · ${p.fps.toFixed(1)} fps · ${p.ageSec}s ago${p.error ? ' · ⚠️ '+p.error : ''}</div>`
@@ -765,5 +843,13 @@ mod tests {
         .unwrap();
         let parsed = crate::wall::parse(&stamped).unwrap();
         assert_eq!(parsed.audio, vec!["https://ice1.somafm.com/dronezone-128-mp3"]);
+        assert_eq!(parse_byte_range("GET /media/a.mp4 HTTP/1.1\r\nRange: bytes=100-199\r\n", 1000), Some((100, 199)));
+        assert_eq!(parse_byte_range("GET /media/a.mp4 HTTP/1.1\r\nRange: bytes=900-\r\n", 1000), Some((900, 999)));
+        assert_eq!(parse_byte_range("GET /media/a.mp4 HTTP/1.1\r\nRange: bytes=-250\r\n", 1000), Some((750, 999)));
+        let base = stamp_push(r#"{"place":"dubai","weather":"fair","clock":17.5}"#, 1, 100.0).unwrap();
+        let live_edit = stamp_push(r#"{"place":"dubai","weather":"fair","clock":22.0,"mode":"projection"}"#, 2, 100.0).unwrap();
+        let city_edit = stamp_push(r#"{"place":"mumbai","weather":"fair","clock":22.0}"#, 3, 100.0).unwrap();
+        assert!(!requires_scene_reload(&base, &live_edit));
+        assert!(requires_scene_reload(&base, &city_edit));
     }
 }

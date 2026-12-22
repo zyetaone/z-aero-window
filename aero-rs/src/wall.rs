@@ -15,7 +15,7 @@ use std::sync::mpsc::{channel, Receiver};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-const POLL: Duration = Duration::from_secs(5);
+const POLL: Duration = Duration::from_secs(1);
 const TIMEOUT: Duration = Duration::from_secs(2);
 /// main.ts MAX_WAIT_MS: a push never waits more than LEAD_SEC + 5 s, whatever its applyAt says.
 pub const MAX_WAIT_SEC: f64 = 15.0;
@@ -137,7 +137,7 @@ pub fn parse(body: &str) -> Option<Wall> {
         glow: num(g("glow"), 0.0, 1.0).ok()?,
         scale: num(f("scale"), 1.0, 3.0).ok()?,
         video: media_id(media.and_then(|m| m.get("video"))).ok()?,
-        mode: name(f("mode"), |s| s == "blind" || s == "standby").ok()?,
+        mode: name(f("mode"), |s| matches!(s, "blind" | "standby" | "projection")).ok()?,
         audio,
         volume: num(g("volume"), 0.0, 1.0).ok()?,
         yaw_deg: num(f("yawDeg"), 0.0, 40.0).ok()?,
@@ -267,7 +267,7 @@ fn get_with_time(origin: &str) -> Option<(String, Option<f64>)> {
     s.set_read_timeout(Some(TIMEOUT)).ok()?;
     s.set_write_timeout(Some(TIMEOUT)).ok()?;
     let t0 = local_unix_now();
-    write!(s, "GET /api/wall HTTP/1.0\r\nHost: {host}\r\nConnection: close\r\n\r\n").ok()?;
+    write!(s, "GET /api/wall HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n").ok()?;
     let mut buf = String::new();
     s.take(64 * 1024).read_to_string(&mut buf).ok()?;
     let t1 = local_unix_now();
@@ -303,7 +303,7 @@ pub fn post(origin: &str, path: &str, body: &str) -> Option<()> {
     let mut s = TcpStream::connect_timeout(&addr.to_socket_addrs().ok()?.next()?, TIMEOUT).ok()?;
     s.set_read_timeout(Some(TIMEOUT)).ok()?;
     s.set_write_timeout(Some(TIMEOUT)).ok()?;
-    write!(s, "POST {path} HTTP/1.0\r\nHost: {host}\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).ok()?;
+    write!(s, "POST {path} HTTP/1.1\r\nHost: {host}\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).ok()?;
     let mut buf = [0u8; 64];
     s.read(&mut buf).ok().map(|_| ())
 }
