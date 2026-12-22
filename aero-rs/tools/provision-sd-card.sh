@@ -262,6 +262,8 @@ sed \
 	"$SRC/aero-rs.service" > /etc/systemd/system/aero-rs.service
 
 systemctl daemon-reload
+systemctl set-default multi-user.target || true
+systemctl disable --now lightdm.service 2>/dev/null || true
 systemctl disable getty@tty1.service || true
 systemctl disable --now aero-wifi-portal.service 2>/dev/null || true
 systemctl enable aero-xserver.service aero-rs.service aero-rs-updater.timer
@@ -343,6 +345,37 @@ if ! grep -q "firstboot-aero-rs.sh" "$BOOTFS/user-data"; then
 	cat >> "$BOOTFS/user-data" <<'YAML'
   - [ /bin/bash, -c, "if [ -x /boot/firmware/aero-rs/firstboot-aero-rs.sh ]; then /boot/firmware/aero-rs/firstboot-aero-rs.sh; elif [ -x /boot/aero-rs/firstboot-aero-rs.sh ]; then /boot/aero-rs/firstboot-aero-rs.sh; fi" ]
 YAML
+fi
+
+# Bump cloud-init instance-id in BOTH meta-data and cmdline.txt (`ds=nocloud;i=...`) so even an SD card
+# that was previously booted in Raspberry Pi OS ALWAYS re-runs cloud-init `runcmd` (`firstboot-aero-rs.sh`)!
+NEW_IID="aero-rs-$(date +%s)"
+if [[ -f "$BOOTFS/meta-data" ]]; then
+	[[ -f "$BOOTFS/meta-data.aero-orig" ]] || cp -p "$BOOTFS/meta-data" "$BOOTFS/meta-data.aero-orig"
+	python3 - "$BOOTFS/meta-data" "$NEW_IID" <<'PY'
+import re, sys
+p, iid = sys.argv[1], sys.argv[2]
+txt = open(p, "r", encoding="utf-8").read()
+if re.search(r'^instance-id:', txt, flags=re.M):
+    txt = re.sub(r'^instance-id:\s*.*$', f'instance-id: {iid}', txt, count=1, flags=re.M)
+else:
+    txt = f"instance-id: {iid}\n" + txt
+open(p, "w", encoding="utf-8").write(txt)
+PY
+fi
+if [[ -f "$BOOTFS/cmdline.txt" ]] && grep -q "ds=nocloud" "$BOOTFS/cmdline.txt"; then
+	[[ -f "$BOOTFS/cmdline.txt.aero-orig" ]] || cp -p "$BOOTFS/cmdline.txt" "$BOOTFS/cmdline.txt.aero-orig"
+	python3 - "$BOOTFS/cmdline.txt" "$NEW_IID" <<'PY'
+import re, sys
+p, iid = sys.argv[1], sys.argv[2]
+txt = open(p, "r", encoding="utf-8").read()
+if re.search(r'ds=nocloud;i=[^\s]+', txt):
+    txt = re.sub(r'ds=nocloud;i=[^\s]+', f'ds=nocloud;i={iid}', txt, count=1)
+else:
+    txt = re.sub(r'ds=nocloud', f'ds=nocloud;i={iid}', txt, count=1)
+open(p, "w", encoding="utf-8").write(txt)
+PY
+	echo "==> Bumped cloud-init instance-id -> ${NEW_IID} (forces firstboot-aero-rs.sh even on previously booted SD cards)"
 fi
 
 dot_clean -m "$BOOTFS" 2>/dev/null || true

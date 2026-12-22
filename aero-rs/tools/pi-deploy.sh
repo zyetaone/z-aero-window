@@ -213,7 +213,13 @@ else
 	echo "==> Keeping existing /etc/default/aero-rs"
 fi
 
-# Stop legacy Chromium kiosk & legacy Balena wifi-portal if present so only Xorg + aero-rs run
+# Stop Raspberry Pi OS Desktop (`lightdm`), legacy Chromium kiosk & Balena wifi-portal if present so only Xorg + aero-rs run
+if systemctl is-enabled --quiet lightdm.service 2>/dev/null || systemctl is-active --quiet lightdm.service 2>/dev/null; then
+	echo "==> Switching from Raspberry Pi OS Desktop (lightdm) to bare Aero Window kiosk..."
+	sudo systemctl set-default multi-user.target || true
+	sudo systemctl disable --now lightdm.service || true
+	sudo systemctl restart aero-xserver.service || true
+fi
 if systemctl is-active --quiet aero-kiosk 2>/dev/null; then
 	echo "==> Stopping legacy Chromium aero-kiosk service..."
 	sudo systemctl disable --now aero-kiosk || true
