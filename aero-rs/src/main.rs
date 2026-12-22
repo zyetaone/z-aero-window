@@ -338,7 +338,7 @@ impl Args {
 }
 
 fn unix_now() -> f64 {
-    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64())
+    server::adjusted_unix_sec()
 }
 
 #[repr(C)]
@@ -2482,6 +2482,9 @@ impl App {
     /// A wall push: build its scene off the render thread now; swap it in on applyAt (main.ts
     /// reloads then, under its blind). In-process `/admin` pushes arrive in 0 ms via `server_handle`.
     fn changeover(&mut self) {
+        if let Some(ref srv) = self.server_handle {
+            srv.poll_schedule();
+        }
         let now = self.wall_now();
         let in_proc = self.server_handle.as_ref().and_then(server::ServerHandle::take_live_push);
         let net_push = self.wall.as_ref().and_then(|ws| ws.rx.try_iter().last());

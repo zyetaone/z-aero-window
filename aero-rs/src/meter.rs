@@ -12,6 +12,38 @@ use std::io::Write;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+/// Public hardware health snapshot exposed to `/admin` (`/api/system`) for post-handover diagnostics.
+#[derive(Clone, Default)]
+pub struct SystemVitals {
+    pub temp_c: Option<f64>,
+    pub fan_rpm: Option<f64>,
+    pub power_w: Option<f64>,
+    pub throttled: String,
+    pub undervolt_now: bool,
+    pub throttled_now: bool,
+    pub external_shed: bool,
+}
+
+pub fn vitals_snapshot() -> SystemVitals {
+    let t = telemetry();
+    let raw = std::process::Command::new("vcgencmd")
+        .arg("get_throttled")
+        .output()
+        .ok()
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().trim_start_matches("throttled=").to_string())
+        .unwrap_or_else(|| "n/a".into());
+    let bits = u32::from_str_radix(raw.trim_start_matches("0x"), 16).unwrap_or(0);
+    SystemVitals {
+        temp_c: t.temp_c,
+        fan_rpm: t.fan_rpm,
+        power_w: t.power_w,
+        throttled: throttle_flags(&raw),
+        undervolt_now: (bits & 0x1) != 0,
+        throttled_now: (bits & 0xe) != 0,
+        external_shed: t.external_shed,
+    }
+}
+
 /// Cached board telemetry sampled once per second on a background thread so the render thread
 /// never blocks on `/sys` reads, `/run/aero/thermal.json`, or spawning `vcgencmd pmic_read_adc`.
 #[derive(Clone, Copy, Default)]

@@ -1,0 +1,5 @@
+# Mount any USB pendrive read-only at /media/aero and trigger zero-touch firmware/media/WiFi import.
+# Read-only (`ro,noatime,nofail`) guarantees pulling the pendrive out without unmounting can NEVER
+# corrupt the operator's USB drive or leave stale mount units behind.
+ACTION=="add", SUBSYSTEM=="block", ENV{ID_BUS}=="usb", ENV{ID_FS_TYPE}!="", RUN+="/usr/bin/systemd-mount --no-block --collect --options ro,noatime,nofail /dev/%k /media/aero", TAG+="systemd", ENV{SYSTEMD_WANTS}="aero-rs-usb-update.service"
+ACTION=="remove", SUBSYSTEM=="block", ENV{ID_BUS}=="usb", RUN+="/usr/bin/systemd-umount /media/aero"

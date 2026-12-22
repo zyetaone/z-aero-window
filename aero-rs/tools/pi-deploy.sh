@@ -24,10 +24,12 @@ TARGET=""
 ROLE="solo"
 CUSTOM_ARGS=""
 UPDATE_URL=""
+HARDEN=0
 
 while [[ $# -gt 0 ]]; do
 	case "$1" in
 		--build-only) BUILD_ONLY=1; shift ;;
+		--harden) HARDEN=1; shift ;;
 		--role) ROLE="$2"; shift 2 ;;
 		--args) CUSTOM_ARGS="$2"; shift 2 ;;
 		--update-url) UPDATE_URL="$2"; shift 2 ;;
@@ -48,8 +50,8 @@ done
 case "$ROLE" in
 	solo)   DEFAULT_ARGS="--place hyderabad --clock live" ;;
 	center) DEFAULT_ARGS="--role center --serve 3000" ;;
-	left)   DEFAULT_ARGS="--role left --wall auto --audio 0" ;;
-	right)  DEFAULT_ARGS="--role right --wall auto --audio 0" ;;
+	left)   DEFAULT_ARGS="--role left --wall auto --audio 0"; UPDATE_URL="${UPDATE_URL:-http://aero-center.local:3000/api/firmware/manifest.json}" ;;
+	right)  DEFAULT_ARGS="--role right --wall auto --audio 0"; UPDATE_URL="${UPDATE_URL:-http://aero-center.local:3000/api/firmware/manifest.json}" ;;
 	*) echo "invalid --role '$ROLE' (expected solo|left|center|right)" >&2; exit 1 ;;
 esac
 AERO_ARGS="${CUSTOM_ARGS:-$DEFAULT_ARGS}"
@@ -74,14 +76,19 @@ echo "==> Cross-building aero-rs for Raspberry Pi 5 (aarch64-unknown-linux-gnu.2
 cargo zigbuild --release --target aarch64-unknown-linux-gnu.2.36
 
 mkdir -p dist
+REV="$(git rev-parse --short HEAD)$(git status --porcelain -- . | grep -q . && echo +dirty || true)"
+echo "$REV" > dist/VERSION
 cp target/aarch64-unknown-linux-gnu/release/aero-rs \
 	tools/run.sh \
 	tools/aero-rs.service \
 	tools/aero-rs-updater.sh \
 	tools/aero-rs-updater.service \
 	tools/aero-rs-updater.timer \
+	tools/99-aero-rs-usb.rules \
+	tools/aero-rs-usb-update.service \
+	tools/aero-rs-usb-update.sh \
+	tools/harden-pi5.sh \
 	dist/
-REV="$(git rev-parse --short HEAD)$(git status --porcelain -- . | grep -q . && echo +dirty || true)"
 echo "==> Built dist/aero-rs ($REV)"
 
 if [[ "$BUILD_ONLY" -eq 1 ]]; then
@@ -94,13 +101,14 @@ PI_USER="${TARGET%%@*}"
 echo "==> Copying bundle to $TARGET:~/aero-rs-deploy/ (role=${ROLE}) ..."
 rsync -a --partial dist/ "$TARGET:aero-rs-deploy/"
 
-echo "==> Installing systemd kiosk + OTA updater on $TARGET ..."
-ssh -t "$TARGET" bash -s -- "$PI_USER" "$AERO_ARGS" "$UPDATE_URL" "$REV" <<'EOF'
+echo "==> Installing systemd kiosk + OTA/USB updater on $TARGET ..."
+ssh -t "$TARGET" bash -s -- "$PI_USER" "$AERO_ARGS" "$UPDATE_URL" "$REV" "$HARDEN" <<'EOF'
 set -euo pipefail
 PI_USER="$1"
 AERO_ARGS="$2"
 UPDATE_URL="$3"
 REV="$4"
+HARDEN="$5"
 
 # Check required Vulkan, X11, and Audio/Video player runtime packages
 MISSING=()
@@ -108,6 +116,7 @@ MISSING=()
 /sbin/ldconfig -p | grep -q 'libvulkan.so.1' || MISSING+=(libvulkan1)
 [[ -f /usr/share/vulkan/icd.d/broadcom_icd.aarch64.json ]] || MISSING+=(mesa-vulkan-drivers)
 command -v mpv >/dev/null 2>&1 || MISSING+=(mpv)
+command -v ffmpeg >/dev/null 2>&1 || MISSING+=(ffmpeg)
 if [[ ${#MISSING[@]} -gt 0 ]]; then
 	echo "==> Installing missing Pi 5 runtime packages: ${MISSING[*]}"
 	sudo apt-get update -qq
@@ -116,8 +125,22 @@ fi
 
 sudo install -m 0755 "$HOME/aero-rs-deploy/aero-rs" /usr/local/bin/aero-rs
 sudo install -m 0755 "$HOME/aero-rs-deploy/aero-rs-updater.sh" /usr/local/bin/aero-rs-updater.sh
-sudo mkdir -p /var/lib/aero-rs
+sudo install -m 0755 "$HOME/aero-rs-deploy/aero-rs-usb-update.sh" /usr/local/bin/aero-rs-usb-update.sh
+sudo install -m 0755 "$HOME/aero-rs-deploy/harden-pi5.sh" /usr/local/bin/aero-rs-harden.sh
+sudo mkdir -p /var/lib/aero-rs/media /media/aero
+sudo chown -R "${PI_USER}:${PI_USER}" /var/lib/aero-rs
 echo "$REV" | sudo tee /var/lib/aero-rs/version >/dev/null
+
+# Scoped passwordless sudoers so `/admin` OTA, firmware upload, rollback, clock-sync & reboot work cleanly
+sudo tee /etc/sudoers.d/aero-rs >/dev/null <<SUDO
+${PI_USER} ALL=(root) NOPASSWD: /usr/local/bin/aero-rs-updater.sh, /bin/systemctl restart aero-rs.service, /bin/systemctl reboot, /bin/date -u -s *
+SUDO
+sudo chmod 0440 /etc/sudoers.d/aero-rs
+
+# USB pendrive zero-touch auto-mount & updater
+sudo install -m 0644 "$HOME/aero-rs-deploy/99-aero-rs-usb.rules" /etc/udev/rules.d/99-aero-rs-usb.rules
+sudo install -m 0644 "$HOME/aero-rs-deploy/aero-rs-usb-update.service" /etc/systemd/system/aero-rs-usb-update.service
+sudo udevadm control --reload-rules || true
 
 # Customize User/Group/XAUTHORITY for the SSH user
 sed \
@@ -145,6 +168,10 @@ fi
 if systemctl is-active --quiet aero-kiosk 2>/dev/null; then
 	echo "==> Stopping legacy Chromium aero-kiosk service..."
 	sudo systemctl disable --now aero-kiosk || true
+fi
+
+if [[ "$HARDEN" -eq 1 ]]; then
+	sudo /usr/local/bin/aero-rs-harden.sh
 fi
 
 sudo systemctl daemon-reload

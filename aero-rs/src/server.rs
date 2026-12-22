@@ -1,34 +1,50 @@
-//! Built-in zero-dependency HTTP Wall, Media Streamer & `/admin` Remote Server (`--serve <port>`).
+//! Built-in zero-dependency HTTP Wall, Media Streamer, 4-Tab `/admin` Console & Post-Handover
+//! Firmware / USB / Fleet Updater (`--serve <port>`).
 //!
-//! Runs on the `center` Raspberry Pi (or standalone Pi/Mac) so scanning the on-glass QR code with
-//! any phone on the same WiFi opens `http://<lan-ip>:<port>/admin` to control:
-//! - All 3 cabin panels (curated experiences, 9 cities, 8 weather regimes, solar clock, altitude)
-//! - Remote Audio Output Player (internet radio streams, custom MP3/HLS/YouTube URLs, or phone file uploads)
-//! - Remote Fullscreen Video Player (internet MP4/HLS/YouTube streams or phone video uploads)
-//!
-//! Routes:
-//! - `GET /` or `GET /admin`: Touch-friendly mobile web remote.
-//! - `GET /api/wall`: Versioned wall JSON polled by `left`, `center`, `right` (with RFC 7231 `Date:`).
-//! - `POST /api/wall`: Validate & publish a new push (`version += 1`, `applyAt = now + 3s` for media / `6s` for scene).
-//! - `GET /api/media`: List uploaded audio & video files stored on this Pi.
-//! - `POST /api/media?name=<file>`: Upload an audio/video file (up to 150 MB) straight from a phone.
-//! - `DELETE /api/media?name=<file>`: Delete an uploaded file.
-//! - `GET /media/<file>`: Stream an uploaded audio/video file across the LAN to all panels.
-//! - `POST /api/fps` & `POST /api/error` & `GET /api/status`: Live 3-panel telemetry.
+//! Runs on the `center` Raspberry Pi (or standalone Pi/Mac) so scanning the on-glass QR code opens
+//! `http://<lan-ip>:<port>/admin` (protected by 4-digit Settings PIN, default `1234`) to control:
+//! - Tab 1 (`Cabin & Flight`): Window Blind Up/Down, Next City, 9 Experiences, 9 Cities, 8 Weathers,
+//!   Orbit Direction, Altitude-Coupled Speed, Altitude, Solar Clock, 737 Wing & Turbulence.
+//! - Tab 2 (`Sound & Video`): Live 24 kHz Cabin Synth, Internet Radio, Stream URLs, Phone Uploads,
+//!   USB Pendrive Media Import, and In-Glass / 3-Window HD Video Wall.
+//! - Tab 3 (`Wall & Schedule`): 3-Window FOV & Fuselage Seat Framing, Render Scale, Night City
+//!   Lighting Gains, and Automatic Daily Sleep / Wake Operating Schedule.
+//! - Tab 4 (`System & Updates`): Live Pi 5 Hardware Vitals (°C, Fan RPM, Power W, PSU Undervoltage),
+//!   3-Panel Fleet Health, Remote OTA Update, Air-Gapped Phone/Laptop Firmware Upload, Zero-Touch
+//!   USB Pendrive Update, 3-Pi LAN Firmware Cascade, A/B Rollback, Phone Clock Sync, PIN Change,
+//!   and Config JSON Backup/Restore.
 
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const SCENE_APPLY_SEC: f64 = 3.5;
 const LIVE_APPLY_SEC: f64 = 0.0;
-const MAX_UPLOAD_BYTES: usize = 150 * 1024 * 1024; // 150 MB
+const MAX_UPLOAD_BYTES: usize = 150 * 1024 * 1024; // 150 MB media
+const MAX_FIRMWARE_BYTES: usize = 40 * 1024 * 1024; // 40 MB ELF binary
 const MAX_CONNS: usize = 32;
+
+/// Global clock correction (seconds) applied when an air-gapped Pi without NTP/RTC syncs time from an `/admin` phone.
+static CLOCK_OFFSET_SEC: AtomicI64 = AtomicI64::new(0);
+
+fn boot_instant() -> Instant {
+    static BOOT: OnceLock<Instant> = OnceLock::new();
+    *BOOT.get_or_init(Instant::now)
+}
+
+pub fn adjusted_unix_sec() -> f64 {
+    let raw = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64());
+    (raw + CLOCK_OFFSET_SEC.load(Ordering::Relaxed) as f64).max(0.0)
+}
+
+fn unix_sec() -> f64 {
+    adjusted_unix_sec()
+}
 
 struct ConnGuard(Arc<AtomicUsize>);
 impl Drop for ConnGuard {
@@ -44,11 +60,134 @@ struct PaneHealth {
     last_error: Option<String>,
 }
 
+#[derive(Clone)]
+struct ApplianceSettings {
+    pin: Option<String>,
+    update_url: String,
+    schedule_enabled: bool,
+    sleep_hour: f64,
+    wake_hour: f64,
+    sleep_mode: String, // "blind" or "standby"
+    tz_offset_hours: f64,
+    clock_offset_sec: i64,
+}
+
+impl Default for ApplianceSettings {
+    fn default() -> Self {
+        Self {
+            pin: Some("1234".into()),
+            update_url: std::env::var("AERO_UPDATE_URL").unwrap_or_default(),
+            schedule_enabled: false,
+            sleep_hour: 22.5,
+            wake_hour: 6.5,
+            sleep_mode: "blind".into(),
+            tz_offset_hours: detect_local_tz_hours(),
+            clock_offset_sec: 0,
+        }
+    }
+}
+
+impl ApplianceSettings {
+    fn to_json(&self) -> Value {
+        json!({
+            "pin": self.pin,
+            "updateUrl": self.update_url,
+            "schedule": {
+                "enabled": self.schedule_enabled,
+                "sleepHour": self.sleep_hour,
+                "wakeHour": self.wake_hour,
+                "mode": self.sleep_mode,
+                "tzOffsetHours": self.tz_offset_hours,
+            },
+            "clockOffsetSec": self.clock_offset_sec,
+        })
+    }
+
+    fn load(path: &Path, default_pin: Option<String>) -> Self {
+        let mut s = Self { pin: default_pin, ..Self::default() };
+        let Ok(raw) = std::fs::read_to_string(path) else { return s };
+        let Ok(v) = serde_json::from_str::<Value>(&raw) else { return s };
+        if let Some(p) = v.get("pin") {
+            s.pin = p.as_str().filter(|x| !x.is_empty()).map(str::to_owned);
+        }
+        if let Some(u) = v.get("updateUrl").and_then(Value::as_str).filter(|u| !u.is_empty()) {
+            s.update_url = u.to_string();
+        }
+        if let Some(sc) = v.get("schedule").and_then(Value::as_object) {
+            if let Some(en) = sc.get("enabled").and_then(Value::as_bool) {
+                s.schedule_enabled = en;
+            }
+            if let Some(sh) = sc.get("sleepHour").and_then(Value::as_f64) {
+                s.sleep_hour = sh.clamp(0.0, 23.95);
+            }
+            if let Some(wh) = sc.get("wakeHour").and_then(Value::as_f64) {
+                s.wake_hour = wh.clamp(0.0, 23.95);
+            }
+            if let Some(m) = sc.get("mode").and_then(Value::as_str).filter(|m| matches!(*m, "blind" | "standby")) {
+                s.sleep_mode = m.to_string();
+            }
+            if let Some(tz) = sc.get("tzOffsetHours").and_then(Value::as_f64).filter(|x| (-14.0..=14.0).contains(x)) {
+                s.tz_offset_hours = tz;
+            }
+        }
+        if let Some(co) = v.get("clockOffsetSec").and_then(Value::as_i64) {
+            s.clock_offset_sec = co;
+        }
+        s
+    }
+}
+
+fn detect_local_tz_hours() -> f64 {
+    std::process::Command::new("date")
+        .arg("+%z")
+        .output()
+        .ok()
+        .and_then(|o| {
+            let s = String::from_utf8_lossy(&o.stdout).trim().to_string();
+            if s.len() >= 5 {
+                let sign = if s.starts_with('-') { -1.0 } else { 1.0 };
+                let hh: f64 = s[1..3].parse().ok()?;
+                let mm: f64 = s[3..5].parse().ok()?;
+                Some(sign * (hh + mm / 60.0))
+            } else {
+                None
+            }
+        })
+        .unwrap_or(5.5)
+}
+
+/// Pure function testing whether `local_hour` (`0.0..24.0`) falls inside `[sleep_hour, wake_hour)`.
+pub fn is_in_sleep_window(local_hour: f64, sleep_hour: f64, wake_hour: f64) -> bool {
+    if (sleep_hour - wake_hour).abs() < 0.01 {
+        return false;
+    }
+    let h = local_hour.rem_euclid(24.0);
+    if sleep_hour < wake_hour {
+        h >= sleep_hour && h < wake_hour
+    } else {
+        h >= sleep_hour || h < wake_hour
+    }
+}
+
+#[derive(Clone)]
+struct CachedFirmware {
+    path: PathBuf,
+    size: u64,
+    mtime_sec: u64,
+    sha256: String,
+    version: String,
+}
+
 struct State {
     wall_json: String,
     version: u64,
     live_push: Option<crate::wall::Wall>,
-    pin: Option<String>,
+    appliance: ApplianceSettings,
+    appliance_path: PathBuf,
+    last_sched_asleep: Option<bool>,
+    pre_sleep_mode: Option<String>,
+    update_status: String,
+    firmware_cache: Option<CachedFirmware>,
     panes: BTreeMap<String, PaneHealth>,
     media_dir: PathBuf,
     config_path: PathBuf,
@@ -56,8 +195,8 @@ struct State {
     mdns_host: Option<String>,
 }
 
-/// Handle to the in-process HTTP `/admin` & `/api/wall` server so local keyboard/mouse controls
-/// and `/admin` browser pushes stay two-way synchronized in < 16 ms without loopback lag.
+/// Handle to the in-process HTTP `/admin` & `/api/wall` server so local keyboard/mouse controls,
+/// `/admin` pushes, and daily operating schedules stay synchronized in < 16 ms.
 #[derive(Clone)]
 pub struct ServerHandle {
     pub port: u16,
@@ -78,9 +217,53 @@ impl ServerHandle {
         Some(next_v)
     }
 
-    /// Pop the latest `/admin` push directly in-process so the host renderer applies it on the very next frame.
+    /// Pop the latest `/admin` or schedule push directly in-process so the host renderer applies it on the very next frame.
     pub fn take_live_push(&self) -> Option<crate::wall::Wall> {
         self.state.lock().ok()?.live_push.take()
+    }
+
+    /// Evaluate the automatic daily Sleep/Wake schedule; triggers a wall push only on sleep/wake edge transitions.
+    pub fn poll_schedule(&self) {
+        let Ok(mut g) = self.state.lock() else { return };
+        if !g.appliance.schedule_enabled {
+            g.last_sched_asleep = None;
+            return;
+        }
+        let local_h = ((unix_sec() / 3600.0) + g.appliance.tz_offset_hours).rem_euclid(24.0);
+        let asleep = is_in_sleep_window(local_h, g.appliance.sleep_hour, g.appliance.wake_hour);
+        if g.last_sched_asleep == Some(asleep) {
+            return;
+        }
+        let was_some = g.last_sched_asleep.is_some();
+        g.last_sched_asleep = Some(asleep);
+        // Apply immediately when entering sleep, or when waking from a scheduled sleep!
+        let Ok(mut v) = serde_json::from_str::<Value>(&g.wall_json) else { return };
+        let Some(obj) = v.as_object_mut() else { return };
+        let cur_mode = obj.get("mode").and_then(Value::as_str).map(str::to_owned);
+        if asleep {
+            if !matches!(cur_mode.as_deref(), Some("blind" | "standby")) {
+                g.pre_sleep_mode = cur_mode;
+            }
+            let target_mode = g.appliance.sleep_mode.clone();
+            obj.insert("mode".into(), json!(target_mode));
+        } else if was_some && matches!(cur_mode.as_deref(), Some("blind" | "standby")) {
+            let restore = g.pre_sleep_mode.take();
+            obj.insert("mode".into(), restore.map_or(Value::Null, |m| json!(m)));
+        } else {
+            return;
+        }
+        let next_v = g.version + 1;
+        if let Ok(raw) = serde_json::to_string(&v)
+            && let Some(stamped) = stamp_push(&raw, next_v, unix_sec().ceil())
+        {
+            g.version = next_v;
+            g.wall_json = stamped.clone();
+            g.live_push = crate::wall::parse(&stamped);
+            let cfg_path = g.config_path.clone();
+            drop(g);
+            save_persisted_config(&cfg_path, &stamped);
+            eprintln!("aero-rs: schedule transition -> {} (v{next_v})", if asleep { "night sleep" } else { "morning wake" });
+        }
     }
 }
 
@@ -93,15 +276,249 @@ fn check_pin(head: &str, expected: Option<&str>) -> bool {
     got == Some(exp)
 }
 
-fn save_persisted_config(path: &Path, json_str: &str) {
-    let tmp = path.with_extension("json.tmp");
-    if std::fs::write(&tmp, json_str).is_ok() {
-        let _ = std::fs::rename(&tmp, path);
+/// Crash-safe atomic write (`create .tmp -> write_all -> fsync -> rename`) so sudden building power cuts
+/// never leave a 0-byte or truncated config file on flash/SSD.
+fn atomic_write_fsync(path: &Path, bytes: &[u8]) -> bool {
+    let tmp = path.with_extension("tmp");
+    let Ok(mut f) = std::fs::File::create(&tmp) else { return false };
+    if f.write_all(bytes).is_err() || f.sync_all().is_err() {
+        let _ = std::fs::remove_file(&tmp);
+        return false;
     }
+    drop(f);
+    std::fs::rename(&tmp, path).is_ok()
 }
 
-fn unix_sec() -> f64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64())
+fn save_persisted_config(path: &Path, json_str: &str) {
+    let _ = atomic_write_fsync(path, json_str.as_bytes());
+}
+
+/// Zero-dependency FIPS 180-4 SHA-256 implementation for firmware OTA / USB / LAN cascade verification.
+pub fn sha256_hex(data: &[u8]) -> String {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+        0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+        0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+        0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+        0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+        0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+        0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+    ];
+    let mut h: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+    ];
+    let bit_len = (data.len() as u64).wrapping_mul(8);
+    let rem = (data.len() + 9) % 64;
+    let pad_zeros = if rem == 0 { 0 } else { 64 - rem };
+    let total = data.len() + 1 + pad_zeros + 8;
+    let byte_at = |idx: usize| -> u8 {
+        if idx < data.len() {
+            data[idx]
+        } else if idx == data.len() {
+            0x80
+        } else if idx >= total - 8 {
+            bit_len.to_be_bytes()[idx - (total - 8)]
+        } else {
+            0
+        }
+    };
+    let mut w = [0u32; 64];
+    for chunk_start in (0..total).step_by(64) {
+        for (i, slot) in w.iter_mut().take(16).enumerate() {
+            let b = chunk_start + i * 4;
+            *slot = u32::from_be_bytes([byte_at(b), byte_at(b + 1), byte_at(b + 2), byte_at(b + 3)]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16].wrapping_add(s0).wrapping_add(w[i - 7]).wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let t1 = hh.wrapping_add(s1).wrapping_add(ch).wrapping_add(K[i]).wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let t2 = s0.wrapping_add(maj);
+            hh = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(t1);
+            d = c;
+            c = b;
+            b = a;
+            a = t1.wrapping_add(t2);
+        }
+        for (dst, add) in h.iter_mut().zip([a, b, c, d, e, f, g, hh]) {
+            *dst = dst.wrapping_add(add);
+        }
+    }
+    let mut out = String::with_capacity(64);
+    for word in h {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{word:08x}");
+    }
+    out
+}
+
+/// Validate that a firmware image is a genuine 64-bit little-endian Linux `aarch64` (`EM_AARCH64 = 0xB7`) ELF binary.
+pub fn verify_aarch64_elf(bytes: &[u8]) -> Result<(), &'static str> {
+    if bytes.len() < 512 * 1024 {
+        return Err("file too small (< 512 KB) to be an aero-rs binary");
+    }
+    if bytes.get(0..4) != Some(b"\x7fELF") {
+        return Err("not an ELF binary (missing \\x7fELF header)");
+    }
+    if bytes.get(4) != Some(&2) || bytes.get(5) != Some(&1) {
+        return Err("not a 64-bit little-endian ELF binary");
+    }
+    let machine = u16::from_le_bytes([bytes[18], bytes[19]]);
+    if machine != 0x00B7 {
+        return Err("ELF binary is not Raspberry Pi 5 aarch64 (EM_AARCH64)");
+    }
+    Ok(())
+}
+
+fn current_firmware_version() -> String {
+    for p in ["/var/lib/aero-rs/version", "dist/VERSION"] {
+        if let Ok(s) = std::fs::read_to_string(p) {
+            let t = s.trim();
+            if !t.is_empty() {
+                return t.to_string();
+            }
+        }
+    }
+    format!("v{}", env!("CARGO_PKG_VERSION"))
+}
+
+fn locate_aarch64_firmware() -> Option<PathBuf> {
+    for candidate in ["/usr/local/bin/aero-rs", "dist/aero-rs"] {
+        let p = PathBuf::from(candidate);
+        if let Ok(mut f) = std::fs::File::open(&p) {
+            let mut hdr = [0u8; 24];
+            if f.read_exact(&mut hdr).is_ok() && hdr[0..4] == *b"\x7fELF" && hdr[18] == 0xB7 && hdr[19] == 0x00 {
+                return Some(p);
+            }
+        }
+    }
+    None
+}
+
+fn cached_firmware_info(cache: &mut Option<CachedFirmware>) -> Option<CachedFirmware> {
+    let path = locate_aarch64_firmware()?;
+    let meta = std::fs::metadata(&path).ok()?;
+    let size = meta.len();
+    let mtime_sec = meta.modified().ok().and_then(|m| m.duration_since(UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs());
+    if let Some(c) = cache.as_ref()
+        && c.path == path
+        && c.size == size
+        && c.mtime_sec == mtime_sec
+    {
+        return Some(c.clone());
+    }
+    let bytes = std::fs::read(&path).ok()?;
+    verify_aarch64_elf(&bytes).ok()?;
+    let sha256 = sha256_hex(&bytes);
+    let ver_file = current_firmware_version();
+    let version = if ver_file.starts_with("v0.") { format!("{ver_file}-{}", &sha256[..8]) } else { ver_file };
+    let info = CachedFirmware { path, size, mtime_sec, sha256, version };
+    *cache = Some(info.clone());
+    Some(info)
+}
+
+fn disk_free_gb(dir: &Path) -> Option<f64> {
+    let out = std::process::Command::new("df").arg("-Pk").arg(dir).output().ok()?;
+    let line = String::from_utf8_lossy(&out.stdout).lines().nth(1)?.to_string();
+    let avail_kb: f64 = line.split_whitespace().nth(3)?.parse().ok()?;
+    Some(avail_kb / (1024.0 * 1024.0))
+}
+
+fn hostname_str() -> String {
+    std::fs::read_to_string("/etc/hostname")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(crate::qr::local_mdns_host)
+        .unwrap_or_else(|| "aero-window".into())
+}
+
+/// Discover mounted USB pendrive roots (`/media/aero`, `/run/media/*/*`, `/mnt/usb`, or macOS `/Volumes/*`).
+fn find_usb_roots() -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    for fixed in ["/media/aero", "/mnt/usb"] {
+        let p = PathBuf::from(fixed);
+        if p.is_dir() && std::fs::read_dir(&p).is_ok_and(|mut r| r.next().is_some()) {
+            roots.push(p);
+        }
+    }
+    for parent in ["/media", "/run/media"] {
+        if let Ok(rd) = std::fs::read_dir(parent) {
+            for e in rd.flatten() {
+                let p = e.path();
+                if p.is_dir() && p != Path::new("/media/aero") {
+                    if p.join("aero-update").is_dir() {
+                        roots.push(p);
+                    } else if let Ok(sub) = std::fs::read_dir(&p) {
+                        for s in sub.flatten() {
+                            if s.path().is_dir() {
+                                roots.push(s.path());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if cfg!(target_os = "macos")
+        && let Ok(rd) = std::fs::read_dir("/Volumes")
+    {
+        for e in rd.flatten() {
+            let p = e.path();
+            let name = e.file_name().to_string_lossy().into_owned();
+            if p.is_dir() && !name.starts_with("Macintosh") && !name.starts_with('.') && p.join("aero-update").is_dir() {
+                roots.push(p);
+            }
+        }
+    }
+    roots
+}
+
+fn inspect_usb() -> Value {
+    if let Some(root) = find_usb_roots().into_iter().next() {
+        let upd = if root.join("aero-update").is_dir() { root.join("aero-update") } else { root.clone() };
+        let has_fw = upd.join("aero-rs").is_file();
+        let has_cfg = upd.join("wall-config.json").is_file();
+        let has_wifi = upd.join("wifi.json").is_file();
+        let media_folder = if upd.join("media").is_dir() { upd.join("media") } else { upd.clone() };
+        let media_files: Vec<String> = std::fs::read_dir(&media_folder)
+            .ok()
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|e| {
+                let n = e.file_name().to_string_lossy().into_owned();
+                let l = n.to_ascii_lowercase();
+                let is_av = [".mp3", ".m4a", ".aac", ".wav", ".flac", ".ogg", ".mp4", ".mov", ".m4v", ".webm"]
+                    .iter()
+                    .any(|ext| l.ends_with(ext));
+                (!n.starts_with('.') && is_av).then_some(n)
+            })
+            .collect();
+        let ver = std::fs::read_to_string(upd.join("VERSION")).ok().map(|s| s.trim().to_string());
+        return json!({
+            "mounted": true,
+            "path": root.display().to_string(),
+            "hasFirmware": has_fw,
+            "firmwareVersion": ver,
+            "hasConfig": has_cfg,
+            "hasWifi": has_wifi,
+            "mediaCount": media_files.len(),
+            "mediaFiles": media_files,
+        });
+    }
+    json!({ "mounted": false })
 }
 
 fn default_media_dir() -> PathBuf {
@@ -224,13 +641,17 @@ pub fn default_wall_json(version: u64) -> String {
 }
 
 /// Start the HTTP controller on `preferred_port` (probing up to +10 ports if busy).
-/// Loads persisted `wall-config.json` when `load_persisted` is true, else seeds with `boot_seed_json`.
+/// Loads persisted `wall-config.json` & `appliance.json` when present.
 pub fn start(preferred_port: u16, boot_seed_json: Option<String>, load_persisted: bool, pin: Option<String>) -> Option<ServerHandle> {
+    let _ = boot_instant();
     let (port, listener) = (preferred_port..=preferred_port.saturating_add(10)).find_map(|p| {
         TcpListener::bind(("0.0.0.0", p)).ok().map(|l| (p, l))
     })?;
     let media_dir = default_media_dir();
     let config_path = media_dir.join("wall-config.json");
+    let appliance_path = media_dir.join(".appliance.json");
+    let appliance = ApplianceSettings::load(&appliance_path, pin);
+    CLOCK_OFFSET_SEC.store(appliance.clock_offset_sec, Ordering::Relaxed);
     let (initial, init_ver) = if load_persisted
         && let Ok(saved) = std::fs::read_to_string(&config_path)
         && let Some(stamped) = stamp_push(&saved, 2, 0.0)
@@ -247,7 +668,12 @@ pub fn start(preferred_port: u16, boot_seed_json: Option<String>, load_persisted
         wall_json: initial,
         version: init_ver,
         live_push: None,
-        pin,
+        appliance,
+        appliance_path,
+        last_sched_asleep: None,
+        pre_sleep_mode: None,
+        update_status: "Ready".into(),
+        firmware_cache: None,
         panes: BTreeMap::new(),
         media_dir,
         config_path,
@@ -312,7 +738,7 @@ fn list_media(dir: &Path) -> Vec<Value> {
                 return None;
             }
             let name = e.file_name().to_string_lossy().into_owned();
-            if name.starts_with('.') {
+            if name.starts_with('.') || name == "wall-config.json" || name.starts_with("staged-aero-rs") {
                 return None;
             }
             Some(json!({
@@ -360,10 +786,70 @@ fn requires_scene_reload(prev_json: &str, next_json: &str) -> bool {
     a.place != b.place || a.weather != b.weather || a.scale != b.scale
 }
 
+fn spawn_updater_command(state: Arc<Mutex<State>>, args: Vec<String>, env_url: Option<String>) {
+    std::thread::spawn(move || {
+        if let Ok(mut g) = state.lock() {
+            g.update_status = format!("Running updater ({})…", args.join(" "));
+        }
+        let script = if Path::new("/usr/local/bin/aero-rs-updater.sh").exists() {
+            "/usr/local/bin/aero-rs-updater.sh"
+        } else {
+            "tools/aero-rs-updater.sh"
+        };
+        let mut cmd = if cfg!(target_os = "linux") {
+            let mut c = std::process::Command::new("sudo");
+            c.arg("-n").arg(script);
+            c
+        } else {
+            std::process::Command::new("bash")
+        };
+        if !cfg!(target_os = "linux") {
+            cmd.arg(script);
+        }
+        for a in &args {
+            cmd.arg(a);
+        }
+        if let Some(u) = env_url {
+            cmd.env("AERO_UPDATE_URL", u);
+        }
+        let msg = match cmd.output() {
+            Ok(out) => {
+                let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+                let last_line = text.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("finished");
+                if out.status.success() {
+                    format!("✅ {last_line}")
+                } else {
+                    format!("⚠️ {last_line}")
+                }
+            }
+            Err(e) => format!("⚠️ Updater unavailable ({e})"),
+        };
+        if let Ok(mut g) = state.lock() {
+            g.firmware_cache = None;
+            g.update_status = msg;
+        }
+    });
+}
+
+fn read_exact_body(s: &mut TcpStream, initial: &[u8], len: usize) -> Option<Vec<u8>> {
+    let mut buf = Vec::with_capacity(len);
+    let first = initial.len().min(len);
+    buf.extend_from_slice(&initial[..first]);
+    let mut chunk = [0u8; 32 * 1024];
+    while buf.len() < len {
+        let want = chunk.len().min(len - buf.len());
+        match s.read(&mut chunk[..want]) {
+            Ok(0) | Err(_) => return None,
+            Ok(k) => buf.extend_from_slice(&chunk[..k]),
+        }
+    }
+    Some(buf)
+}
+
 fn handle(mut s: TcpStream, state: &Arc<Mutex<State>>) {
     let _ = s.set_nodelay(true);
-    let _ = s.set_read_timeout(Some(Duration::from_secs(15)));
-    let _ = s.set_write_timeout(Some(Duration::from_secs(30)));
+    let _ = s.set_read_timeout(Some(Duration::from_secs(30)));
+    let _ = s.set_write_timeout(Some(Duration::from_secs(45)));
     let peer_ip = s.peer_addr().map_or_else(|_| "unknown".into(), |a| a.ip().to_string());
 
     // Read headers first up to \r\n\r\n
@@ -406,7 +892,63 @@ fn handle(mut s: TcpStream, state: &Arc<Mutex<State>>) {
         return;
     }
 
-    let expected_pin = state.lock().ok().and_then(|g| g.pin.clone());
+    let expected_pin = state.lock().ok().and_then(|g| g.appliance.pin.clone());
+
+    // Air-gapped Firmware Binary Upload from Phone / Laptop Browser (up to 40 MB, PIN protected)
+    if method == "POST" && path == "/api/system/upload-firmware" {
+        if !check_pin(&head, expected_pin.as_deref()) {
+            return respond(&mut s, "401 Unauthorized", "application/json", br#"{"error":"pin_required"}"#);
+        }
+        if content_len == 0 || content_len > MAX_FIRMWARE_BYTES {
+            return respond(&mut s, "413 Payload Too Large", "application/json", br#"{"error":"firmware must be 0.5..40 MB"}"#);
+        }
+        let Some(fw_bytes) = read_exact_body(&mut s, initial_body, content_len) else {
+            return respond(&mut s, "400 Bad Request", "application/json", br#"{"error":"incomplete upload"}"#);
+        };
+        if let Err(reason) = verify_aarch64_elf(&fw_bytes) {
+            let err = json!({ "ok": false, "error": reason }).to_string();
+            return respond(&mut s, "400 Bad Request", "application/json", err.as_bytes());
+        }
+        let sha = sha256_hex(&fw_bytes);
+        let short_ver = format!("ota-{}", &sha[..8]);
+        let media_dir = state.lock().map(|g| g.media_dir.clone()).unwrap_or_else(|_| default_media_dir());
+        let staged = media_dir.join("staged-aero-rs");
+        if !atomic_write_fsync(&staged, &fw_bytes) {
+            return respond(&mut s, "500 Internal Server Error", "application/json", br#"{"error":"failed to stage binary"}"#);
+        }
+        if cfg!(target_os = "linux") {
+            let staged_str = staged.display().to_string();
+            spawn_updater_command(Arc::clone(state), vec!["--local".into(), staged_str, short_ver.clone()], None);
+            let resp = json!({ "ok": true, "version": short_ver, "sha256": sha, "action": "installing_and_restarting" }).to_string();
+            return respond(&mut s, "200 OK", "application/json", resp.as_bytes());
+        } else {
+            if let Ok(mut g) = state.lock() {
+                g.update_status = format!("✅ Verified Pi 5 aarch64 ELF ({:.1} MB, sha256 {}…) — staged", fw_bytes.len() as f64 / 1_048_576.0, &sha[..12]);
+            }
+            let resp = json!({ "ok": true, "version": short_ver, "sha256": sha, "action": "verified_and_staged_preview" }).to_string();
+            return respond(&mut s, "200 OK", "application/json", resp.as_bytes());
+        }
+    }
+
+    // 3-Pi Fleet Cascade: stream this Lead Pi's verified `aarch64` binary over LAN to `left` and `right` follower Pis!
+    if method == "GET" && path == "/api/firmware/aero-rs" {
+        let Some(fw_path) = locate_aarch64_firmware() else {
+            return respond(&mut s, "404 Not Found", "text/plain", b"no aarch64 firmware image on this host");
+        };
+        let Ok(mut file) = std::fs::File::open(&fw_path) else {
+            return respond(&mut s, "404 Not Found", "text/plain", b"unreadable firmware");
+        };
+        let Ok(meta) = file.metadata() else { return };
+        let date = format_http_date(unix_sec() as u64);
+        let _ = write!(
+            s,
+            "HTTP/1.1 200 OK\r\nDate: {date}\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+            meta.len()
+        );
+        let _ = std::io::copy(&mut file, &mut s);
+        finish_stream(&mut s);
+        return;
+    }
 
     // Media file upload streams directly to disk up to 150 MB (PIN protected)
     if method == "POST" && path == "/api/media" {
@@ -450,6 +992,7 @@ fn handle(mut s: TcpStream, state: &Arc<Mutex<State>>) {
                 }
             }
         }
+        let _ = file.sync_all();
         eprintln!("aero-rs: uploaded media '{safe_name}' ({:.1} MB)", content_len as f64 / 1_048_576.0);
         let resp = json!({ "name": safe_name, "kind": if is_video_ext(&safe_name) { "video" } else { "audio" } }).to_string();
         return respond(&mut s, "200 OK", "application/json", resp.as_bytes());
@@ -491,8 +1034,8 @@ fn handle(mut s: TcpStream, state: &Arc<Mutex<State>>) {
         return;
     }
 
-    // Small JSON/text routes (cap body at 8 KB)
-    let small_len = content_len.min(8192);
+    // Small JSON/text routes (cap body at 16 KB)
+    let small_len = content_len.min(16_384);
     let mut body = initial_body[..initial_body.len().min(small_len)].to_vec();
     while body.len() < small_len {
         let mut more = [0u8; 1024];
@@ -519,6 +1062,27 @@ fn handle(mut s: TcpStream, state: &Arc<Mutex<State>>) {
                 respond(&mut s, "200 OK", "application/json", br#"{"ok":true}"#)
             } else {
                 respond(&mut s, "401 Unauthorized", "application/json", br#"{"ok":false,"error":"invalid_pin"}"#)
+            }
+        }
+        ("GET", "/api/firmware/manifest.json") => {
+            let lan_ip = crate::qr::local_lan_ip();
+            let resp = if let Ok(mut g) = state.lock() {
+                let port = g.port;
+                cached_firmware_info(&mut g.firmware_cache).map(|fw| {
+                    json!({
+                        "version": fw.version,
+                        "url": format!("http://{lan_ip}:{port}/api/firmware/aero-rs"),
+                        "sha256": fw.sha256,
+                        "size": fw.size,
+                    })
+                    .to_string()
+                })
+            } else {
+                None
+            };
+            match resp {
+                Some(j) => respond(&mut s, "200 OK", "application/json", j.as_bytes()),
+                None => respond(&mut s, "404 Not Found", "application/json", br#"{"error":"no_aarch64_firmware"}"#),
             }
         }
         ("GET", "/api/wall") => {
@@ -573,6 +1137,346 @@ fn handle(mut s: TcpStream, state: &Arc<Mutex<State>>) {
             eprintln!("aero-rs: /admin reset config to factory live auto (v{next_v})");
             respond(&mut s, "200 OK", "application/json", reset.as_bytes());
         }
+        ("GET", "/api/system") => {
+            let vitals = crate::meter::vitals_snapshot();
+            let usb = inspect_usb();
+            let has_prev = Path::new("/usr/local/bin/aero-rs.prev").is_file();
+            let uptime_sec = boot_instant().elapsed().as_secs();
+            let payload = if let Ok(mut g) = state.lock() {
+                let fw_info = cached_firmware_info(&mut g.firmware_cache);
+                let free_gb = disk_free_gb(&g.media_dir);
+                json!({
+                    "version": current_firmware_version(),
+                    "firmwareSha256": fw_info.as_ref().map(|f| &f.sha256[..12]),
+                    "firmwareSizeMb": fw_info.as_ref().map(|f| (f.size as f64 / 1_048_576.0 * 10.0).round() / 10.0),
+                    "hasRollback": has_prev,
+                    "hostname": hostname_str(),
+                    "os": std::env::consts::OS,
+                    "arch": std::env::consts::ARCH,
+                    "uptimeSec": uptime_sec,
+                    "wallUnixSec": unix_sec().round() as u64,
+                    "diskFreeGb": free_gb.map(|x| (x * 10.0).round() / 10.0),
+                    "vitals": {
+                        "tempC": vitals.temp_c,
+                        "fanRpm": vitals.fan_rpm,
+                        "powerW": vitals.power_w,
+                        "throttled": vitals.throttled,
+                        "undervoltNow": vitals.undervolt_now,
+                        "throttledNow": vitals.throttled_now,
+                        "thermalShed": vitals.external_shed,
+                    },
+                    "appliance": {
+                        "pinEnabled": g.appliance.pin.is_some(),
+                        "updateUrl": g.appliance.update_url,
+                        "schedule": {
+                            "enabled": g.appliance.schedule_enabled,
+                            "sleepHour": g.appliance.sleep_hour,
+                            "wakeHour": g.appliance.wake_hour,
+                            "mode": g.appliance.sleep_mode,
+                            "tzOffsetHours": g.appliance.tz_offset_hours,
+                        },
+                        "clockOffsetSec": g.appliance.clock_offset_sec,
+                    },
+                    "updateStatus": g.update_status,
+                    "usb": usb,
+                })
+                .to_string()
+            } else {
+                "{}".into()
+            };
+            respond(&mut s, "200 OK", "application/json", payload.as_bytes());
+        }
+        ("POST", "/api/system/schedule") => {
+            if !check_pin(&head, expected_pin.as_deref()) {
+                return respond(&mut s, "401 Unauthorized", "application/json", br#"{"error":"pin_required"}"#);
+            }
+            let Ok(v) = serde_json::from_str::<Value>(&body_str) else {
+                return respond(&mut s, "400 Bad Request", "text/plain", b"bad json");
+            };
+            if let Ok(mut g) = state.lock() {
+                if let Some(en) = v.get("enabled").and_then(Value::as_bool) {
+                    g.appliance.schedule_enabled = en;
+                }
+                if let Some(sh) = v.get("sleepHour").and_then(Value::as_f64) {
+                    g.appliance.sleep_hour = sh.clamp(0.0, 23.95);
+                }
+                if let Some(wh) = v.get("wakeHour").and_then(Value::as_f64) {
+                    g.appliance.wake_hour = wh.clamp(0.0, 23.95);
+                }
+                if let Some(m) = v.get("mode").and_then(Value::as_str).filter(|m| matches!(*m, "blind" | "standby")) {
+                    g.appliance.sleep_mode = m.to_string();
+                }
+                if let Some(tz) = v.get("tzOffsetHours").and_then(Value::as_f64).filter(|x| (-14.0..=14.0).contains(x)) {
+                    g.appliance.tz_offset_hours = tz;
+                }
+                g.last_sched_asleep = None; // Force immediate re-evaluation on next tick
+                let path = g.appliance_path.clone();
+                let data = g.appliance.to_json().to_string();
+                drop(g);
+                save_persisted_config(&path, &data);
+            }
+            respond(&mut s, "200 OK", "application/json", br#"{"ok":true}"#)
+        }
+        ("POST", "/api/system/pin") => {
+            if !check_pin(&head, expected_pin.as_deref()) {
+                return respond(&mut s, "401 Unauthorized", "application/json", br#"{"error":"pin_required"}"#);
+            }
+            let Ok(v) = serde_json::from_str::<Value>(&body_str) else {
+                return respond(&mut s, "400 Bad Request", "text/plain", b"bad json");
+            };
+            let Some(new_pin_raw) = v.get("newPin").and_then(Value::as_str) else {
+                return respond(&mut s, "400 Bad Request", "application/json", br#"{"error":"missing newPin"}"#);
+            };
+            let trimmed = new_pin_raw.trim();
+            let valid = trimmed.eq_ignore_ascii_case("off") || (trimmed.len() == 4 && trimmed.bytes().all(|c| c.is_ascii_digit()));
+            if !valid {
+                return respond(&mut s, "400 Bad Request", "application/json", br#"{"error":"PIN must be 4 digits (e.g. 1234) or 'off'"}"#);
+            }
+            let next_pin = (!trimmed.eq_ignore_ascii_case("off")).then(|| trimmed.to_string());
+            if let Ok(mut g) = state.lock() {
+                g.appliance.pin = next_pin.clone();
+                let path = g.appliance_path.clone();
+                let data = g.appliance.to_json().to_string();
+                drop(g);
+                save_persisted_config(&path, &data);
+            }
+            let resp = json!({ "ok": true, "pinEnabled": next_pin.is_some() }).to_string();
+            respond(&mut s, "200 OK", "application/json", resp.as_bytes())
+        }
+        ("POST", "/api/system/clock-sync") => {
+            if !check_pin(&head, expected_pin.as_deref()) {
+                return respond(&mut s, "401 Unauthorized", "application/json", br#"{"error":"pin_required"}"#);
+            }
+            let Ok(v) = serde_json::from_str::<Value>(&body_str) else {
+                return respond(&mut s, "400 Bad Request", "text/plain", b"bad json");
+            };
+            let Some(phone_sec) = v.get("unixSec").and_then(Value::as_f64).filter(|x| x.is_finite() && *x > 1_700_000_000.0) else {
+                return respond(&mut s, "400 Bad Request", "application/json", br#"{"error":"invalid unixSec"}"#);
+            };
+            let raw_now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64());
+            let offset = (phone_sec - raw_now).round() as i64;
+            CLOCK_OFFSET_SEC.store(offset, Ordering::Relaxed);
+            if cfg!(target_os = "linux") && offset.abs() > 5 {
+                let ts = format!("@{}", phone_sec.round() as u64);
+                let _ = std::process::Command::new("sudo").args(["-n", "date", "-u", "-s", &ts]).status();
+            }
+            if let Ok(mut g) = state.lock() {
+                g.appliance.clock_offset_sec = offset;
+                if let Some(tz) = v.get("tzOffsetHours").and_then(Value::as_f64).filter(|x| (-14.0..=14.0).contains(x)) {
+                    g.appliance.tz_offset_hours = tz;
+                }
+                let path = g.appliance_path.clone();
+                let data = g.appliance.to_json().to_string();
+                drop(g);
+                save_persisted_config(&path, &data);
+            }
+            eprintln!("aero-rs: synced wall clock from /admin phone (offset {offset:+}s)");
+            let resp = json!({ "ok": true, "clockOffsetSec": offset }).to_string();
+            respond(&mut s, "200 OK", "application/json", resp.as_bytes())
+        }
+        ("POST", "/api/system/ota") => {
+            if !check_pin(&head, expected_pin.as_deref()) {
+                return respond(&mut s, "401 Unauthorized", "application/json", br#"{"error":"pin_required"}"#);
+            }
+            let url_override = serde_json::from_str::<Value>(&body_str)
+                .ok()
+                .and_then(|v| v.get("updateUrl").and_then(Value::as_str).map(|s| s.trim().to_string()));
+            let active_url = if let Ok(mut g) = state.lock() {
+                if let Some(ref u) = url_override {
+                    g.appliance.update_url = u.clone();
+                    let path = g.appliance_path.clone();
+                    let data = g.appliance.to_json().to_string();
+                    save_persisted_config(&path, &data);
+                }
+                g.appliance.update_url.clone()
+            } else {
+                String::new()
+            };
+            if active_url.is_empty() {
+                return respond(&mut s, "400 Bad Request", "application/json", br#"{"error":"Set an OTA Manifest URL first"}"#);
+            }
+            spawn_updater_command(Arc::clone(state), vec![], Some(active_url));
+            respond(&mut s, "200 OK", "application/json", br#"{"ok":true,"status":"started"}"#)
+        }
+        ("POST", "/api/system/rollback") => {
+            if !check_pin(&head, expected_pin.as_deref()) {
+                return respond(&mut s, "401 Unauthorized", "application/json", br#"{"error":"pin_required"}"#);
+            }
+            spawn_updater_command(Arc::clone(state), vec!["--rollback".into()], None);
+            respond(&mut s, "200 OK", "application/json", br#"{"ok":true,"status":"rolling_back"}"#)
+        }
+        ("POST", "/api/system/usb-apply") => {
+            if !check_pin(&head, expected_pin.as_deref()) {
+                return respond(&mut s, "401 Unauthorized", "application/json", br#"{"error":"pin_required"}"#);
+            }
+            let Some(root) = find_usb_roots().into_iter().next() else {
+                return respond(&mut s, "404 Not Found", "application/json", br#"{"error":"No USB pendrive detected"}"#);
+            };
+            let upd = if root.join("aero-update").is_dir() { root.join("aero-update") } else { root.clone() };
+            let media_dir = state.lock().map(|g| g.media_dir.clone()).unwrap_or_else(|_| default_media_dir());
+            let mut imported_media = 0usize;
+            let media_src = if upd.join("media").is_dir() { upd.join("media") } else { upd.clone() };
+            if let Ok(rd) = std::fs::read_dir(&media_src) {
+                for e in rd.flatten() {
+                    let p = e.path();
+                    if !p.is_file() {
+                        continue;
+                    }
+                    let raw_n = e.file_name().to_string_lossy().into_owned();
+                    let l = raw_n.to_ascii_lowercase();
+                    let is_av = [".mp3", ".m4a", ".aac", ".wav", ".flac", ".ogg", ".mp4", ".mov", ".m4v", ".webm"]
+                        .iter()
+                        .any(|ext| l.ends_with(ext));
+                    if !raw_n.starts_with('.')
+                        && is_av
+                        && let Some(safe) = sanitize_media_name(&raw_n)
+                        && std::fs::copy(&p, media_dir.join(&safe)).is_ok()
+                    {
+                        imported_media += 1;
+                    }
+                }
+            }
+            let mut applied_cfg = false;
+            if let Ok(cfg_raw) = std::fs::read_to_string(upd.join("wall-config.json"))
+                && let Ok(mut g) = state.lock()
+            {
+                let next_v = g.version + 1;
+                if let Some(stamped) = stamp_push(&cfg_raw, next_v, unix_sec().ceil()) {
+                    g.version = next_v;
+                    g.wall_json = stamped.clone();
+                    g.live_push = crate::wall::parse(&stamped);
+                    save_persisted_config(&g.config_path, &stamped);
+                    applied_cfg = true;
+                }
+            }
+            let mut fw_note = None;
+            let fw_file = upd.join("aero-rs");
+            if fw_file.is_file() {
+                match std::fs::read(&fw_file) {
+                    Ok(bytes) => match verify_aarch64_elf(&bytes) {
+                        Ok(()) => {
+                            let got_sha = sha256_hex(&bytes);
+                            let expected_sha = std::fs::read_to_string(upd.join("aero-rs.sha256"))
+                                .ok()
+                                .and_then(|s| s.split_whitespace().next().map(|h| h.to_ascii_lowercase()));
+                            if expected_sha.as_ref().is_some_and(|exp| *exp != got_sha) {
+                                fw_note = Some("SHA-256 mismatch against aero-rs.sha256 — rejected".to_string());
+                            } else {
+                                let staged = media_dir.join("staged-aero-rs");
+                                let _ = atomic_write_fsync(&staged, &bytes);
+                                let ver = std::fs::read_to_string(upd.join("VERSION"))
+                                    .ok()
+                                    .map(|s| s.trim().to_string())
+                                    .filter(|s| !s.is_empty())
+                                    .unwrap_or_else(|| format!("usb-{}", &got_sha[..8]));
+                                if cfg!(target_os = "linux") {
+                                    spawn_updater_command(Arc::clone(state), vec!["--local".into(), staged.display().to_string(), ver.clone()], None);
+                                    fw_note = Some(format!("Installing USB firmware {ver}…"));
+                                } else {
+                                    fw_note = Some(format!("Verified USB Pi 5 firmware {ver} (staged)"));
+                                }
+                            }
+                        }
+                        Err(e) => fw_note = Some(format!("Skipped invalid firmware: {e}")),
+                    },
+                    Err(e) => fw_note = Some(format!("Cannot read USB firmware: {e}")),
+                }
+            }
+            if let Ok(mut g) = state.lock() {
+                g.update_status = format!(
+                    "USB applied: {imported_media} media, config={}, fw={}",
+                    if applied_cfg { "yes" } else { "no" },
+                    fw_note.as_deref().unwrap_or("none")
+                );
+            }
+            let resp = json!({ "ok": true, "importedMedia": imported_media, "appliedConfig": applied_cfg, "firmware": fw_note }).to_string();
+            respond(&mut s, "200 OK", "application/json", resp.as_bytes())
+        }
+        ("GET", "/api/system/backup") => {
+            if !check_pin(&head, expected_pin.as_deref()) && query_param(query, "pin").as_deref() != expected_pin.as_deref() {
+                return respond(&mut s, "401 Unauthorized", "application/json", br#"{"error":"pin_required"}"#);
+            }
+            let payload = if let Ok(g) = state.lock() {
+                let wall_val: Value = serde_json::from_str(&g.wall_json).unwrap_or(Value::Null);
+                json!({ "wall": wall_val, "schedule": {
+                    "enabled": g.appliance.schedule_enabled,
+                    "sleepHour": g.appliance.sleep_hour,
+                    "wakeHour": g.appliance.wake_hour,
+                    "mode": g.appliance.sleep_mode,
+                    "tzOffsetHours": g.appliance.tz_offset_hours,
+                }})
+                .to_string()
+            } else {
+                "{}".into()
+            };
+            respond(&mut s, "200 OK", "application/json", payload.as_bytes())
+        }
+        ("POST", "/api/system/restore") => {
+            if !check_pin(&head, expected_pin.as_deref()) {
+                return respond(&mut s, "401 Unauthorized", "application/json", br#"{"error":"pin_required"}"#);
+            }
+            let Ok(v) = serde_json::from_str::<Value>(&body_str) else {
+                return respond(&mut s, "400 Bad Request", "application/json", br#"{"error":"invalid JSON backup"}"#);
+            };
+            let wall_obj = v.get("wall").unwrap_or(&v);
+            let wall_raw = serde_json::to_string(wall_obj).unwrap_or_default();
+            let mut g = match state.lock() {
+                Ok(g) => g,
+                Err(_) => return respond(&mut s, "500 Internal Server Error", "text/plain", b"lock"),
+            };
+            let next_v = g.version + 1;
+            let Some(stamped) = stamp_push(&wall_raw, next_v, unix_sec().ceil()) else {
+                return respond(&mut s, "400 Bad Request", "application/json", br#"{"error":"invalid wall fields in backup"}"#);
+            };
+            g.version = next_v;
+            g.wall_json = stamped.clone();
+            g.live_push = crate::wall::parse(&stamped);
+            if let Some(sc) = v.get("schedule").and_then(Value::as_object) {
+                if let Some(en) = sc.get("enabled").and_then(Value::as_bool) {
+                    g.appliance.schedule_enabled = en;
+                }
+                if let Some(sh) = sc.get("sleepHour").and_then(Value::as_f64) {
+                    g.appliance.sleep_hour = sh.clamp(0.0, 23.95);
+                }
+                if let Some(wh) = sc.get("wakeHour").and_then(Value::as_f64) {
+                    g.appliance.wake_hour = wh.clamp(0.0, 23.95);
+                }
+            }
+            let (cpath, apath, adata) = (g.config_path.clone(), g.appliance_path.clone(), g.appliance.to_json().to_string());
+            drop(g);
+            save_persisted_config(&cpath, &stamped);
+            save_persisted_config(&apath, &adata);
+            respond(&mut s, "200 OK", "application/json", stamped.as_bytes())
+        }
+        ("POST", "/api/system/service") => {
+            if !check_pin(&head, expected_pin.as_deref()) {
+                return respond(&mut s, "401 Unauthorized", "application/json", br#"{"error":"pin_required"}"#);
+            }
+            let act = serde_json::from_str::<Value>(&body_str)
+                .ok()
+                .and_then(|v| v.get("action").and_then(Value::as_str).map(str::to_owned))
+                .unwrap_or_default();
+            if !cfg!(target_os = "linux") {
+                return respond(&mut s, "200 OK", "application/json", br#"{"ok":true,"note":"systemd action available on Raspberry Pi 5 Linux"}"#);
+            }
+            match act.as_str() {
+                "restart" => {
+                    std::thread::spawn(|| {
+                        std::thread::sleep(Duration::from_millis(400));
+                        let _ = std::process::Command::new("sudo").args(["-n", "systemctl", "restart", "aero-rs.service"]).status();
+                    });
+                    respond(&mut s, "200 OK", "application/json", br#"{"ok":true}"#)
+                }
+                "reboot" => {
+                    std::thread::spawn(|| {
+                        std::thread::sleep(Duration::from_millis(600));
+                        let _ = std::process::Command::new("sudo").args(["-n", "systemctl", "reboot"]).status();
+                    });
+                    respond(&mut s, "200 OK", "application/json", br#"{"ok":true}"#)
+                }
+                _ => respond(&mut s, "400 Bad Request", "application/json", br#"{"error":"unknown action"}"#),
+            }
+        }
         ("GET", "/api/media") => {
             let media_dir = state.lock().map(|g| g.media_dir.clone()).unwrap_or_else(|_| default_media_dir());
             let list = serde_json::to_string(&list_media(&media_dir)).unwrap_or_else(|_| "[]".into());
@@ -622,8 +1526,16 @@ fn handle(mut s: TcpStream, state: &Arc<Mutex<State>>) {
                     .collect();
                 let lan_url = format!("http://{lan_ip}:{}", g.port);
                 let mdns_url = g.mdns_host.as_ref().map(|h| format!("http://{h}:{}", g.port));
-                let pin_req = g.pin.is_some();
-                json!({ "wall": wall_val, "panes": panes, "lanUrl": lan_url, "mdnsUrl": mdns_url, "pinRequired": pin_req }).to_string()
+                let pin_req = g.appliance.pin.is_some();
+                json!({
+                    "wall": wall_val,
+                    "panes": panes,
+                    "lanUrl": lan_url,
+                    "mdnsUrl": mdns_url,
+                    "pinRequired": pin_req,
+                    "wallUnixSec": now_u,
+                })
+                .to_string()
             } else {
                 "{}".into()
             };
@@ -649,22 +1561,27 @@ const ADMIN_HTML: &str = r##"<!doctype html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
-<title>Aero Window · Cabin &amp; Wall Settings</title>
+<title>Aero Window · Cabin &amp; Appliance Settings</title>
 <style>
-  :root { color-scheme: dark; --bg: #090c12; --card: #121722; --card2: #171e2c; --line: #232c3d; --txt: #eef2f9; --sub: #8b96ab; --acc: #4da3ff; --ok: #34d399; --warn: #f97316; --err: #f87171; }
+  :root { color-scheme: dark; --bg: #080b11; --card: #121722; --card2: #171e2c; --line: #232c3d; --txt: #eef2f9; --sub: #8b96ab; --acc: #4da3ff; --ok: #34d399; --warn: #f97316; --err: #f87171; }
   * { box-sizing: border-box; }
-  body { margin: 0; font: 14px/1.45 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: var(--bg); color: var(--txt); padding: 14px 14px 56px; max-width: 780px; margin-inline: auto; }
+  body { margin: 0; font: 14px/1.45 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: var(--bg); color: var(--txt); padding: 14px 14px 64px; max-width: 800px; margin-inline: auto; }
   header { display: flex; justify-content: space-between; align-items: center; gap: 10px; margin-bottom: 10px; flex-wrap: wrap; }
   h1 { font-size: 17px; margin: 0; font-weight: 650; letter-spacing: -0.015em; }
   .hdr-right { display: flex; align-items: center; gap: 8px; }
   .badge { font-size: 12px; color: var(--ok); background: rgba(52,211,153,.12); border: 1px solid rgba(52,211,153,.3); padding: 4px 10px; border-radius: 99px; font-weight: 500; }
   .lock-btn { font-size: 12px; padding: 4px 10px; border-radius: 99px; background: #192131; border: 1px solid var(--line); color: var(--sub); cursor: pointer; }
   .lock-btn:hover { color: var(--txt); border-color: #3e4d69; }
-  .telemetry { display: grid; grid-template-columns: repeat(auto-fit, minmax(112px, 1fr)); gap: 7px; background: linear-gradient(180deg,#141b29,#101520); border: 1px solid var(--line); border-radius: 13px; padding: 10px 12px; margin-bottom: 12px; }
+  .telemetry { display: grid; grid-template-columns: repeat(auto-fit, minmax(112px, 1fr)); gap: 7px; background: linear-gradient(180deg,#141b29,#101520); border: 1px solid var(--line); border-radius: 13px; padding: 10px 12px; margin-bottom: 10px; }
   .t-cell small { display: block; font-size: 10.5px; text-transform: uppercase; letter-spacing: .06em; color: var(--sub); }
   .t-cell strong { font-size: 13px; font-weight: 600; color: #fff; font-variant-numeric: tabular-nums; }
+  .tabs { display: grid; grid-template-columns: repeat(4, 1fr); gap: 6px; background: #0e131d; border: 1px solid var(--line); padding: 5px; border-radius: 13px; margin-bottom: 12px; }
+  .tab-btn { text-align: center; padding: 9px 6px; font-size: 12.5px; font-weight: 600; border-radius: 9px; border: 1px solid transparent; background: transparent; color: var(--sub); cursor: pointer; }
+  .tab-btn.active { background: rgba(77,163,255,.18); border-color: rgba(77,163,255,.45); color: #fff; }
+  .tab-pane { display: none; }
+  .tab-pane.active { display: block; }
   section { background: var(--card); border: 1px solid var(--line); border-radius: 14px; padding: 13px; margin-bottom: 12px; }
-  h2 { font-size: 11px; text-transform: uppercase; letter-spacing: 0.08em; color: var(--sub); margin: 0 0 10px; display: flex; justify-content: space-between; align-items: center; }
+  h2 { font-size: 11px; text-transform: uppercase; letter-spacing: 0.08em; color: var(--sub); margin: 0 0 10px; display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; }
   .hint { font-size: 11.5px; color: var(--sub); font-weight: 400; text-transform: none; letter-spacing: 0; }
   .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(154px, 1fr)); gap: 8px; }
   .chips { display: flex; flex-wrap: wrap; gap: 7px; }
@@ -672,23 +1589,28 @@ const ADMIN_HTML: &str = r##"<!doctype html>
   button:hover, .file-btn:hover { border-color: #3b4963; }
   button.active { background: rgba(77,163,255,.2); border-color: var(--acc); color: #fff; box-shadow: 0 0 0 1px rgba(77,163,255,.25) inset; }
   button.blind-btn { font-weight: 600; padding: 10px 14px; }
+  button.primary { background: rgba(77,163,255,.22); border-color: var(--acc); color: #fff; font-weight: 600; }
   button.stop { background: rgba(249,115,22,.16); border-color: rgba(249,115,22,.5); color: #ffd7ba; font-weight: 600; }
   button.danger { border-color: rgba(248,113,113,.35); color: #fecaca; }
   button small { display: block; font-size: 11px; color: var(--sub); margin-top: 2px; font-weight: 400; }
-  .url-row { display: flex; gap: 7px; margin-top: 8px; }
-  input[type=url], input[type=text] { flex: 1; background: #0c1018; border: 1px solid var(--line); color: var(--txt); padding: 9px 11px; border-radius: 10px; font: inherit; font-size: 13px; min-width: 0; }
+  .url-row { display: flex; gap: 7px; margin-top: 8px; flex-wrap: wrap; }
+  input[type=url], input[type=text], input[type=password], select { flex: 1; background: #0c1018; border: 1px solid var(--line); color: var(--txt); padding: 9px 11px; border-radius: 10px; font: inherit; font-size: 13px; min-width: 140px; }
   .row { display: flex; align-items: center; gap: 10px; margin: 8px 0; }
-  .row label { width: 116px; font-size: 12.5px; color: var(--sub); flex-shrink: 0; }
+  .row label { width: 118px; font-size: 12.5px; color: var(--sub); flex-shrink: 0; }
   .row input[type=range] { flex: 1; accent-color: var(--acc); }
-  .row span { width: 68px; text-align: right; font-variant-numeric: tabular-nums; font-size: 12.5px; }
+  .row span { width: 70px; text-align: right; font-variant-numeric: tabular-nums; font-size: 12.5px; }
   .lib { display: flex; flex-direction: column; gap: 6px; margin-top: 9px; }
   .lib-item { display: flex; align-items: center; justify-content: space-between; gap: 8px; background: #0e131d; border: 1px solid var(--line); border-radius: 10px; padding: 7px 10px; font-size: 12.5px; }
   .lib-item span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .panes { display: flex; gap: 8px; flex-wrap: wrap; font-size: 12px; color: var(--sub); }
   .pane { background: #0e131d; border: 1px solid var(--line); border-radius: 9px; padding: 6px 10px; }
+  .kv-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(155px, 1fr)); gap: 8px; margin-bottom: 10px; }
+  .kv { background: #0e131d; border: 1px solid var(--line); border-radius: 10px; padding: 8px 10px; }
+  .kv small { display: block; font-size: 10.5px; color: var(--sub); text-transform: uppercase; letter-spacing: .05em; }
+  .kv strong { font-size: 13.5px; font-variant-numeric: tabular-nums; }
+  .status-box { background: #0c1018; border: 1px solid var(--line); border-radius: 10px; padding: 9px 11px; font-size: 12.5px; color: #cbd5e1; margin-top: 8px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
   .toast { position: fixed; bottom: 16px; left: 50%; transform: translateX(-50%); background: var(--acc); color: #06101e; font-weight: 600; padding: 8px 16px; border-radius: 99px; font-size: 13px; opacity: 0; pointer-events: none; transition: opacity .2s; z-index: 40; box-shadow: 0 8px 24px rgba(0,0,0,.45); }
   .toast.on { opacity: 1; }
-  /* 4-Digit Settings PIN Modal */
   .pin-overlay { position: fixed; inset: 0; background: rgba(6,9,15,.84); backdrop-filter: blur(12px); -webkit-backdrop-filter: blur(12px); display: none; align-items: center; justify-content: center; z-index: 50; padding: 16px; }
   .pin-overlay.open { display: flex; }
   .pin-card { background: #131926; border: 1px solid #2a354b; border-radius: 20px; padding: 22px 20px; width: 100%; max-width: 320px; text-align: center; box-shadow: 0 20px 50px rgba(0,0,0,.6); }
@@ -706,7 +1628,7 @@ const ADMIN_HTML: &str = r##"<!doctype html>
 </head>
 <body>
 <header>
-  <h1>✈ Aero Window · Cabin &amp; Wall Settings</h1>
+  <h1>✈ Aero Window · Cabin &amp; Appliance Console</h1>
   <div class="hdr-right">
     <span class="badge" id="ver">Connecting…</span>
     <button class="lock-btn" id="btn-lock" onclick="lockPin()" style="display:none">🔒 Lock</button>
@@ -722,176 +1644,268 @@ const ADMIN_HTML: &str = r##"<!doctype html>
   <div class="t-cell"><small>Window Shade</small><strong id="t-blind">Open</strong></div>
 </div>
 
-<section>
-  <h2>Window Blind &amp; Quick Cabin Controls <span class="hint">Smooth live transition</span></h2>
-  <div class="chips" style="margin-bottom:9px">
-    <button class="blind-btn" onclick="setBlind(false)" id="blind-up">⬆ Blind Up (Open Shade)</button>
-    <button class="blind-btn" onclick="setBlind(true)" id="blind-down">⬇ Blind Down (Close Shade)</button>
-    <button class="blind-btn" onclick="flyNextCity()">⏭ Fly Next City</button>
-  </div>
-  <div class="chips">
-    <button onclick="setDisplaySurface(null)" id="mode-fly">✈ Cabin Window (Bezel)</button>
-    <button onclick="setDisplaySurface('projection')" id="mode-proj">📽 Projection Surface (Borderless)</button>
-    <button onclick="setMode('standby')" id="mode-standby">🌙 Standby Blackout</button>
-    <button class="danger" onclick="resetAll()">↺ Factory Live Auto</button>
-  </div>
-</section>
+<nav class="tabs">
+  <button class="tab-btn active" onclick="switchTab('flight',this)">✈ Cabin &amp; Flight</button>
+  <button class="tab-btn" onclick="switchTab('media',this)">🎵 Sound &amp; Video</button>
+  <button class="tab-btn" onclick="switchTab('wall',this)">🪟 Wall &amp; Schedule</button>
+  <button class="tab-btn" onclick="switchTab('sys',this)">⚙️ System &amp; Updates</button>
+</nav>
 
-<section>
-  <h2>Curated Flight Experiences (All Panels)</h2>
-  <div class="grid" id="presets"></div>
-</section>
-
-<section>
-  <h2>Destination &amp; Weather</h2>
-  <div class="chips" id="places" style="margin-bottom:9px"></div>
-  <div class="chips" id="weathers"></div>
-</section>
-
-<section>
-  <h2>Flight Direction, Altitude-Coupled Speed &amp; Aircraft <span class="hint" id="alt-spd-note">Slower near ground · faster high in sky</span></h2>
-  <div class="chips" style="margin-bottom:10px">
-    <button onclick="setDir(null)" id="dir-auto">Auto Orbit Direction</button>
-    <button onclick="setDir('right')" id="dir-right">← Fly Left (Right Window)</button>
-    <button onclick="setDir('left')" id="dir-left">Fly Right → (Left Window)</button>
-  </div>
-  <div class="chips" style="margin-bottom:8px">
-    <button onclick="setSpeed(0.65)" id="sp-065">0.65× Calm Glide</button>
-    <button onclick="setSpeed(1.15)" id="sp-115">1.15× Jet Cruise</button>
-    <button onclick="setSpeed(1.65)" id="sp-165">1.65× Brisk</button>
-    <button onclick="setSpeed(2.30)" id="sp-230">2.30× Fast Flyover</button>
-  </div>
-  <div class="row">
-    <label>Base Speed</label>
-    <input type="range" id="speed-range" min="0.3" max="3.0" step="0.05" value="1.15" oninput="onSpeedSlide(this.value)">
-    <span id="speed-val">1.15×</span>
-  </div>
-  <div class="chips" style="margin:10px 0 6px">
-    <button onclick="setAlt(null)" id="alt-auto">Auto Cruise Band</button>
-    <button onclick="stepAlt(-350)">⬇ -350 m</button>
-    <button onclick="stepAlt(350)">⬆ +350 m</button>
-    <button onclick="setAlt(1850)">Low 1.85 km (Slow)</button>
-    <button onclick="setAlt(2800)">Mid 2.8 km (Cruise)</button>
-    <button onclick="setAlt(5600)">High 5.6 km (Fast)</button>
-    <button onclick="setAlt(8500)">Sky 8.5 km (Jet)</button>
-  </div>
-  <div class="row">
-    <label>Altitude AGL</label>
-    <input type="range" id="alt-range" min="1100" max="9800" step="100" value="2600" oninput="onAltSlide(this.value)">
-    <span id="alt-val">Auto</span>
-  </div>
-  <div class="chips" style="margin-top:10px">
-    <button onclick="toggleWing()" id="btn-wing">✈ 737 Wing: ON</button>
-    <button onclick="toggleRide()" id="btn-ride">〰 Banking &amp; Turbulence: ON</button>
-    <button onclick="setScale(1.0)" id="sc-1">1.0× Native HD</button>
-    <button onclick="setScale(1.5)" id="sc-15">1.5× Balanced</button>
-    <button onclick="setScale(2.0)" id="sc-2">2.0× Eco</button>
-  </div>
-</section>
-
-<section>
-  <h2>Solar Time &amp; Ephemeris</h2>
-  <div class="chips" style="margin-bottom:10px">
-    <button onclick="setClock(null)" id="clk-live">Live Solar Time</button>
-    <button onclick="setClock(6.4)">Dawn 06:24</button>
-    <button onclick="setClock(12.0)">Noon 12:00</button>
-    <button onclick="setClock(17.7)">Golden 17:42</button>
-    <button onclick="setClock(22.5)">Starry Night 22:30</button>
-  </div>
-  <div class="row">
-    <label>Solar Hour</label>
-    <input type="range" id="clock" min="0" max="23.9" step="0.1" value="17.7" oninput="onClockSlide(this.value)">
-    <span id="clock-val">Live</span>
-  </div>
-</section>
-
-<section>
-  <h2>Dynamic Cabin Soundscape &amp; Music Streamer</h2>
-  <div style="font-size:12px;color:var(--sub);margin-bottom:9px">
-    Live 24 kHz stereo synth responds in real time to altitude, climb spool, banking wind, rain on glass, storm thunder &amp; arrival chimes.
-  </div>
-  <div class="chips" id="radios"></div>
-  <div class="url-row">
-    <input type="url" id="audio-url" placeholder="Paste MP3 / Radio / HLS .m3u8 / YouTube URL…">
-    <button onclick="playAudioUrl()">Stream Audio</button>
-  </div>
-  <div class="row" style="margin-top:10px">
-    <label>Master Volume</label>
-    <input type="range" id="volume" min="0" max="1" step="0.05" value="0.65" oninput="pushGains()">
-    <span id="volume-v">65%</span>
-  </div>
-  <div class="row">
-    <label>Cabin Mix</label>
-    <input type="range" id="ambience" min="0" max="1" step="0.05" value="0.25" oninput="pushGains()">
-    <span id="ambience-v">25%</span>
-  </div>
-  <div style="margin-top:8px;display:flex;align-items:center;gap:10px">
-    <label class="file-btn">Upload Audio File<input type="file" accept="audio/*" hidden onchange="uploadFile(this,'audio')"></label>
-    <span id="up-audio-st" style="font-size:12px;color:var(--sub)">MP3, M4A, WAV, FLAC, OGG</span>
-  </div>
-  <div class="lib" id="audio-lib"></div>
-</section>
-
-<section>
-  <h2>In-Glass &amp; 3-Window Video Streamer</h2>
-  <div style="font-size:12px;color:var(--sub);margin-bottom:9px">
-    Streams HD video directly inside the cabin window glass, across all 3 displays, or borderless in Projection Surface mode.
-  </div>
-  <div class="chips" style="margin-bottom:8px">
-    <button class="stop" onclick="stopVideo()" id="btn-stop-vid" style="display:none">⏹ Stop Video · Return to 3D Flight</button>
-    <button onclick="playVideoRef('https://commondatastorage.googleapis.com/gtv-videos-bucket/sample/ForBiggerEscapes.mp4')">▶ Aerial Escape HD</button>
-    <button onclick="playVideoRef('https://commondatastorage.googleapis.com/gtv-videos-bucket/sample/ForBiggerJoyrides.mp4')">▶ Coastal Joyride HD</button>
-    <button onclick="playVideoRef('https://commondatastorage.googleapis.com/gtv-videos-bucket/sample/ForBiggerBlazes.mp4')">▶ Cinema Test Clip</button>
-  </div>
-  <div class="url-row">
-    <input type="url" id="video-url" placeholder="Paste .mp4 / Live .m3u8 / YouTube video URL…">
-    <button onclick="playVideoUrl()">Stream In-Glass</button>
-  </div>
-  <div style="margin-top:9px;display:flex;align-items:center;gap:10px">
-    <label class="file-btn">Upload Video from Phone<input type="file" accept="video/*" hidden onchange="uploadFile(this,'video')"></label>
-    <span id="up-video-st" style="font-size:12px;color:var(--sub)">MP4, MOV, WebM (up to 150 MB)</span>
-  </div>
-  <div class="lib" id="video-lib"></div>
-</section>
-
-<section>
-  <h2>3-Window Cabin Wall Framing (Left · Center · Right)</h2>
-  <div class="chips" style="margin-bottom:10px">
-    <button onclick="setParallax(20,1.0)">✈ Full 3-Window Wing (Span 20 · Mid)</button>
-    <button onclick="setParallax(18,0.45)">Aft Wing &amp; Engine (0.45)</button>
-    <button onclick="setParallax(22,1.65)">Forward Clear Sky (1.65)</button>
-  </div>
-  <div class="row">
-    <label>Wall FOV Span</label>
-    <input type="range" id="yaw-deg" min="0" max="36" step="1" value="20" oninput="onParallaxSlide()">
-    <span id="yaw-v">20°</span>
-  </div>
-  <div class="row">
-    <label>Fuselage Seat</label>
-    <input type="range" id="seat-sp" min="0" max="2.2" step="0.05" value="1.0" oninput="onParallaxSlide()">
-    <span id="seat-v">1.00×</span>
-  </div>
-</section>
-
-<section>
-  <details>
-    <summary style="cursor:pointer;font-size:11px;text-transform:uppercase;letter-spacing:0.08em;color:var(--sub);font-weight:600">Night City Lighting, Haze &amp; Bloom Gains</summary>
-    <div style="margin-top:10px">
-      <div class="row"><label>Street Lamps</label><input type="range" id="g-street" min="0" max="2" step="0.05" value="1" oninput="onLightGain()"><span id="g-street-v">1.00×</span></div>
-      <div class="row"><label>Lit Windows</label><input type="range" id="g-building" min="0" max="2" step="0.05" value="1" oninput="onLightGain()"><span id="g-building-v">1.00×</span></div>
-      <div class="row"><label>Far Towns</label><input type="range" id="g-far" min="0" max="2" step="0.05" value="1" oninput="onLightGain()"><span id="g-far-v">1.00×</span></div>
-      <div class="row"><label>City Haze</label><input type="range" id="g-haze" min="0" max="0.6" step="0.02" value="0.12" oninput="onLightGain()"><span id="g-haze-v">0.12</span></div>
-      <div class="row"><label>Night Bloom</label><input type="range" id="g-glow" min="0" max="1" step="0.05" value="0.35" oninput="onLightGain()"><span id="g-glow-v">0.35</span></div>
-      <button onclick="resetLightGains()" style="margin-top:6px">Reset Night Gains to Default</button>
+<!-- TAB 1: CABIN & FLIGHT -->
+<div class="tab-pane active" id="tab-flight">
+  <section>
+    <h2>Window Blind &amp; Quick Cabin Controls <span class="hint">Smooth live glide</span></h2>
+    <div class="chips" style="margin-bottom:9px">
+      <button class="blind-btn" onclick="setBlind(false)" id="blind-up">⬆ Blind Up (Open Shade)</button>
+      <button class="blind-btn" onclick="setBlind(true)" id="blind-down">⬇ Blind Down (Close Shade)</button>
+      <button class="blind-btn" onclick="flyNextCity()">⏭ Fly Next City</button>
     </div>
-  </details>
-</section>
+    <div class="chips">
+      <button onclick="setDisplaySurface(null)" id="mode-fly">✈ Cabin Window (Bezel)</button>
+      <button onclick="setDisplaySurface('projection')" id="mode-proj">📽 Projection Surface (Borderless)</button>
+      <button onclick="setMode('standby')" id="mode-standby">🌙 Standby Blackout</button>
+    </div>
+  </section>
 
-<section>
-  <h2>Connected Panels &amp; Direct Addresses</h2>
-  <div id="conn-urls" style="font-size:12px;color:var(--sub);margin-bottom:8px"></div>
-  <div class="panes" id="panes">Listening for panel heartbeats…</div>
-</section>
+  <section>
+    <h2>Curated Flight Experiences</h2>
+    <div class="grid" id="presets"></div>
+  </section>
+
+  <section>
+    <h2>Destination &amp; Weather</h2>
+    <div class="chips" id="places" style="margin-bottom:9px"></div>
+    <div class="chips" id="weathers"></div>
+  </section>
+
+  <section>
+    <h2>Direction, Altitude-Coupled Speed &amp; Aircraft <span class="hint" id="alt-spd-note">Slower near ground · faster high in sky</span></h2>
+    <div class="chips" style="margin-bottom:10px">
+      <button onclick="setDir(null)" id="dir-auto">Auto Orbit Direction</button>
+      <button onclick="setDir('right')" id="dir-right">← Fly Left (Right Window)</button>
+      <button onclick="setDir('left')" id="dir-left">Fly Right → (Left Window)</button>
+    </div>
+    <div class="chips" style="margin-bottom:8px">
+      <button onclick="setSpeed(0.65)" id="sp-065">0.65× Calm Glide</button>
+      <button onclick="setSpeed(1.15)" id="sp-115">1.15× Jet Cruise</button>
+      <button onclick="setSpeed(1.65)" id="sp-165">1.65× Brisk</button>
+      <button onclick="setSpeed(2.30)" id="sp-230">2.30× Fast Flyover</button>
+    </div>
+    <div class="row">
+      <label>Base Speed</label>
+      <input type="range" id="speed-range" min="0.3" max="3.0" step="0.05" value="1.15" oninput="onSpeedSlide(this.value)">
+      <span id="speed-val">1.15×</span>
+    </div>
+    <div class="chips" style="margin:10px 0 6px">
+      <button onclick="setAlt(null)" id="alt-auto">Auto Cruise Band</button>
+      <button onclick="stepAlt(-350)">⬇ -350 m</button>
+      <button onclick="stepAlt(350)">⬆ +350 m</button>
+      <button onclick="setAlt(1850)">Low 1.85 km (Slow)</button>
+      <button onclick="setAlt(2800)">Mid 2.8 km (Cruise)</button>
+      <button onclick="setAlt(5600)">High 5.6 km (Fast)</button>
+      <button onclick="setAlt(8500)">Sky 8.5 km (Jet)</button>
+    </div>
+    <div class="row">
+      <label>Altitude AGL</label>
+      <input type="range" id="alt-range" min="1100" max="9800" step="100" value="2600" oninput="onAltSlide(this.value)">
+      <span id="alt-val">Auto</span>
+    </div>
+    <div class="chips" style="margin-top:10px">
+      <button onclick="toggleWing()" id="btn-wing">✈ 737 Wing: ON</button>
+      <button onclick="toggleRide()" id="btn-ride">〰 Banking &amp; Turbulence: ON</button>
+    </div>
+  </section>
+
+  <section>
+    <h2>Solar Time &amp; Ephemeris</h2>
+    <div class="chips" style="margin-bottom:10px">
+      <button onclick="setClock(null)" id="clk-live">Live Solar Time</button>
+      <button onclick="setClock(6.4)">Dawn 06:24</button>
+      <button onclick="setClock(12.0)">Noon 12:00</button>
+      <button onclick="setClock(17.7)">Golden 17:42</button>
+      <button onclick="setClock(22.5)">Starry Night 22:30</button>
+    </div>
+    <div class="row">
+      <label>Solar Hour</label>
+      <input type="range" id="clock" min="0" max="23.9" step="0.1" value="17.7" oninput="onClockSlide(this.value)">
+      <span id="clock-val">Live</span>
+    </div>
+  </section>
+</div>
+
+<!-- TAB 2: SOUND & VIDEO -->
+<div class="tab-pane" id="tab-media">
+  <section>
+    <h2>Dynamic 24 kHz Cabin Soundscape &amp; Radio Streamer</h2>
+    <div style="font-size:12px;color:var(--sub);margin-bottom:9px">
+      Live stereo synth responds to altitude, climb turbine spool, banking wind, rain on glass, storm thunder &amp; arrival chimes.
+    </div>
+    <div class="chips" id="radios"></div>
+    <div class="url-row">
+      <input type="url" id="audio-url" placeholder="Paste MP3 / Radio / HLS .m3u8 / YouTube URL…">
+      <button onclick="playAudioUrl()">Stream Audio</button>
+    </div>
+    <div class="row" style="margin-top:10px">
+      <label>Master Volume</label>
+      <input type="range" id="volume" min="0" max="1" step="0.05" value="0.65" oninput="pushGains()">
+      <span id="volume-v">65%</span>
+    </div>
+    <div class="row">
+      <label>Cabin Mix</label>
+      <input type="range" id="ambience" min="0" max="1" step="0.05" value="0.25" oninput="pushGains()">
+      <span id="ambience-v">25%</span>
+    </div>
+    <div style="margin-top:8px;display:flex;align-items:center;gap:10px;flex-wrap:wrap">
+      <label class="file-btn">Upload Audio File<input type="file" accept="audio/*" hidden onchange="uploadFile(this,'audio')"></label>
+      <button onclick="applyUsbUpdate()">🔌 Import from USB Pendrive</button>
+      <span id="up-audio-st" style="font-size:12px;color:var(--sub)">MP3, M4A, WAV, FLAC, OGG</span>
+    </div>
+    <div class="lib" id="audio-lib"></div>
+  </section>
+
+  <section>
+    <h2>In-Glass &amp; 3-Window HD Video Streamer</h2>
+    <div style="font-size:12px;color:var(--sub);margin-bottom:9px">
+      Streams HD video directly inside the cabin window glass, across all 3 displays, or borderless in Projection Surface mode.
+    </div>
+    <div class="chips" style="margin-bottom:8px">
+      <button class="stop" onclick="stopVideo()" id="btn-stop-vid" style="display:none">⏹ Stop Video · Return to 3D Flight</button>
+      <button onclick="playVideoRef('https://commondatastorage.googleapis.com/gtv-videos-bucket/sample/ForBiggerEscapes.mp4')">▶ Aerial Escape HD</button>
+      <button onclick="playVideoRef('https://commondatastorage.googleapis.com/gtv-videos-bucket/sample/ForBiggerJoyrides.mp4')">▶ Coastal Joyride HD</button>
+      <button onclick="playVideoRef('https://commondatastorage.googleapis.com/gtv-videos-bucket/sample/ForBiggerBlazes.mp4')">▶ Cinema Test Clip</button>
+    </div>
+    <div class="url-row">
+      <input type="url" id="video-url" placeholder="Paste .mp4 / Live .m3u8 / YouTube video URL…">
+      <button onclick="playVideoUrl()">Stream In-Glass</button>
+    </div>
+    <div style="margin-top:9px;display:flex;align-items:center;gap:10px;flex-wrap:wrap">
+      <label class="file-btn">Upload Video from Phone<input type="file" accept="video/*" hidden onchange="uploadFile(this,'video')"></label>
+      <span id="up-video-st" style="font-size:12px;color:var(--sub)">MP4, MOV, WebM (up to 150 MB)</span>
+    </div>
+    <div class="lib" id="video-lib"></div>
+  </section>
+</div>
+
+<!-- TAB 3: WALL FRAMING, LIGHTING & OPERATING SCHEDULE -->
+<div class="tab-pane" id="tab-wall">
+  <section>
+    <h2>Automatic Daily Sleep &amp; Wake Schedule <span class="hint">Saves display backlight life</span></h2>
+    <div style="font-size:12px;color:var(--sub);margin-bottom:10px">
+      Automatically lowers the window blind or enters display standby after office/evening hours, and wakes the wall every morning.
+    </div>
+    <div class="chips" style="margin-bottom:10px">
+      <button onclick="toggleSchedule()" id="btn-sched">⏰ Auto Schedule: OFF</button>
+      <button onclick="setSchedMode('blind')" id="sch-blind">Night Action: Close Window Blind</button>
+      <button onclick="setSchedMode('standby')" id="sch-standby">Night Action: Standby Blackout</button>
+    </div>
+    <div class="row">
+      <label>Sleep At (Night)</label>
+      <input type="range" id="sch-sleep" min="0" max="23.5" step="0.5" value="22.5" oninput="onSchedSlide()">
+      <span id="sch-sleep-v">22:30</span>
+    </div>
+    <div class="row">
+      <label>Wake At (Morn)</label>
+      <input type="range" id="sch-wake" min="0" max="23.5" step="0.5" value="6.5" oninput="onSchedSlide()">
+      <span id="sch-wake-v">06:30</span>
+    </div>
+  </section>
+
+  <section>
+    <h2>3-Window Cabin Wall Framing (Left · Center · Right)</h2>
+    <div class="chips" style="margin-bottom:10px">
+      <button onclick="setParallax(20,1.0)">✈ Full 3-Window Wing (Span 20 · Mid)</button>
+      <button onclick="setParallax(18,0.45)">Aft Wing &amp; Engine (0.45)</button>
+      <button onclick="setParallax(22,1.65)">Forward Clear Sky (1.65)</button>
+    </div>
+    <div class="row">
+      <label>Wall FOV Span</label>
+      <input type="range" id="yaw-deg" min="0" max="36" step="1" value="20" oninput="onParallaxSlide()">
+      <span id="yaw-v">20°</span>
+    </div>
+    <div class="row">
+      <label>Fuselage Seat</label>
+      <input type="range" id="seat-sp" min="0" max="2.2" step="0.05" value="1.0" oninput="onParallaxSlide()">
+      <span id="seat-v">1.00×</span>
+    </div>
+    <div class="chips" style="margin-top:10px">
+      <button onclick="setScale(1.0)" id="sc-1">1.0× Native HD</button>
+      <button onclick="setScale(1.5)" id="sc-15">1.5× Balanced</button>
+      <button onclick="setScale(2.0)" id="sc-2">2.0× Thermal Eco</button>
+    </div>
+  </section>
+
+  <section>
+    <h2>Night City Lighting, Haze &amp; Bloom Gains</h2>
+    <div class="row"><label>Street Lamps</label><input type="range" id="g-street" min="0" max="2" step="0.05" value="1" oninput="onLightGain()"><span id="g-street-v">1.00×</span></div>
+    <div class="row"><label>Lit Windows</label><input type="range" id="g-building" min="0" max="2" step="0.05" value="1" oninput="onLightGain()"><span id="g-building-v">1.00×</span></div>
+    <div class="row"><label>Far Towns</label><input type="range" id="g-far" min="0" max="2" step="0.05" value="1" oninput="onLightGain()"><span id="g-far-v">1.00×</span></div>
+    <div class="row"><label>City Haze</label><input type="range" id="g-haze" min="0" max="0.6" step="0.02" value="0.12" oninput="onLightGain()"><span id="g-haze-v">0.12</span></div>
+    <div class="row"><label>Night Bloom</label><input type="range" id="g-glow" min="0" max="1" step="0.05" value="0.35" oninput="onLightGain()"><span id="g-glow-v">0.35</span></div>
+    <button onclick="resetLightGains()" style="margin-top:6px">Reset Night Gains to Default</button>
+  </section>
+</div>
+
+<!-- TAB 4: SYSTEM, FIRMWARE UPDATES & APPLIANCE MAINTENANCE -->
+<div class="tab-pane" id="tab-sys">
+  <section>
+    <h2>Live Raspberry Pi 5 Hardware Vitals &amp; Fleet Health <button onclick="loadSystem()" style="padding:4px 9px;font-size:11.5px">↻ Refresh</button></h2>
+    <div class="kv-grid">
+      <div class="kv"><small>Firmware Version</small><strong id="sys-ver">—</strong></div>
+      <div class="kv"><small>SoC Temperature</small><strong id="sys-temp">—</strong></div>
+      <div class="kv"><small>Cooler Fan &amp; Power</small><strong id="sys-fan">—</strong></div>
+      <div class="kv"><small>PSU / Power Rail</small><strong id="sys-psu">—</strong></div>
+      <div class="kv"><small>Free Storage</small><strong id="sys-disk">—</strong></div>
+      <div class="kv"><small>Wall Clock &amp; Uptime</small><strong id="sys-clock">—</strong></div>
+    </div>
+    <div id="conn-urls" style="font-size:12px;color:var(--sub);margin-bottom:8px"></div>
+    <div class="panes" id="panes">Listening for panel heartbeats…</div>
+    <div class="chips" style="margin-top:10px">
+      <button onclick="syncPhoneClock()">🕒 Sync Wall Clock from This Phone</button>
+    </div>
+  </section>
+
+  <section>
+    <h2>Software &amp; Firmware Updates (Remote OTA · Phone Upload · USB Pendrive)</h2>
+    <div style="font-size:12px;color:var(--sub);margin-bottom:9px">
+      Atomic A/B swap with SHA-256 + Pi 5 <code>aarch64</code> ELF verification and 15 s watchdog auto-rollback. Updating the Center Pi automatically serves firmware over LAN to Left &amp; Right Pis!
+    </div>
+
+    <div style="font-size:12px;font-weight:600;margin-bottom:4px">1. Remote Internet / Local Server OTA</div>
+    <div class="url-row" style="margin-bottom:11px">
+      <input type="url" id="ota-url" placeholder="https://releases.example.com/aero-rs/manifest.json">
+      <button class="primary" onclick="triggerOta()">☁️ Check &amp; Update OTA</button>
+    </div>
+
+    <div style="font-size:12px;font-weight:600;margin-bottom:6px">2. Air-Gapped Update from Phone / Laptop (No Internet Needed)</div>
+    <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:12px">
+      <label class="file-btn">📦 Upload Pi 5 Firmware Binary (<code>aero-rs</code>)<input type="file" hidden onchange="uploadFirmware(this)"></label>
+      <button onclick="rollbackFirmware()" id="btn-rollback" style="display:none">⏪ Rollback to Previous Firmware</button>
+    </div>
+
+    <div style="font-size:12px;font-weight:600;margin-bottom:6px">3. USB Pendrive Plug-and-Update (<code>/media/aero/aero-update/</code>)</div>
+    <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
+      <button onclick="applyUsbUpdate()" id="btn-usb">🔌 Scan &amp; Apply USB Pendrive</button>
+      <span id="usb-summary" style="font-size:12px;color:var(--sub)">Checking USB port…</span>
+    </div>
+
+    <div class="status-box" id="upd-status">Updater status: Ready</div>
+  </section>
+
+  <section>
+    <h2>Security PIN, Config Backup &amp; Appliance Power</h2>
+    <div class="url-row" style="margin-bottom:12px">
+      <input type="password" id="new-pin" maxlength="4" inputmode="numeric" placeholder="New 4-digit PIN (default 1234)">
+      <button onclick="changePin()">🔑 Update Settings PIN</button>
+    </div>
+    <div class="chips">
+      <button onclick="downloadBackup()">⬇ Export Config Backup (.json)</button>
+      <label class="file-btn">⬆ Restore Config Backup<input type="file" accept=".json,application/json" hidden onchange="restoreBackup(this)"></label>
+      <button onclick="serviceAction('restart')">↻ Restart Renderer</button>
+      <button class="danger" onclick="serviceAction('reboot')">⚡ Safe Reboot Wall</button>
+      <button class="danger" onclick="resetAll()">↺ Factory Reset Settings</button>
+    </div>
+  </section>
+</div>
 
 <div class="pin-overlay" id="pin-modal">
   <div class="pin-card">
@@ -923,7 +1937,7 @@ const RADIOS = [
 const PRESETS = [
   { name: "City Lights", sub: "Hyderabad · 21:30 · 2.3 km", p: { place:"hyderabad", weather:"scattered", clock:21.5, alt:2300, mode:null } },
   { name: "Golden Hour", sub: "Dubai · 17:40 · 2.4 km", p: { place:"dubai", weather:"fair", clock:17.65, alt:2400, mode:null } },
-  { name: "Monsoon Storm", sub: "Mumbai · 2.8 km · HD Coast", p: { place:"mumbai", weather:"storm", clock:15.5, alt:2850, mode:null } },
+  { name: "Monsoon Storm", sub: "Mumbai · 2.85 km · HD Coast", p: { place:"mumbai", weather:"storm", clock:15.5, alt:2850, mode:null } },
   { name: "Alpine Dawn", sub: "Himalayas · 06:25 · 5.6 km", p: { place:"himalayas", weather:"clear", clock:6.4, alt:5600, mode:null } },
   { name: "Neon Midnight", sub: "Las Vegas · Stars & Moon", p: { place:"las_vegas", weather:"clear", clock:23.0, alt:2300, mode:null } },
   { name: "Lakefront Clouds", sub: "Chicago Midway · Towering", p: { place:"chicago_midway", weather:"towering", clock:16.5, alt:2350, mode:null } },
@@ -936,14 +1950,24 @@ const CITY_ROTATION = ["hyderabad","mumbai","dubai","dallas","phoenix","las_vega
 const WEATHERS = [[null,"Live Weather"],["clear","Clear"],["fair","Fair"],["scattered","Scattered"],["towering","Towering"],["cirrus","Cirrus"],["hazy","Hazy"],["overcast","Overcast"],["storm","Storm ⚡"]];
 
 let state = { place:null, weather:null, clock:null, alt:null, speed:null, dir:null, wing:null, ride:null, scale:null, yawDeg:null, seatSpread:null, mode:null, gains:{street:null,building:null,far:null,haze:null,glow:null,volume:null,ambience:null}, media:{audio:[],video:null} };
+let sched = { enabled:false, sleepHour:22.5, wakeHour:6.5, mode:"blind" };
 let mediaLib = [];
 let syncedVer = 0;
 let lastEditMs = 0;
 let hydrated = false;
-let lastSurfaceMode = null; // remembers null (Cabin Bezel) vs "projection" when closing/opening blind
+let lastSurfaceMode = null;
 let pinRequired = true;
 let authPin = localStorage.getItem("aero_pin") || "";
 let pinBuf = "";
+let autoClockChecked = false;
+
+function switchTab(id, btn) {
+  document.querySelectorAll(".tab-pane").forEach(p => p.classList.remove("active"));
+  document.querySelectorAll(".tab-btn").forEach(b => b.classList.remove("active"));
+  document.getElementById("tab-" + id).classList.add("active");
+  btn.classList.add("active");
+  if (id === "sys" || id === "wall") loadSystem();
+}
 
 function smoothstep(a, b, x) {
   const t = Math.max(0, Math.min(1, (x - a) / (b - a)));
@@ -995,6 +2019,7 @@ async function pinKey(ch) {
         localStorage.setItem("aero_pin", authPin);
         hidePinModal();
         toast("🔓 Settings unlocked");
+        maybeAutoSyncUnsyncedClock();
       } else {
         renderPinDots(true);
         document.getElementById("pin-msg").textContent = "Incorrect PIN";
@@ -1019,7 +2044,14 @@ async function checkInitialAuth() {
   if (!authPin) { showPinModal(""); return; }
   try {
     const r = await fetch("/api/auth", { method:"POST", headers:{"X-Aero-Pin": authPin} });
-    if (r.ok) hidePinModal(); else { authPin = ""; localStorage.removeItem("aero_pin"); showPinModal(""); }
+    if (r.ok) {
+      hidePinModal();
+      maybeAutoSyncUnsyncedClock();
+    } else {
+      authPin = "";
+      localStorage.removeItem("aero_pin");
+      showPinModal("");
+    }
   } catch {}
 }
 
@@ -1057,13 +2089,25 @@ function toast(msg) {
   t.textContent = msg;
   t.classList.add("on");
   clearTimeout(window._tt);
-  window._tt = setTimeout(() => t.classList.remove("on"), 2000);
+  window._tt = setTimeout(() => t.classList.remove("on"), 2200);
 }
 
 function fmtClock(h) {
   if (h === null || h === undefined) return "Live Solar";
-  const hh = Math.floor(h) % 24, mm = Math.floor((h % 1) * 60);
+  const hh = Math.floor(h) % 24, mm = Math.round((h % 1) * 60) % 60;
   return String(hh).padStart(2,'0') + ":" + String(mm).padStart(2,'0');
+}
+
+function renderSchedUI() {
+  const btn = document.getElementById("btn-sched");
+  btn.textContent = "⏰ Auto Schedule: " + (sched.enabled ? "ON" : "OFF");
+  btn.className = sched.enabled ? "active" : "";
+  document.getElementById("sch-blind").className = sched.mode === "blind" ? "active" : "";
+  document.getElementById("sch-standby").className = sched.mode === "standby" ? "active" : "";
+  document.getElementById("sch-sleep").value = sched.sleepHour;
+  document.getElementById("sch-wake").value = sched.wakeHour;
+  document.getElementById("sch-sleep-v").textContent = fmtClock(sched.sleepHour);
+  document.getElementById("sch-wake-v").textContent = fmtClock(sched.wakeHour);
 }
 
 function renderUI() {
@@ -1143,7 +2187,6 @@ function renderUI() {
   document.getElementById("mode-proj").className = state.mode === "projection" ? "active" : "";
   document.getElementById("mode-standby").className = state.mode === "standby" ? "active" : "";
 
-  // Update top telemetry bar
   const placeLabel = (PLACES.find(p => p[0] === state.place) || [null, "Auto Rotate"])[1];
   const weatherLabel = (WEATHERS.find(w => w[0] === state.weather) || [null, "Live"])[1];
   document.getElementById("t-place").textContent = placeLabel;
@@ -1152,6 +2195,8 @@ function renderUI() {
   document.getElementById("t-alt").textContent = altTxt;
   document.getElementById("t-speed").textContent = `${effSpd.toFixed(2)}× (${spd.toFixed(2)}×)`;
   document.getElementById("t-blind").textContent = isBlind ? "⬇ Closed" : (state.mode === "standby" ? "🌙 Standby" : (state.mode === "projection" ? "📽 Projection" : "⬆ Open"));
+
+  renderSchedUI();
 
   const aItems = mediaLib.filter(m => m.kind === "audio");
   const vItems = mediaLib.filter(m => m.kind === "video");
@@ -1173,7 +2218,7 @@ async function push(note) {
   renderUI();
   const r = await fetch("/api/wall", { method:"POST", headers: authHeaders({"Content-Type":"application/json"}), body: JSON.stringify(state) });
   if (r.status === 401) {
-    showPinModal("Enter PIN (1234) to apply changes");
+    showPinModal("Enter PIN to apply changes");
     return;
   }
   if (r.ok) {
@@ -1290,10 +2335,204 @@ function resetLightGains() {
   state.gains.street = null; state.gains.building = null; state.gains.far = null; state.gains.haze = null; state.gains.glow = null;
   push("Reset night lighting gains");
 }
+
+// Schedule & System APIs
+async function saveSchedule(note) {
+  renderSchedUI();
+  const tz = -(new Date().getTimezoneOffset() / 60);
+  const r = await fetch("/api/system/schedule", {
+    method: "POST",
+    headers: authHeaders({"Content-Type":"application/json"}),
+    body: JSON.stringify(Object.assign({}, sched, { tzOffsetHours: tz }))
+  });
+  if (r.status === 401) { showPinModal("Enter PIN to save schedule"); return; }
+  if (r.ok) toast(note || "Saved daily operating schedule");
+}
+function toggleSchedule() { sched.enabled = !sched.enabled; saveSchedule(sched.enabled ? "⏰ Auto schedule enabled" : "Auto schedule disabled"); }
+function setSchedMode(m) { sched.mode = m; saveSchedule("Night mode: " + m); }
+function onSchedSlide() {
+  sched.sleepHour = parseFloat(document.getElementById("sch-sleep").value);
+  sched.wakeHour = parseFloat(document.getElementById("sch-wake").value);
+  renderSchedUI();
+  clearTimeout(window._sct);
+  window._sct = setTimeout(() => saveSchedule("Updated sleep/wake hours"), 220);
+}
+
+async function loadSystem() {
+  try {
+    const r = await fetch("/api/system");
+    const s = await r.json();
+    const fwExtra = s.firmwareSizeMb ? ` (${s.firmwareSizeMb} MB)` : "";
+    document.getElementById("sys-ver").textContent = (s.version || "—") + fwExtra;
+    const v = s.vitals || {};
+    document.getElementById("sys-temp").textContent = v.tempC != null ? `${v.tempC.toFixed(1)} °C` : `${s.os}/${s.arch}`;
+    document.getElementById("sys-fan").textContent = (v.fanRpm != null ? `${Math.round(v.fanRpm)} RPM` : "Passive/Host") + (v.powerW != null ? ` · ${v.powerW.toFixed(1)} W` : "");
+    document.getElementById("sys-psu").textContent = v.undervoltNow ? "⚠️ Undervoltage (Check 5A PSU!)" : (v.throttledNow ? "⚠️ Thermal Cap" : "✅ Healthy 5V Rail");
+    document.getElementById("sys-disk").textContent = s.diskFreeGb != null ? `${s.diskFreeGb} GB free` : "—";
+    const upMin = Math.floor((s.uptimeSec || 0) / 60);
+    const wallDate = s.wallUnixSec ? new Date(s.wallUnixSec * 1000).toLocaleTimeString([], {hour:"2-digit",minute:"2-digit"}) : "—";
+    document.getElementById("sys-clock").textContent = `${wallDate} · up ${upMin}m`;
+    document.getElementById("btn-rollback").style.display = s.hasRollback ? "inline-block" : "none";
+    document.getElementById("upd-status").textContent = "Status: " + (s.updateStatus || "Ready");
+    if (s.appliance) {
+      const inp = document.getElementById("ota-url");
+      if (document.activeElement !== inp && s.appliance.updateUrl) inp.value = s.appliance.updateUrl;
+      if (s.appliance.schedule) {
+        sched.enabled = Boolean(s.appliance.schedule.enabled);
+        sched.sleepHour = s.appliance.schedule.sleepHour ?? 22.5;
+        sched.wakeHour = s.appliance.schedule.wakeHour ?? 6.5;
+        sched.mode = s.appliance.schedule.mode || "blind";
+        renderSchedUI();
+      }
+    }
+    if (s.usb && s.usb.mounted) {
+      const parts = [];
+      if (s.usb.hasFirmware) parts.push("Firmware " + (s.usb.firmwareVersion || "aero-rs"));
+      if (s.usb.mediaCount) parts.push(s.usb.mediaCount + " media files");
+      if (s.usb.hasConfig) parts.push("wall-config.json");
+      document.getElementById("usb-summary").textContent = `✅ USB Mounted (${s.usb.path}): ${parts.join(" + ") || "empty"}`;
+    } else {
+      document.getElementById("usb-summary").textContent = "No USB pendrive inserted (mounts automatically at /media/aero)";
+    }
+  } catch {}
+}
+
+async function syncPhoneClock() {
+  const nowSec = Date.now() / 1000;
+  const tz = -(new Date().getTimezoneOffset() / 60);
+  const r = await fetch("/api/system/clock-sync", {
+    method: "POST",
+    headers: authHeaders({"Content-Type":"application/json"}),
+    body: JSON.stringify({ unixSec: nowSec, tzOffsetHours: tz })
+  });
+  if (r.status === 401) { showPinModal("Enter PIN to sync clock"); return; }
+  if (r.ok) { toast("🕒 Wall clock synced from phone"); loadSystem(); }
+}
+
+async function maybeAutoSyncUnsyncedClock() {
+  if (autoClockChecked || !authPin) return;
+  autoClockChecked = true;
+  try {
+    const r = await fetch("/api/status");
+    const d = await r.json();
+    // If an air-gapped Pi without RTC battery drifted by > 10 minutes from the phone's real clock, heal it automatically!
+    if (d.wallUnixSec && Math.abs(Date.now() / 1000 - d.wallUnixSec) > 600) {
+      await syncPhoneClock();
+    }
+  } catch {}
+}
+
+async function triggerOta() {
+  const u = document.getElementById("ota-url").value.trim();
+  const r = await fetch("/api/system/ota", {
+    method: "POST",
+    headers: authHeaders({"Content-Type":"application/json"}),
+    body: JSON.stringify({ updateUrl: u })
+  });
+  if (r.status === 401) { showPinModal("Enter PIN to run OTA update"); return; }
+  const d = await r.json().catch(() => ({}));
+  if (r.ok) {
+    toast("☁️ Remote OTA update started…");
+    setTimeout(loadSystem, 1200);
+  } else {
+    toast("⚠️ " + (d.error || "OTA failed"));
+  }
+}
+
+async function uploadFirmware(input) {
+  const f = input.files[0];
+  if (!f) return;
+  document.getElementById("upd-status").textContent = `Uploading & verifying ${f.name} (${(f.size/1048576).toFixed(1)} MB)…`;
+  const r = await fetch("/api/system/upload-firmware", { method: "POST", headers: authHeaders(), body: f });
+  input.value = "";
+  if (r.status === 401) { showPinModal("Enter PIN to install firmware"); return; }
+  const d = await r.json().catch(() => ({}));
+  if (r.ok) {
+    toast("✅ Verified Pi 5 binary (" + d.version + ")");
+    loadSystem();
+  } else {
+    document.getElementById("upd-status").textContent = "Rejected: " + (d.error || "invalid binary");
+    toast("⚠️ " + (d.error || "Invalid firmware"));
+  }
+}
+
+async function rollbackFirmware() {
+  if (!confirm("Roll back to previous aero-rs.prev firmware and restart?")) return;
+  const r = await fetch("/api/system/rollback", { method: "POST", headers: authHeaders() });
+  if (r.status === 401) { showPinModal("Enter PIN to roll back"); return; }
+  if (r.ok) { toast("⏪ Rolling back firmware…"); setTimeout(loadSystem, 1500); }
+}
+
+async function applyUsbUpdate() {
+  const r = await fetch("/api/system/usb-apply", { method: "POST", headers: authHeaders() });
+  if (r.status === 401) { showPinModal("Enter PIN to import USB"); return; }
+  const d = await r.json().catch(() => ({}));
+  if (r.ok) {
+    toast(`🔌 USB applied (${d.importedMedia || 0} media)`);
+    loadMedia();
+    loadSystem();
+    poll();
+  } else {
+    toast("⚠️ " + (d.error || "No USB pendrive detected"));
+  }
+}
+
+async function changePin() {
+  const np = document.getElementById("new-pin").value.trim();
+  if (!/^\d{4}$/.test(np)) { toast("⚠️ Enter a 4-digit numeric PIN"); return; }
+  const r = await fetch("/api/system/pin", {
+    method: "POST",
+    headers: authHeaders({"Content-Type":"application/json"}),
+    body: JSON.stringify({ newPin: np })
+  });
+  if (r.status === 401) { showPinModal("Enter current PIN"); return; }
+  if (r.ok) {
+    authPin = np;
+    localStorage.setItem("aero_pin", np);
+    document.getElementById("new-pin").value = "";
+    toast("🔑 Settings PIN updated");
+  }
+}
+
+function downloadBackup() {
+  window.location.href = "/api/system/backup?pin=" + encodeURIComponent(authPin);
+}
+
+async function restoreBackup(input) {
+  const f = input.files[0];
+  if (!f) return;
+  const txt = await f.text();
+  input.value = "";
+  const r = await fetch("/api/system/restore", { method: "POST", headers: authHeaders({"Content-Type":"application/json"}), body: txt });
+  if (r.status === 401) { showPinModal("Enter PIN to restore backup"); return; }
+  if (r.ok) {
+    const w = await r.json();
+    hydrateFromWall(w);
+    loadSystem();
+    toast("✅ Restored configuration backup");
+  } else {
+    toast("⚠️ Invalid backup JSON");
+  }
+}
+
+async function serviceAction(action) {
+  if (action === "reboot" && !confirm("Safely reboot the Aero Window Pi?")) return;
+  const r = await fetch("/api/system/service", {
+    method: "POST",
+    headers: authHeaders({"Content-Type":"application/json"}),
+    body: JSON.stringify({ action })
+  });
+  if (r.status === 401) { showPinModal("Enter PIN"); return; }
+  if (r.ok) {
+    const d = await r.json().catch(() => ({}));
+    toast(d.note || (action === "reboot" ? "⚡ Rebooting wall…" : "↻ Restarting renderer…"));
+  }
+}
+
 async function resetAll() {
   markEdit();
   const r = await fetch("/api/wall/reset", { method:"POST", headers: authHeaders() });
-  if (r.status === 401) { showPinModal("Enter PIN (1234) to reset"); return; }
+  if (r.status === 401) { showPinModal("Enter PIN to reset"); return; }
   if (r.ok) {
     const w = await r.json();
     hydrateFromWall(w);
@@ -1309,7 +2548,7 @@ async function uploadFile(input, kind) {
   st.textContent = "Uploading " + f.name + "…";
   const r = await fetch("/api/media?name=" + encodeURIComponent(f.name), { method:"POST", headers: authHeaders(), body: f });
   input.value = "";
-  if (r.status === 401) { st.textContent = "Locked — enter PIN"; showPinModal("Enter PIN (1234) to upload"); return; }
+  if (r.status === 401) { st.textContent = "Locked — enter PIN"; showPinModal("Enter PIN to upload"); return; }
   if (r.ok) {
     const d = await r.json();
     st.textContent = "Uploaded " + d.name;
@@ -1322,7 +2561,7 @@ async function uploadFile(input, kind) {
 
 async function delMedia(name) {
   const r = await fetch("/api/media?name=" + encodeURIComponent(name), { method:"DELETE", headers: authHeaders() });
-  if (r.status === 401) { showPinModal("Enter PIN (1234) to delete"); return; }
+  if (r.status === 401) { showPinModal("Enter PIN to delete"); return; }
   if (state.media.video === name) state.media.video = null;
   state.media.audio = state.media.audio.filter(x => x !== name);
   await loadMedia();
@@ -1351,7 +2590,8 @@ async function poll() {
     }
     if (d.lanUrl) {
       document.getElementById("conn-urls").innerHTML =
-        `LAN URL: <code>${d.lanUrl}</code>` + (d.mdnsUrl ? ` · mDNS: <code>${d.mdnsUrl}</code>` : "");
+        `LAN URL: <code>${d.lanUrl}</code>` + (d.mdnsUrl ? ` · mDNS: <code>${d.mdnsUrl}</code>` : "")
+        + ` · Fleet Firmware URL: <code>${d.lanUrl}/api/firmware/manifest.json</code>`;
     }
     if (d.panes && d.panes.length) {
       document.getElementById("panes").innerHTML = d.panes.map(p =>
@@ -1366,7 +2606,11 @@ async function poll() {
   await poll();
   await checkInitialAuth();
   loadMedia();
+  loadSystem();
   setInterval(poll, 2000);
+  setInterval(() => {
+    if (document.getElementById("tab-sys").classList.contains("active")) loadSystem();
+  }, 4000);
 })();
 </script>
 </body>
@@ -1410,5 +2654,31 @@ mod tests {
         assert!(!check_pin("POST /api/wall HTTP/1.1\r\nX-Aero-Pin: 0000\r\n", Some("1234")));
         assert!(!check_pin("POST /api/wall HTTP/1.1\r\n", Some("1234")));
         assert!(check_pin("POST /api/wall HTTP/1.1\r\n", None));
+    }
+
+    #[test]
+    fn sha256_elf_verifier_and_sleep_schedule_work() {
+        // FIPS 180-4 NIST test vectors
+        assert_eq!(sha256_hex(b""), "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
+        assert_eq!(sha256_hex(b"abc"), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+
+        // ELF64 little-endian aarch64 (`e_machine = 0x00B7`) check
+        let mut fake_elf = vec![0u8; 600 * 1024];
+        fake_elf[0..4].copy_from_slice(b"\x7fELF");
+        fake_elf[4] = 2; // 64-bit
+        fake_elf[5] = 1; // little-endian
+        fake_elf[18] = 0xB7; // EM_AARCH64
+        fake_elf[19] = 0x00;
+        assert!(verify_aarch64_elf(&fake_elf).is_ok());
+        fake_elf[18] = 0x3E; // x86_64 -> must reject!
+        assert!(verify_aarch64_elf(&fake_elf).is_err());
+        assert!(verify_aarch64_elf(b"<html>404</html>").is_err());
+
+        // Overnight sleep window (22:30 -> 06:30) and daytime window (13:00 -> 15:00)
+        assert!(is_in_sleep_window(23.0, 22.5, 6.5));
+        assert!(is_in_sleep_window(2.0, 22.5, 6.5));
+        assert!(!is_in_sleep_window(12.0, 22.5, 6.5));
+        assert!(is_in_sleep_window(14.0, 13.0, 15.0));
+        assert!(!is_in_sleep_window(16.0, 13.0, 15.0));
     }
 }

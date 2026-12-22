@@ -1,0 +1,9 @@
+[Unit]
+Description=Aero Window Zero-Touch USB Pendrive Firmware & Media Updater
+After=local-fs.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/aero-rs-usb-update.sh
+StandardOutput=journal
+StandardError=journal
