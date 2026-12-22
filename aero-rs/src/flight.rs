@@ -142,7 +142,9 @@ pub struct Pose {
 pub struct Track {
     seed: f64,
     orbit_m: f64,
+    natural_dir: f64,
     dir: f64,
+    theta_offset: f64,
     phase: f64,
     aspect: f64,
     cos_t: f64,
@@ -194,7 +196,9 @@ pub fn path_for(seed: f64, orbit_m: f64) -> Track {
     Track {
         seed,
         orbit_m,
+        natural_dir: dir,
         dir,
+        theta_offset: 0.0,
         phase: hash(seed + 1.0) * 2.0 * PI,
         aspect: 1.0 + 0.3 * hash(seed + 2.0),
         cos_t: tilt.cos(),
@@ -205,9 +209,29 @@ pub fn path_for(seed: f64, orbit_m: f64) -> Track {
 }
 
 impl Track {
+    /// Current orbit direction mode: `"left"` (port window, flying left->right, `dir > 0`) or
+    /// `"right"` (starboard window, flying right->left, `dir < 0`).
+    pub fn dir_name(&self) -> &'static str {
+        if self.dir > 0.0 { "left" } else { "right" }
+    }
+
+    /// Smoothly set orbit direction (`None` = natural visit dir, `Some("left")` = +1 port/fly-right,
+    /// `Some("right")` = -1 starboard/fly-left) at flight second `at_fsec` without jumping `(x, z)` or `climb_m`.
+    pub fn set_dir_mode(&mut self, mode: Option<&str>, at_fsec: f64) {
+        let target = match mode {
+            Some("left") => 1.0,
+            Some("right") => -1.0,
+            _ => self.natural_dir,
+        };
+        if (target - self.dir).abs() > 1e-6 {
+            self.theta_offset += (self.dir - target) * at_fsec * SPEED_M_S / self.orbit_m;
+            self.dir = target;
+        }
+    }
+
     /// Offset from the pin, m (x east, z north).
     fn at(&self, sec: f64) -> (f64, f64) {
-        let theta = self.phase + self.dir * sec * SPEED_M_S / self.orbit_m;
+        let theta = self.phase + self.theta_offset + self.dir * sec * SPEED_M_S / self.orbit_m;
         let r = self.orbit_m * (1.0 + 0.06 * (3.0 * theta + self.phase).sin());
         let (ex, ez) = (r * self.aspect * theta.cos(), r * theta.sin());
         (ex * self.cos_t - ez * self.sin_t, ex * self.sin_t + ez * self.cos_t)
@@ -363,5 +387,29 @@ mod tests {
                 assert!((got - want).abs() < 1e-9, "{seed} {sec}: {got} vs {want}");
             }
         }
+    }
+
+    #[test]
+    fn set_dir_mode_flips_direction_without_position_jump() {
+        let mut t = path_for(12345.0, ORBIT_M);
+        let at_sec = 1_790_000_123.45;
+        let p0 = t.pose(at_sec);
+        let orig_dir = t.dir_name();
+        let flipped = if orig_dir == "left" { "right" } else { "left" };
+        t.set_dir_mode(Some(flipped), at_sec);
+        assert_eq!(t.dir_name(), flipped);
+        let p1 = t.pose(at_sec);
+        assert!((p1.x - p0.x).abs() < 1e-5, "x jumped: {} vs {}", p1.x, p0.x);
+        assert!((p1.z - p0.z).abs() < 1e-5, "z jumped: {} vs {}", p1.z, p0.z);
+        assert!((p1.climb_m - p0.climb_m).abs() < 1e-9);
+        // Window side (sign of sin(look)) flips between port (-1) and starboard (+1):
+        assert_ne!(p0.look.sin() < 0.0, p1.look.sin() < 0.0);
+        // Flipping back to Auto (`None`) at a later second also preserves exact `(x, z)` continuity!
+        let later = at_sec + 42.0;
+        let p2 = t.pose(later);
+        t.set_dir_mode(None, later);
+        assert_eq!(t.dir_name(), orig_dir);
+        let p3 = t.pose(later);
+        assert!((p3.x - p2.x).abs() < 1e-5 && (p3.z - p2.z).abs() < 1e-5);
     }
 }

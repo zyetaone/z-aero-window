@@ -736,7 +736,11 @@ fn cabin_fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     // thin lanes by the airflow, each a bright head with a fading tail. aero-3 draws DOM beads.
     var rain = 0.0;
     if f.air.y > 0.0 {
-        let q = pos.xy / f.screen.y;
+        // Starboard window (`wing_light.g > wing_light.r`): nose is left, so airflow sweeps beads left -> right!
+        // Port window (or `--look aero3`): nose is right, so airflow sweeps beads right -> left.
+        let starboard_flow = f.look.w > 0.5 && f.wing_light.g > f.wing_light.r;
+        let qx = select(pos.x, f.screen.x - pos.x, starboard_flow) / f.screen.y;
+        let q = vec2(qx, pos.y / f.screen.y);
         let y = q.y * 130.0 + q.x * 9.0;
         let lane = floor(y);
         let h = hash2(vec2(lane, 3.0));

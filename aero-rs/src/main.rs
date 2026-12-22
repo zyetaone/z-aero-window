@@ -111,13 +111,17 @@ struct Args {
     wall_locked: bool,
     /// Render resolution divisor (1.0 native .. 3.0 third-res upscaled), from --scale or wall push.
     scale: f64,
-    /// Flight & cloud drift speed multiplier (default 1.45 in aero-rs look, 1.0 under --look aero3).
+    /// Flight & cloud drift speed multiplier (default 1.15 in aero-rs look, 1.0 under --look aero3), and optional orbit dir ("left"|"right").
     speed: f64,
+    dir: Option<String>,
+    has_cli_override: bool,
     /// Optional built-in HTTP `/admin` & `/api/wall` server port (auto 3000 on `--role center` without `--wall`).
     serve: Option<u16>,
     /// Fullscreen video clip media id pushed by the wall (played via mpv).
     video: Option<String>,
 }
+
+const DEFAULT_SPEED: f64 = 1.15;
 
 fn args() -> Args {
     let v: Vec<String> = std::env::args().collect();
@@ -130,6 +134,9 @@ fn args() -> Args {
     let standalone_live = !on_wall_mode && get("--clock").is_none() && get("--shot").is_none() && num("--seconds").is_none();
     let triptych = v.iter().any(|a| a == "--triptych");
     let yaw_deg = num("--yaw").unwrap_or(if triptych { 20.0 } else { 22.0 });
+    let has_cli_override = ["--place", "--clock", "--weather", "--alt", "--speed", "--dir", "--projection", "--video"]
+        .iter()
+        .any(|flag| v.iter().any(|arg| arg == flag));
     Args {
         place: get("--place").unwrap_or_else(|| "hyderabad".into()),
         clock: num("--clock").unwrap_or(12.0),
@@ -187,17 +194,60 @@ fn args() -> Args {
                 && wall_arg.as_ref().is_some_and(|w| w.contains("//localhost") || w.contains("//127.0.0.1"))),
         wall_locked: on_wall_mode,
         scale: num("--scale").unwrap_or(1.0).clamp(1.0, 3.0),
-        speed: num("--speed").unwrap_or(1.45).clamp(0.4, 4.0),
+        speed: num("--speed").unwrap_or(DEFAULT_SPEED).clamp(0.2, 4.0),
+        dir: get("--dir").filter(|s| matches!(s.as_str(), "left" | "right")),
+        has_cli_override,
         serve,
         video: get("--video"),
     }
 }
 
 impl Args {
-    /// This run with a wall push over it: plan.ts's URL > wall, except that aero-rs's own flags
-    /// always carry a value, so the wall wins where it says something (a wall pane passes none).
-    /// Gains replace the mix, never multiply it (main.ts).
+    /// Serialize current config as a `/api/wall`-compatible JSON object for `/admin` hydration & persistence.
+    fn to_wall_json(&self) -> String {
+        let mode = if self.blind_mode {
+            Some("blind")
+        } else if self.blank {
+            Some("standby")
+        } else if self.projection {
+            Some("projection")
+        } else {
+            None
+        };
+        serde_json::json!({
+            "place": if self.follow_place { None } else { Some(self.place.as_str()) },
+            "weather": self.weather,
+            "clock": if self.live { None } else { Some(self.clock) },
+            "alt": self.alt,
+            "speed": Some(self.speed),
+            "dir": self.dir,
+            "wing": Some(self.wing),
+            "ride": Some(self.ride),
+            "scale": Some(self.scale),
+            "yawDeg": Some(self.yaw_deg),
+            "seatSpread": Some(self.seat_spread),
+            "mode": mode,
+            "gains": {
+                "street": Some(self.groups[0]),
+                "building": Some(self.groups[1]),
+                "far": Some(self.groups[2]),
+                "haze": Some(self.haze_mix),
+                "glow": Some(self.glow),
+                "volume": Some(self.volume),
+                "ambience": self.ambience,
+            },
+            "media": {
+                "audio": self.tracks,
+                "video": self.video,
+            }
+        })
+        .to_string()
+    }
+
+    /// Apply a wall push onto `self`. When `w.version > 1.0` (an operator `/admin` push or persisted config),
+    /// explicit `null` fields in `w` (`place`, `weather`, `clock`, `alt`, `dir`, `mode`) reset to Auto / Live!
     fn with(&self, w: &wall::Wall) -> Args {
+        let pushed = w.version > 1.0;
         let yaw_deg = w.yaw_deg.unwrap_or(self.yaw_deg);
         let yaw = match self.role.as_deref() {
             Some("left") => -yaw_deg * flight::RAD,
@@ -206,9 +256,16 @@ impl Args {
         };
         Args {
             place: w.place.clone().unwrap_or_else(|| self.place.clone()),
-            weather: w.weather.clone().or_else(|| self.weather.clone()),
+            follow_place: if pushed { w.place.is_none() } else { self.follow_place && w.place.is_none() },
+            weather: if pushed { w.weather.clone() } else { w.weather.clone().or_else(|| self.weather.clone()) },
             clock: w.clock.unwrap_or(self.clock),
-            alt: w.alt.or(self.alt),
+            live_clock: if pushed { w.clock.is_none() } else { self.live_clock && w.clock.is_none() },
+            live: if pushed { w.clock.is_none() } else { self.live && w.clock.is_none() },
+            alt: if pushed { w.alt } else { w.alt.or(self.alt) },
+            speed: w.speed.unwrap_or(if pushed { DEFAULT_SPEED } else { self.speed }).clamp(0.2, 4.0),
+            dir: if pushed { w.dir.clone() } else { w.dir.clone().or_else(|| self.dir.clone()) },
+            wing: w.wing.unwrap_or(if pushed { true } else { self.wing }),
+            ride: w.ride.unwrap_or(if pushed { true } else { self.ride }),
             yaw,
             yaw_deg,
             seat_spread: w.seat_spread.unwrap_or(self.seat_spread).clamp(0.0, 2.5),
@@ -217,11 +274,11 @@ impl Args {
             glow: w.glow.unwrap_or(GLOW),
             blank: matches!(w.mode.as_deref(), Some("blind" | "standby")),
             blind_mode: w.mode.as_deref() == Some("blind"),
-            projection: w.mode.as_deref() == Some("projection") || (w.mode.is_none() && self.projection),
+            projection: if pushed { w.mode.as_deref() == Some("projection") } else { w.mode.as_deref() == Some("projection") || (w.mode.is_none() && self.projection) },
             tracks: w.audio.clone(),
-            volume: w.volume.unwrap_or(self.volume),
-            ambience: w.ambience.or(self.ambience),
-            scale: w.scale.unwrap_or(self.scale).clamp(1.0, 3.0),
+            volume: w.volume.unwrap_or(if pushed { 0.65 } else { self.volume }),
+            ambience: if pushed { w.ambience } else { w.ambience.or(self.ambience) },
+            scale: w.scale.unwrap_or(if pushed { 1.0 } else { self.scale }).clamp(1.0, 3.0),
             video: w.video.clone(),
             ..self.clone()
         }
@@ -233,10 +290,10 @@ impl Args {
     fn plan(&self, w: Option<&wall::Wall>, sec: f64) -> Args {
         let mut a = w.map_or_else(|| self.clone(), |w| self.with(w));
         a.sec = sec;
-        if self.follow_place && w.is_none_or(|w| w.place.is_none()) {
+        if a.follow_place && w.is_none_or(|w| w.place.is_none()) {
             a.place = flight::destination_at(sec).into();
         }
-        a.live = self.live_clock && w.is_none_or(|w| w.clock.is_none());
+        a.live = a.live_clock && w.is_none_or(|w| w.clock.is_none());
         a
     }
 }
@@ -327,8 +384,8 @@ struct Scene {
     bloom: bool,
     scale: f64,
     speed: f64,
-    /// Fixed 10-minute slot start this scene was built for, so `flight_sec` never jumps mid-flight.
-    slot_origin: f64,
+    /// `(anchor_wall_sec, anchor_flight_sec)` so live speed adjustments never teleport the aircraft.
+    speed_anchor: (f64, f64),
     /// Damped aircraft altitude (metres in scene space) for seamless ridge & manual altitude transitions.
     smooth_y: std::cell::Cell<Option<f64>>,
     last_sec: std::cell::Cell<Option<f64>>,
@@ -356,7 +413,12 @@ impl Scene {
         let weather = weather::weather_for(&a.place, slot_ms, a.weather.as_deref());
         let deck = ground_m + weather.deck_m;
         // Past aero-3: 1.6x the puffs, so the deck reads as a deck under the wing (--look aero3: aero-3's count).
-        let track = flight::track_at(a.sec, ground_m, orbit_m);
+        let mut track = flight::track_at(a.sec, ground_m, orbit_m);
+        let init_speed = if a.aero3_look { 1.0 } else { a.speed.clamp(0.2, 4.0) };
+        if !a.aero3_look {
+            // Anchor initial orbit direction at `slot_origin` so 3 wall Pis booting seconds apart stay 100% phase-locked.
+            track.set_dir_mode(a.dir.as_deref(), slot_origin);
+        }
         // Over cities, fly lower (~1.6-2.9 km AGL) so 40k 3D buildings & lit streets read clearly;
         // over the Himalayas (8,849 m peaks above a 5,000 m base), fly high (~5.2-6.8 km AGL = 10-11.8 km ASL)!
         let is_mountain = a.place == "himalayas";
@@ -480,8 +542,8 @@ impl Scene {
             show_wing: a.wing,
             bloom: a.bloom && !a.aero3_look,
             scale: if a.aero3_look { 1.0 } else { a.scale.clamp(1.0, 3.0) },
-            speed: if a.aero3_look { 1.0 } else { a.speed.clamp(0.4, 4.0) },
-            slot_origin,
+            speed: init_speed,
+            speed_anchor: (slot_origin, slot_origin),
             smooth_y: std::cell::Cell::new(None),
             last_sec: std::cell::Cell::new(None),
             facades: a.facades && !a.aero3_look,
@@ -584,13 +646,25 @@ impl Scene {
         self.lst = stars::sidereal_deg(sky_ms, self.lon_deg) * flight::RAD;
     }
 
-    /// Continuous flight clock anchored to `self.slot_origin` so crossing a 10-minute wall boundary
-    /// never teleports the aircraft or clouds, while all 3 wall panels stay locked in sync.
+    /// Continuous flight clock anchored to `self.speed_anchor` so crossing a 10-minute wall boundary
+    /// or sliding speed live never teleports the aircraft or clouds, while all 3 wall panels stay synced.
     fn flight_sec(&self, sec: f64) -> f64 {
-        if (self.speed - 1.0).abs() < 1e-4 {
+        if self.aero3_look {
             sec
         } else {
-            self.slot_origin + (sec - self.slot_origin) * self.speed
+            self.speed_anchor.1 + (sec - self.speed_anchor.0) * self.speed
+        }
+    }
+
+    fn set_speed(&mut self, next_speed: f64, anchor_sec: f64) {
+        if self.aero3_look {
+            return;
+        }
+        let clamped = next_speed.clamp(0.2, 4.0);
+        if (clamped - self.speed).abs() > 1e-4 {
+            let cur_fsec = self.flight_sec(anchor_sec);
+            self.speed_anchor = (anchor_sec, cur_fsec);
+            self.speed = clamped;
         }
     }
 
@@ -1912,10 +1986,12 @@ struct App {
     chime_seq: u32,
     prev_agl: Option<(Instant, f32)>,
     thermal: meter::ThermalGuard,
-    /// Pre-encoded 29×29 `/admin` QR matrix (slot [7][1] toggled when shown), hide deadline, and local browser URL.
+    ///Pre-encoded 29×29 `/admin` QR matrix (slot [7][1] toggled when shown), hide deadline, and local browser URL.
     qr_bits: Option<[[u32; 4]; 8]>,
     qr_until: Option<Instant>,
     local_admin_url: String,
+    server_handle: Option<server::ServerHandle>,
+    local_pushed_ver: f64,
     wall_hold_triggered: bool,
 }
 
@@ -2063,17 +2139,40 @@ impl App {
         }
     }
 
-    /// Reset standalone overrides back to live real-world solar time, natural altitude/speed, and open blind.
+    fn current_flight_sec(&self) -> f64 {
+        self.wall.as_ref().map_or_else(|| self.args.sec + self.start.elapsed().as_secs_f64(), wall::WallSync::wall_now)
+    }
+
+    /// Push local keyboard/scroll changes into the built-in `/admin` server so browsers & follower Pis stay synced.
+    fn sync_local_to_server(&mut self) {
+        if let Some(ref srv) = self.server_handle {
+            let json = self.args.to_wall_json();
+            if let Some(v) = srv.sync_local(&json) {
+                self.local_pushed_ver = v as f64;
+            }
+        }
+    }
+
+    /// Reset standalone overrides back to live real-world solar time, natural altitude/speed/dir, and open blind.
     fn reset_live(&mut self) {
         self.touch.manual_clock_at = None;
         self.touch.target = 0.0;
         self.touch.taps.clear();
+        let now_sec = self.current_flight_sec();
+        self.args.live = true;
+        self.args.live_clock = true;
+        self.args.alt = None;
+        self.args.speed = DEFAULT_SPEED;
+        self.args.dir = None;
         if let Some(s) = self.scene.as_mut() {
             s.live = true;
-            s.alt = self.args.alt;
-            s.speed = if s.aero3_look { 1.0 } else { self.args.speed };
+            s.alt = None;
+            s.set_speed(DEFAULT_SPEED, now_sec);
+            let fsec = s.flight_sec(now_sec);
+            s.track.set_dir_mode(None, fsec);
             eprintln!("aero-rs: reset to live solar time & natural flight");
         }
+        self.sync_local_to_server();
     }
 
     /// Launch a curated Experience preset (keys `1`..`8` in standalone preview) under the blind.
@@ -2081,19 +2180,21 @@ impl App {
         if self.args.wall_locked || self.touch.departing {
             return;
         }
+        self.args.place = place.into();
+        self.args.follow_place = false;
+        self.args.weather = Some(weather.into());
+        self.args.clock = clock;
+        self.args.live = false;
+        self.args.live_clock = false;
+        self.args.alt = Some(alt);
         let mut a = self.args.clone();
-        a.place = place.into();
-        a.weather = Some(weather.into());
-        a.clock = clock;
-        a.live = false;
-        a.alt = Some(alt);
         a.sec = unix_now();
         eprintln!("aero-rs: experience '{name}' -> {place} ({weather}, {clock:.1}h, {alt:.0}m)");
-        self.args.place = a.place.clone();
         self.touch.manual_clock_at = Some(Instant::now());
         self.next_place = Some(a.place.clone());
         self.next = Some((0.0, std::thread::spawn(move || Scene::load(&a))));
         (self.touch.target, self.touch.departing) = (1.0, true);
+        self.sync_local_to_server();
     }
 
     /// Trigger a lone-pane departure to the next city in rotation (used by blind drag and `N` key).
@@ -2119,9 +2220,13 @@ impl App {
         a.live = self.scene.as_ref().is_some_and(|s| s.live);
         eprintln!("aero-rs: blind down, departing for {place}");
         self.args.place = a.place.clone();
+        self.args.follow_place = false;
+        self.args.weather = None;
+        self.args.alt = None;
         self.next_place = Some(a.place.clone());
         self.next = Some((0.0, std::thread::spawn(move || Scene::load(&a))));
         (self.touch.target, self.touch.departing) = (1.0, true);
+        self.sync_local_to_server();
     }
 
     fn release(&mut self) {
@@ -2239,7 +2344,9 @@ impl App {
     /// reloads then, under its blind).
     fn changeover(&mut self) {
         let now = self.wall_now();
-        if let Some(w) = self.wall.as_ref().and_then(|ws| ws.rx.try_iter().last()) {
+        if let Some(w) = self.wall.as_ref().and_then(|ws| ws.rx.try_iter().last())
+            && (w.version - self.local_pushed_ver).abs() > 1e-6
+        {
             let due = w.apply_at.min(now + wall::MAX_WAIT_SEC);
             let mut a = self.args.plan(Some(&w), due);
             if let Some(live_origin) = self.wall.as_ref().and_then(wall::WallSync::current_origin) {
@@ -2263,25 +2370,40 @@ impl App {
                     self.music = music_for(&a);
                 }
             }
-            (self.args.tracks, self.args.video, self.args.volume, self.args.ambience, self.args.blank) =
-                (a.tracks.clone(), a.video.clone(), a.volume, a.ambience, a.blank);
+            let live_sec = self.current_flight_sec();
+            // Keep `self.args` 100% synced with the pushed config so future departures keep every setting,
+            // while preserving standalone `self.args.sec` and resolved `self.args.wall` origin.
+            let prev_wall_origin = self.args.wall.clone();
+            let prev_sec = self.args.sec;
+            self.args = a.clone();
+            self.args.sec = prev_sec;
+            if self.args.wall.is_none() {
+                self.args.wall = prev_wall_origin;
+            }
             self.blank_flag.store(a.blank, std::sync::atomic::Ordering::Relaxed);
             if let Some(o) = &a.wall {
                 report_unmet(&w, o);
             }
             // Fast path: if `place`, `weather`, and `scale` match the already-loaded 3D scene,
-            // apply clock, altitude, parallax, projection mode, blind/standby, and gains LIVE in 0 ms!
+            // apply clock, altitude, speed, direction, wing, ride, parallax, projection, blind/standby, and gains LIVE in 0 ms!
             let needs_reload = self.scene.as_ref().is_none_or(|s| {
                 let target_weather = a.weather.as_deref().unwrap_or(s.weather.name);
                 s.place != a.place || s.weather.name != target_weather || (s.scale - a.scale).abs() > 0.01
             });
             if !needs_reload {
+                // Multi-Pi walls anchor to `w.apply_at` for deterministic 3-screen phase lock; standalone/triptych anchors to `live_sec` for 0 mm jump.
+                let anchor_sec = if self.args.wall_locked && w.apply_at > 0.0 { w.apply_at } else { live_sec };
                 if let Some(s) = self.scene.as_mut() {
                     s.live = a.live;
                     if !a.live {
                         s.set_clock(a.clock);
                     }
                     s.alt = a.alt;
+                    s.set_speed(a.speed, anchor_sec);
+                    let fsec = s.flight_sec(anchor_sec);
+                    s.track.set_dir_mode(a.dir.as_deref(), fsec);
+                    s.show_wing = a.wing;
+                    s.ride = a.ride;
                     s.yaw = a.yaw;
                     s.yaw_deg = a.yaw_deg;
                     s.seat_spread = a.seat_spread;
@@ -2460,12 +2582,34 @@ impl ApplicationHandler for App {
                     self.args.projection = s.projection;
                     eprintln!("aero-rs: display mode -> {}", if s.projection { "Projection Surface (borderless)" } else { "Cabin Window (bezel)" });
                 }
+                self.sync_local_to_server();
             }
             WindowEvent::KeyboardInput { event: KeyEvent { logical_key: Key::Character(ref ch), state: ElementState::Pressed, .. }, .. } if ch.eq_ignore_ascii_case("w") => {
                 if let Some(s) = self.scene.as_mut() {
                     s.show_wing = !s.show_wing;
+                    self.args.wing = s.show_wing;
                     eprintln!("aero-rs: wing visible={}", s.show_wing);
                 }
+                self.sync_local_to_server();
+            }
+            WindowEvent::KeyboardInput { event: KeyEvent { logical_key: Key::Character(ref ch), state: ElementState::Pressed, .. }, .. } if ch.eq_ignore_ascii_case("d") && !self.args.wall_locked => {
+                let now_sec = self.current_flight_sec();
+                if let Some(s) = self.scene.as_mut() {
+                    let next_dir = if s.track.dir_name() == "left" { "right" } else { "left" };
+                    let fsec = s.flight_sec(now_sec);
+                    s.track.set_dir_mode(Some(next_dir), fsec);
+                    self.args.dir = Some(next_dir.into());
+                    eprintln!("aero-rs: flight direction -> {next_dir} window ({})", if next_dir == "right" { "← Fly Left" } else { "Fly Right →" });
+                }
+                self.sync_local_to_server();
+            }
+            WindowEvent::KeyboardInput { event: KeyEvent { logical_key: Key::Character(ref ch), state: ElementState::Pressed, .. }, .. } if ch.eq_ignore_ascii_case("m") && !self.args.wall_locked => {
+                if let Some(s) = self.scene.as_mut() {
+                    s.ride = !s.ride;
+                    self.args.ride = s.ride;
+                    eprintln!("aero-rs: banking & turbulence motion={}", s.ride);
+                }
+                self.sync_local_to_server();
             }
             WindowEvent::KeyboardInput { event: KeyEvent { logical_key: Key::Character(ref ch), state: ElementState::Pressed, .. }, .. } if ch.eq_ignore_ascii_case("g") => {
                 self.chime_seq = self.chime_seq.wrapping_add(1);
@@ -2488,24 +2632,32 @@ impl ApplicationHandler for App {
                         s.live = false;
                         self.touch.manual_clock_at = Some(Instant::now());
                         s.set_clock(s.clock - 1.0);
+                        (self.args.live, self.args.live_clock, self.args.clock) = (false, false, s.clock);
                     }
+                    self.sync_local_to_server();
                 }
                 Key::Named(NamedKey::ArrowRight) => {
                     if let Some(s) = self.scene.as_mut() {
                         s.live = false;
                         self.touch.manual_clock_at = Some(Instant::now());
                         s.set_clock(s.clock + 1.0);
+                        (self.args.live, self.args.live_clock, self.args.clock) = (false, false, s.clock);
                     }
+                    self.sync_local_to_server();
                 }
                 Key::Named(NamedKey::ArrowUp) | Key::Named(NamedKey::PageUp) => {
                     if let Some(s) = self.scene.as_mut() {
                         s.step_alt(400.0);
+                        self.args.alt = s.alt;
                     }
+                    self.sync_local_to_server();
                 }
                 Key::Named(NamedKey::ArrowDown) | Key::Named(NamedKey::PageDown) => {
                     if let Some(s) = self.scene.as_mut() {
                         s.step_alt(-400.0);
+                        self.args.alt = s.alt;
                     }
+                    self.sync_local_to_server();
                 }
                 Key::Character(ref ch) => match ch.as_str() {
                     "b" | "B" if !self.touch.departing => {
@@ -2515,16 +2667,22 @@ impl ApplicationHandler for App {
                     "n" | "N" => self.depart_next(),
                     "r" | "R" => self.reset_live(),
                     "+" | "=" => {
+                        let now_sec = self.current_flight_sec();
                         if let Some(s) = self.scene.as_mut() {
-                            s.speed = (s.speed + 0.25).clamp(0.4, 4.0);
+                            s.set_speed(s.speed + 0.25, now_sec);
+                            self.args.speed = s.speed;
                             eprintln!("aero-rs: speed {:.2}x", s.speed);
                         }
+                        self.sync_local_to_server();
                     }
                     "-" | "_" => {
+                        let now_sec = self.current_flight_sec();
                         if let Some(s) = self.scene.as_mut() {
-                            s.speed = (s.speed - 0.25).clamp(0.4, 4.0);
+                            s.set_speed(s.speed - 0.25, now_sec);
+                            self.args.speed = s.speed;
                             eprintln!("aero-rs: speed {:.2}x", s.speed);
                         }
+                        self.sync_local_to_server();
                     }
                     "," | "<" => {
                         if let Some(s) = self.scene.as_mut() {
@@ -2532,6 +2690,7 @@ impl ApplicationHandler for App {
                             self.args.yaw_deg = s.yaw_deg;
                             eprintln!("aero-rs: 3-window outer yaw {:.0}°", s.yaw_deg);
                         }
+                        self.sync_local_to_server();
                     }
                     "." | ">" => {
                         if let Some(s) = self.scene.as_mut() {
@@ -2539,6 +2698,7 @@ impl ApplicationHandler for App {
                             self.args.yaw_deg = s.yaw_deg;
                             eprintln!("aero-rs: 3-window outer yaw {:.0}°", s.yaw_deg);
                         }
+                        self.sync_local_to_server();
                     }
                     "[" | "{" => {
                         if let Some(s) = self.scene.as_mut() {
@@ -2546,6 +2706,7 @@ impl ApplicationHandler for App {
                             self.args.seat_spread = s.seat_spread;
                             eprintln!("aero-rs: 3-window row spacing {:.2}x", s.seat_spread);
                         }
+                        self.sync_local_to_server();
                     }
                     "]" | "}" => {
                         if let Some(s) = self.scene.as_mut() {
@@ -2553,6 +2714,7 @@ impl ApplicationHandler for App {
                             self.args.seat_spread = s.seat_spread;
                             eprintln!("aero-rs: 3-window row spacing {:.2}x", s.seat_spread);
                         }
+                        self.sync_local_to_server();
                     }
                     "0" => {
                         if let Some(s) = self.scene.as_mut() {
@@ -2560,6 +2722,7 @@ impl ApplicationHandler for App {
                             (self.args.yaw_deg, self.args.seat_spread) = (12.0, 1.0);
                             eprintln!("aero-rs: parallax -> Tight Cabin Wall (12° yaw, 0.9m window pitch)");
                         }
+                        self.sync_local_to_server();
                     }
                     "9" => {
                         if let Some(s) = self.scene.as_mut() {
@@ -2567,6 +2730,7 @@ impl ApplicationHandler for App {
                             (self.args.yaw_deg, self.args.seat_spread) = (22.0, 1.0);
                             eprintln!("aero-rs: parallax -> Continuous 3-Window Panorama (22° yaw, 0.9m window pitch)");
                         }
+                        self.sync_local_to_server();
                     }
                     "1" => self.depart_preset("City Lights", "hyderabad", "scattered", 21.5, 1800.0),
                     "2" => self.depart_preset("Golden Hour", "dubai", "fair", 17.65, 1600.0),
@@ -2738,10 +2902,12 @@ impl ApplicationHandler for App {
                     winit::event::MouseScrollDelta::LineDelta(_, y) => y as f64 * 220.0,
                     winit::event::MouseScrollDelta::PixelDelta(p) => p.y * 2.5,
                 };
-                if dy.abs() > 1.0
-                    && let Some(s) = self.scene.as_mut()
-                {
-                    s.step_alt(dy.clamp(-600.0, 600.0));
+                if dy.abs() > 1.0 {
+                    if let Some(s) = self.scene.as_mut() {
+                        s.step_alt(dy.clamp(-600.0, 600.0));
+                        self.args.alt = s.alt;
+                    }
+                    self.sync_local_to_server();
                 }
             }
             WindowEvent::CursorMoved { position, .. } => self.moved(position.x, position.y),
@@ -2889,17 +3055,19 @@ fn main() {
     }
     // Built-in WiFi `/admin` & Audio/Video Player HTTP server (auto-started on standalone & center Pi).
     let mut bound_port = None;
+    let mut server_handle = None;
     if let Some(pref_port) = a.serve
-        && let Some(port) = server::start(pref_port)
+        && let Some(srv) = server::start(pref_port, Some(a.to_wall_json()), !a.has_cli_override)
     {
-        bound_port = Some(port);
-        let local = format!("http://127.0.0.1:{port}");
+        bound_port = Some(srv.port);
+        let local = format!("http://127.0.0.1:{}", srv.port);
         if a.wall.as_deref().is_some_and(|w| w.starts_with("http://127.0.0.1:")) {
             a.wall = Some(local.clone());
         }
         if a.status.as_deref().is_some_and(|w| w.starts_with("http://127.0.0.1:")) {
             a.status = Some(local);
         }
+        server_handle = Some(srv);
     }
     // Lead Pi UDP LAN beacon so outer panes (`--wall auto`) find us automatically.
     if a.beacon {
@@ -3001,6 +3169,8 @@ fn main() {
         qr_bits,
         qr_until,
         local_admin_url,
+        server_handle,
+        local_pushed_ver: 0.0,
         wall_hold_triggered: false,
     };
     el.run_app(&mut app).expect("run");
@@ -3104,5 +3274,67 @@ mod tests {
             }
             assert!(rises <= 1, "day {day_offset}: moon rose {rises} times in one night!");
         }
+    }
+
+    #[test]
+    fn config_push_and_live_speed_direction_roundtrip() {
+        let mut boot = super::args();
+        boot.place = "dubai".into();
+        boot.follow_place = false;
+        boot.clock = 17.65;
+        boot.live = false;
+        boot.live_clock = false;
+        boot.alt = Some(1900.0);
+        boot.speed = 1.6;
+        boot.dir = Some("right".into());
+        boot.wing = false;
+        boot.ride = false;
+        boot.projection = true;
+
+        // 1. Serialize boot CLI config -> `/api/wall` JSON and parse back via `wall::parse`.
+        let raw = serde_json::to_value(serde_json::from_str::<serde_json::Value>(&boot.to_wall_json()).unwrap()).unwrap();
+        let mut obj = raw.as_object().unwrap().clone();
+        obj.insert("version".into(), serde_json::json!(2));
+        obj.insert("applyAt".into(), serde_json::json!(1_790_000_100.0));
+        let w = crate::wall::parse(&serde_json::to_string(&obj).unwrap()).expect("valid wall json");
+        assert_eq!(w.place.as_deref(), Some("dubai"));
+        assert_eq!(w.alt, Some(1900.0));
+        assert_eq!(w.speed, Some(1.6));
+        assert_eq!(w.dir.as_deref(), Some("right"));
+        assert_eq!(w.wing, Some(false));
+        assert_eq!(w.ride, Some(false));
+        assert_eq!(w.mode.as_deref(), Some("projection"));
+
+        let applied = boot.plan(Some(&w), 1_790_000_100.0);
+        assert!(!applied.live && !applied.follow_place && applied.projection && !applied.wing && !applied.ride);
+        assert_eq!((applied.speed, applied.dir.as_deref(), applied.alt), (1.6, Some("right"), Some(1900.0)));
+
+        // 2. Pushing `null` fields in `v > 1` (`Live Solar Time`, `Auto Rotate`, `Auto Altitude`, `Auto Direction`, `Cabin Window`)
+        // MUST reset CLI overrides cleanly instead of getting stuck on boot flags!
+        let reset_w = crate::wall::parse(
+            r#"{"version":3,"applyAt":1790000200,"place":null,"weather":null,"clock":null,"alt":null,"speed":null,"dir":null,"wing":null,"ride":null,"mode":null}"#,
+        )
+        .unwrap();
+        let reset = applied.plan(Some(&reset_w), 1_790_000_200.0);
+        assert!(reset.live && reset.live_clock && reset.follow_place);
+        assert_eq!(reset.alt, None);
+        assert_eq!(reset.dir, None);
+        assert!((reset.speed - super::DEFAULT_SPEED).abs() < 1e-9);
+        assert!(reset.wing && reset.ride && !reset.projection && !reset.blank);
+
+        // 3. `Scene::set_speed` anchors smoothly with zero flight-clock jump at `anchor_sec`.
+        let mut quick = super::args();
+        quick.buildings = false;
+        quick.wing = false;
+        quick.sharp = false;
+        quick.paint_roads = false;
+        quick.clouds = 0.0;
+        let mut scene = super::Scene::load(&quick);
+        let t_anchor = scene.speed_anchor.0 + 240.0;
+        let before = scene.flight_sec(t_anchor);
+        scene.set_speed(2.4, t_anchor);
+        let after = scene.flight_sec(t_anchor);
+        assert!((after - before).abs() < 1e-9, "flight_sec jumped on speed change: {before} -> {after}");
+        assert!(((scene.flight_sec(t_anchor + 10.0) - after) - 24.0).abs() < 1e-9);
     }
 }

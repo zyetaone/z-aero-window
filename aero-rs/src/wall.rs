@@ -55,6 +55,11 @@ pub struct Wall {
     /// Optional 3-panel parallax tuning: outer pane yaw angle in degrees (0..40) and fuselage row spread (0..2.5).
     pub yaw_deg: Option<f64>,
     pub seat_spread: Option<f64>,
+    /// Optional flight speed multiplier (0.2..4.0), orbit direction ("left" | "right"), wing visibility, and ride motion.
+    pub speed: Option<f64>,
+    pub dir: Option<String>,
+    pub wing: Option<bool>,
+    pub ride: Option<bool>,
 }
 
 /// A number in [min, max], None for null or missing, Err for anything else (parseGain).
@@ -97,6 +102,14 @@ fn obj(v: Option<&Value>) -> Result<Option<&serde_json::Map<String, Value>>, ()>
     match v {
         None | Some(Value::Null) => Ok(None),
         Some(Value::Object(m)) => Ok(Some(m)),
+        _ => Err(()),
+    }
+}
+
+fn boolean(v: Option<&Value>) -> Result<Option<bool>, ()> {
+    match v {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Bool(b)) => Ok(Some(*b)),
         _ => Err(()),
     }
 }
@@ -145,6 +158,10 @@ pub fn parse(body: &str) -> Option<Wall> {
         ambience: num(g("ambience"), 0.0, 1.0).ok()?,
         yaw_deg: num(f("yawDeg"), 0.0, 40.0).ok()?,
         seat_spread: num(f("seatSpread"), 0.0, 2.5).ok()?,
+        speed: num(f("speed"), 0.2, 4.0).ok()?,
+        dir: name(f("dir"), |s| matches!(s, "left" | "right")).ok()?,
+        wing: boolean(f("wing")).ok()?,
+        ride: boolean(f("ride")).ok()?,
     })
 }
 
@@ -423,9 +440,10 @@ mod tests {
         assert_eq!((w.glow, w.scale, w.video.as_deref(), w.unmet()), (Some(0.5), Some(2.0), None, vec![]));
         let v = parse(r#"{"version":4,"applyAt":0,"scale":1,"media":{"audio":[],"video":"clip.mp4"}}"#).unwrap();
         assert_eq!((v.glow, v.video.as_deref(), v.unmet()), (None, Some("clip.mp4"), vec![]));
-        let stream = parse(r#"{"version":5,"applyAt":0,"media":{"audio":["https://ice1.somafm.com/dronezone-128-mp3"],"video":"https://example.com/live.m3u8"}}"#).unwrap();
+        let stream = parse(r#"{"version":5,"applyAt":0,"speed":1.75,"dir":"right","wing":false,"ride":true,"media":{"audio":["https://ice1.somafm.com/dronezone-128-mp3"],"video":"https://example.com/live.m3u8"}}"#).unwrap();
         assert_eq!(stream.audio, vec!["https://ice1.somafm.com/dronezone-128-mp3"]);
         assert_eq!(stream.video.as_deref(), Some("https://example.com/live.m3u8"));
+        assert_eq!((stream.speed, stream.dir.as_deref(), stream.wing, stream.ride), (Some(1.75), Some("right"), Some(false), Some(true)));
         assert!(parse(r#"{"version":1,"applyAt":0}"#).unwrap().unmet().is_empty());
         // A wall stored before gains and media existed still parses (main.ts's `?.`).
         assert_eq!(parse(r#"{"version":1,"applyAt":0}"#).unwrap().place, None);
@@ -436,6 +454,10 @@ mod tests {
             r#"{"version":1,"applyAt":0,"clock":25}"#,
             r#"{"version":1,"applyAt":0,"alt":100}"#,
             r#"{"version":1,"applyAt":0,"scale":4}"#,
+            r#"{"version":1,"applyAt":0,"speed":0.05}"#,
+            r#"{"version":1,"applyAt":0,"speed":5.0}"#,
+            r#"{"version":1,"applyAt":0,"dir":"upwards"}"#,
+            r#"{"version":1,"applyAt":0,"wing":"yes"}"#,
             r#"{"version":1,"applyAt":0,"gains":{"street":3}}"#,
             r#"{"version":1,"applyAt":0,"gains":[]}"#,
             r#"{"version":1,"applyAt":0,"media":{"audio":["../etc"]}}"#,
