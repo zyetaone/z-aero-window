@@ -194,6 +194,10 @@ struct State {
     port: u16,
     mdns_host: Option<String>,
     prepared_next: Option<(String, bool)>,
+    /// Transient RAM-only WiFi handover staging `(seq, ssid, psk, expires_at)` so Left & Right
+    /// follower Pis hop networks ~3 s before Center switches — never persisted to disk!
+    pending_wifi: Option<(u64, String, Option<String>, Instant)>,
+    wifi_seq: u64,
 }
 
 /// Handle to the in-process HTTP `/admin` & `/api/wall` server so local keyboard/mouse controls,
@@ -744,6 +748,8 @@ pub fn start(preferred_port: u16, boot_seed_json: Option<String>, load_persisted
         port,
         mdns_host,
         prepared_next: None,
+        pending_wifi: None,
+        wifi_seq: 0,
     }));
     let active_conns = Arc::new(AtomicUsize::new(0));
     let bg_state = Arc::clone(&state);
@@ -1115,6 +1121,7 @@ fn handle(mut s: TcpStream, state: &Arc<Mutex<State>>) {
 
     match (method, path) {
         ("GET", "/") | ("GET", "/admin") | ("GET", "/admin/") | ("GET", "/settings") | ("GET", "/settings/") => {
+            crate::wifi::mark_browser_seen();
             respond(&mut s, "200 OK", "text/html; charset=utf-8", ADMIN_HTML.as_bytes())
         }
         ("HEAD", "/") | ("HEAD", "/admin") | ("HEAD", "/admin/") | ("HEAD", "/settings") | ("HEAD", "/settings/") => {
@@ -1266,6 +1273,7 @@ fn handle(mut s: TcpStream, state: &Arc<Mutex<State>>) {
                     },
                     "updateStatus": g.update_status,
                     "usb": usb,
+                    "wifi": crate::wifi::status_json(),
                 })
                 .to_string()
             } else {
@@ -1534,6 +1542,160 @@ fn handle(mut s: TcpStream, state: &Arc<Mutex<State>>) {
             save_persisted_config(&cpath, &stamped);
             save_persisted_config(&apath, &adata);
             respond(&mut s, "200 OK", "application/json", stamped.as_bytes())
+        }
+        ("GET", "/api/wifi/status") => {
+            let payload = crate::wifi::status_json().to_string();
+            respond(&mut s, "200 OK", "application/json", payload.as_bytes())
+        }
+        ("GET", "/api/wifi/scan") => {
+            match crate::wifi::scan_networks() {
+                Ok(list) => {
+                    let items: Vec<Value> = list
+                        .into_iter()
+                        .map(|n| json!({ "ssid": n.ssid, "signal": n.signal, "security": n.security, "inUse": n.in_use }))
+                        .collect();
+                    let payload = json!({ "ok": true, "nmcli": crate::wifi::current_status().nmcli_available, "networks": items }).to_string();
+                    respond(&mut s, "200 OK", "application/json", payload.as_bytes())
+                }
+                Err(e) => {
+                    let payload = json!({ "ok": false, "error": e, "networks": [] }).to_string();
+                    respond(&mut s, "200 OK", "application/json", payload.as_bytes())
+                }
+            }
+        }
+        ("GET", "/api/wifi/pending") => {
+            // Only disclose transient WiFi handover payloads to private LAN / cabin hotspot peers (`10.*`, `192.168.*`, `172.16-31.*`, `127.*`).
+            let is_private_peer = peer_ip.starts_with("10.")
+                || peer_ip.starts_with("192.168.")
+                || peer_ip.starts_with("127.")
+                || peer_ip.starts_with("172.");
+            let payload = if is_private_peer
+                && let Ok(mut g) = state.lock()
+            {
+                if let Some((seq, ref ssid, ref psk, exp)) = g.pending_wifi {
+                    if Instant::now() < exp {
+                        json!({ "seq": seq, "ssid": ssid, "psk": psk }).to_string()
+                    } else {
+                        g.pending_wifi = None;
+                        r#"{"seq":0}"#.into()
+                    }
+                } else {
+                    r#"{"seq":0}"#.into()
+                }
+            } else {
+                r#"{"seq":0}"#.into()
+            };
+            respond(&mut s, "200 OK", "application/json", payload.as_bytes())
+        }
+        ("POST", "/api/wifi/connect") => {
+            if !check_pin(&head, expected_pin.as_deref()) {
+                return respond(&mut s, "401 Unauthorized", "application/json", br#"{"error":"pin_required"}"#);
+            }
+            let Ok(v) = serde_json::from_str::<Value>(&body_str) else {
+                return respond(&mut s, "400 Bad Request", "application/json", br#"{"error":"invalid JSON"}"#);
+            };
+            let Some(ssid) = v.get("ssid").and_then(Value::as_str).and_then(crate::wifi::validate_ssid) else {
+                return respond(&mut s, "400 Bad Request", "application/json", br#"{"error":"Enter a valid WiFi name (1-32 chars)"}"#);
+            };
+            let raw_psk = v.get("psk").and_then(Value::as_str).unwrap_or("");
+            let psk = match crate::wifi::validate_psk(raw_psk) {
+                Ok(p) => p,
+                Err(msg) => {
+                    let err = json!({ "ok": false, "error": msg }).to_string();
+                    return respond(&mut s, "400 Bad Request", "application/json", err.as_bytes());
+                }
+            };
+            if !crate::wifi::current_status().nmcli_available {
+                let note = format!("Preview host (macOS): on Raspberry Pi 5, all 3 panels cascade onto '{ssid}' via NetworkManager");
+                return respond(&mut s, "200 OK", "application/json", json!({ "ok": true, "preview": true, "note": note }).to_string().as_bytes());
+            }
+            let seq = if let Ok(mut g) = state.lock() {
+                g.wifi_seq = g.wifi_seq.wrapping_add(1).max(1);
+                let seq = g.wifi_seq;
+                g.pending_wifi = Some((seq, ssid.clone(), psk.clone(), Instant::now() + Duration::from_secs(10)));
+                g.update_status = format!("📡 Cascading WiFi '{ssid}' to Left/Right Pis (3s), then switching Center…");
+                seq
+            } else {
+                1
+            };
+            let bg = Arc::clone(state);
+            let ssid_bg = ssid.clone();
+            std::thread::spawn(move || {
+                // Give Left & Right follower Pis (polling every 2 s) 3.2 s to pull `/api/wifi/pending` before Center drops AP/LAN.
+                std::thread::sleep(Duration::from_millis(3200));
+                if let Ok(mut g) = bg.lock()
+                    && g.pending_wifi.as_ref().is_some_and(|(s, ..)| *s == seq)
+                {
+                    g.pending_wifi = None;
+                }
+                let msg = match crate::wifi::connect_venue_wifi(&ssid_bg, psk.as_deref(), true) {
+                    Ok(ok) => format!("✅ {ok}"),
+                    Err(err) => format!("⚠️ {err}"),
+                };
+                if let Ok(mut g) = bg.lock() {
+                    g.update_status = msg;
+                }
+            });
+            let resp = json!({
+                "ok": true,
+                "ssid": ssid,
+                "note": format!("Switching wall to '{}' in 3 s (reconnect your phone to '{}' or Aero-Window fallback)", ssid, ssid)
+            })
+            .to_string();
+            respond(&mut s, "200 OK", "application/json", resp.as_bytes())
+        }
+        ("POST", "/api/wifi/hotspot") => {
+            if !check_pin(&head, expected_pin.as_deref()) {
+                return respond(&mut s, "401 Unauthorized", "application/json", br#"{"error":"pin_required"}"#);
+            }
+            if !crate::wifi::current_status().nmcli_available {
+                let note = format!(
+                    "Preview host (macOS): on Raspberry Pi 5, Center hosts '{}' (password '{}') at http://{}:3000",
+                    crate::wifi::HOTSPOT_SSID,
+                    crate::wifi::HOTSPOT_PASS,
+                    crate::wifi::HOTSPOT_IP
+                );
+                return respond(&mut s, "200 OK", "application/json", json!({ "ok": true, "preview": true, "note": note }).to_string().as_bytes());
+            }
+            let seq = if let Ok(mut g) = state.lock() {
+                g.wifi_seq = g.wifi_seq.wrapping_add(1).max(1);
+                let seq = g.wifi_seq;
+                g.pending_wifi = Some((
+                    seq,
+                    crate::wifi::HOTSPOT_SSID.to_string(),
+                    Some(crate::wifi::HOTSPOT_PASS.to_string()),
+                    Instant::now() + Duration::from_secs(10),
+                ));
+                g.update_status = format!("📡 Starting '{}' cabin network ({})…", crate::wifi::HOTSPOT_SSID, crate::wifi::HOTSPOT_IP);
+                seq
+            } else {
+                1
+            };
+            let bg = Arc::clone(state);
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(2600));
+                if let Ok(mut g) = bg.lock()
+                    && g.pending_wifi.as_ref().is_some_and(|(s, ..)| *s == seq)
+                {
+                    g.pending_wifi = None;
+                }
+                let msg = match crate::wifi::start_own_hotspot() {
+                    Ok(ok) => format!("✅ {ok}"),
+                    Err(err) => format!("⚠️ {err}"),
+                };
+                if let Ok(mut g) = bg.lock() {
+                    g.update_status = msg;
+                }
+            });
+            let resp = json!({
+                "ok": true,
+                "ssid": crate::wifi::HOTSPOT_SSID,
+                "pass": crate::wifi::HOTSPOT_PASS,
+                "url": format!("http://{}:3000", crate::wifi::HOTSPOT_IP),
+                "note": format!("Activating '{}' (password '{}') -> open http://{}:3000", crate::wifi::HOTSPOT_SSID, crate::wifi::HOTSPOT_PASS, crate::wifi::HOTSPOT_IP)
+            })
+            .to_string();
+            respond(&mut s, "200 OK", "application/json", resp.as_bytes())
         }
         ("POST", "/api/system/service") => {
             if !check_pin(&head, expected_pin.as_deref()) {
@@ -2098,8 +2260,26 @@ const ADMIN_HTML: &str = r##"<!doctype html>
   </details>
 </div>
 
-<!-- TAB 4: SYSTEM, FIRMWARE UPDATES & APPLIANCE MAINTENANCE -->
+<!-- TAB 4: SYSTEM, WIFI ASSIST, FIRMWARE UPDATES & APPLIANCE MAINTENANCE -->
 <div class="tab-pane" id="tab-sys">
+  <section>
+    <h2>📶 WiFi Assist (Join Venue WiFi · Own Cabin Network) <span class="hint" id="wifi-badge">Checking…</span></h2>
+    <div style="font-size:12px;color:var(--sub);margin-bottom:9px">
+      Zero-daemon native <code>NetworkManager</code> assist: connect all 3 cabin panels to your building WiFi, or host Aero Window's own self-contained cabin network (<code>Aero-Window</code> / password <code>aerowindow</code> / <code>http://10.42.0.1:3000</code>) with automatic fallback if a venue password ever changes.
+    </div>
+    <div class="chips" style="margin-bottom:9px">
+      <button onclick="scanWifi()" id="btn-wifi-scan">🔍 Scan Nearby WiFi</button>
+      <button onclick="startOwnHotspot()" id="btn-wifi-ap">📡 Create Own Network (Aero-Window)</button>
+    </div>
+    <div class="chips" id="wifi-list" style="margin-bottom:9px"></div>
+    <div class="url-row">
+      <input type="text" id="wifi-ssid" maxlength="32" placeholder="WiFi Network Name (SSID)">
+      <input type="password" id="wifi-psk" maxlength="63" placeholder="Password (empty if open)" onkeydown="if(event.key==='Enter'){event.preventDefault();connectVenueWifi();}">
+      <button class="primary" onclick="connectVenueWifi()">🔗 Connect Wall</button>
+    </div>
+    <div id="wifi-note" style="font-size:11.5px;color:var(--sub);margin-top:7px"></div>
+  </section>
+
   <section>
     <h2>Live Raspberry Pi 5 Hardware Vitals &amp; Fleet Health <button onclick="loadSystem()" style="padding:4px 9px;font-size:11.5px">↻ Refresh</button></h2>
     <div class="kv-grid">
@@ -2570,8 +2750,6 @@ async function push(note) {
     const errTxt = await r.text().catch(() => "");
     toast("⚠️ Could not push setting" + (errTxt ? ": " + errTxt.slice(0, 48) : ""));
   }
-    toast("⚠️ Invalid URL or out-of-range value");
-  }
 }
 
 function setBlind(down) {
@@ -2856,6 +3034,9 @@ async function loadSystem() {
         renderSchedUI();
       }
     }
+    if (s.wifi) {
+      renderWifiStatus(s.wifi);
+    }
     if (s.usb && s.usb.mounted) {
       const parts = [];
       if (s.usb.hasFirmware) parts.push("Firmware " + (s.usb.firmwareVersion || "aero-rs"));
@@ -2866,6 +3047,97 @@ async function loadSystem() {
       document.getElementById("usb-summary").textContent = "No USB pendrive inserted (mounts automatically at /media/aero)";
     }
   } catch {}
+}
+
+function renderWifiStatus(w) {
+  const badge = document.getElementById("wifi-badge");
+  const note = document.getElementById("wifi-note");
+  const btnAp = document.getElementById("btn-wifi-ap");
+  if (!badge) return;
+  if (w.mode === "hotspot") {
+    badge.textContent = `📡 Own Network: ${w.hotspotSsid} (${w.hotspotIp})`;
+    badge.style.color = "#34d399";
+    btnAp.classList.add("active");
+    note.innerHTML = `Hosting <code>${w.hotspotSsid}</code> (password <code>${w.hotspotPass}</code>) at <code>http://${w.hotspotIp}:3000</code> · Left &amp; Right Pis auto-mesh onto this network.`;
+  } else if (w.mode === "lan") {
+    badge.textContent = `✅ Connected: ${w.ssid || "LAN"} (${w.ip})`;
+    badge.style.color = "#34d399";
+    btnAp.classList.remove("active");
+    note.innerHTML = `Active on <code>${w.ssid || "LAN"}</code> (<code>http://${w.ip}:3000</code>). If this WiFi disappears on reboot, Center automatically starts <code>${w.hotspotSsid}</code> after 25 s.`;
+  } else if (w.mode === "host") {
+    badge.textContent = `💻 Host LAN (${w.ip})`;
+    btnAp.classList.remove("active");
+    note.innerHTML = `Running on macOS preview host (<code>http://${w.ip}:3000</code>). On Raspberry Pi 5, WiFi Assist drives <code>nmcli</code> directly with zero extra daemons.`;
+  } else {
+    badge.textContent = `⏳ Offline (Hotspot Assist armed)`;
+    btnAp.classList.remove("active");
+    note.textContent = "Waiting for saved WiFi — automatically activates Aero-Window (10.42.0.1) hotspot after 25 s.";
+  }
+}
+
+async function scanWifi() {
+  const listEl = document.getElementById("wifi-list");
+  const btn = document.getElementById("btn-wifi-scan");
+  btn.textContent = "⏳ Scanning…";
+  try {
+    const r = await fetch("/api/wifi/scan");
+    const d = await r.json();
+    if (!d.nmcli) {
+      listEl.innerHTML = `<span style="font-size:12px;color:var(--sub)">WiFi radio scan runs on Raspberry Pi 5 (<code>nmcli</code>). Enter any SSID below to test handover.</span>`;
+    } else if (!d.networks || !d.networks.length) {
+      listEl.innerHTML = `<span style="font-size:12px;color:var(--sub)">No nearby 2.4/5 GHz networks found — try scanning again.</span>`;
+    } else {
+      listEl.innerHTML = d.networks.slice(0, 12).map(n => {
+        const lock = n.security ? "🔒" : "🔓";
+        const cur = n.inUse ? " · Connected" : "";
+        const safe = n.ssid.replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/"/g,"&quot;");
+        const jsSsid = JSON.stringify(n.ssid).replace(/"/g, "&quot;");
+        return `<button class="sm ${n.inUse?'active':''}" onclick="pickWifi(${jsSsid})">${lock} ${safe} <span style="opacity:.7">(${n.signal}%${cur})</span></button>`;
+      }).join("");
+    }
+  } catch {
+    toast("⚠️ WiFi scan failed");
+  }
+  btn.textContent = "🔍 Scan Nearby WiFi";
+}
+
+function pickWifi(ssid) {
+  document.getElementById("wifi-ssid").value = ssid;
+  document.getElementById("wifi-psk").focus();
+}
+
+async function connectVenueWifi() {
+  const ssid = document.getElementById("wifi-ssid").value.trim();
+  const psk = document.getElementById("wifi-psk").value;
+  if (!ssid) { toast("Select or type a WiFi network name first"); return; }
+  const r = await fetch("/api/wifi/connect", {
+    method: "POST",
+    headers: authHeaders({"Content-Type":"application/json"}),
+    body: JSON.stringify({ ssid, psk })
+  });
+  if (r.status === 401) { showPinModal("Enter PIN to switch WiFi"); return; }
+  const d = await r.json().catch(() => ({}));
+  if (r.ok) {
+    document.getElementById("wifi-psk").value = "";
+    document.getElementById("wifi-note").textContent = d.note || ("Switching to " + ssid + "…");
+    toast(d.preview ? "ℹ️ Preview verified" : ("📡 Switching wall to " + ssid + "…"));
+    setTimeout(loadSystem, 4500);
+  } else {
+    toast("⚠️ " + (d.error || "Could not switch WiFi"));
+  }
+}
+
+async function startOwnHotspot() {
+  const r = await fetch("/api/wifi/hotspot", { method: "POST", headers: authHeaders() });
+  if (r.status === 401) { showPinModal("Enter PIN to start cabin network"); return; }
+  const d = await r.json().catch(() => ({}));
+  if (r.ok) {
+    document.getElementById("wifi-note").textContent = d.note || "Starting Aero-Window (10.42.0.1)…";
+    toast(d.preview ? "ℹ️ Preview verified" : "📡 Hosting Aero-Window (10.42.0.1)…");
+    setTimeout(loadSystem, 3500);
+  } else {
+    toast("⚠️ " + (d.error || "Hotspot error"));
+  }
 }
 
 async function syncPhoneClock() {

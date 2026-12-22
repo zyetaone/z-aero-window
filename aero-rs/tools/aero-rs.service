@@ -4,8 +4,7 @@
 
 [Unit]
 Description=Aero Window Native Renderer (aero-rs)
-After=network-online.target graphical.target aero-xserver.service aero-wifi-portal.service
-Wants=network-online.target
+After=graphical.target aero-xserver.service avahi-daemon.service
 StartLimitIntervalSec=300
 StartLimitBurst=10
 

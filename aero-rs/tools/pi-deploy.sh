@@ -212,9 +212,9 @@ elif grep -q "sleep infinity' -- :0 -nolisten" /etc/systemd/system/aero-xserver.
 	sudo sed -i "s|sleep infinity' -- :0 -nolisten|xset s off -dpms s noblank 2>/dev/null || true; exec sleep infinity' -- :0 -s 0 -dpms -nolisten|" /etc/systemd/system/aero-xserver.service
 fi
 
-# Scoped passwordless sudoers so `/admin` OTA, firmware upload, rollback, clock-sync & reboot work cleanly
+# Scoped passwordless sudoers so `/admin` WiFi Assist (`nmcli`), OTA, firmware upload, rollback, clock-sync & reboot work cleanly
 sudo tee /etc/sudoers.d/aero-rs >/dev/null <<SUDO
-${PI_USER} ALL=(root) NOPASSWD: /usr/local/bin/aero-rs-updater.sh, /bin/systemctl restart aero-rs.service, /bin/systemctl reboot, /bin/date -u -s *
+${PI_USER} ALL=(root) NOPASSWD: /usr/local/bin/aero-rs-updater.sh, /usr/bin/nmcli, /bin/systemctl restart aero-rs.service, /bin/systemctl reboot, /bin/date -u -s *
 SUDO
 sudo chmod 0440 /etc/sudoers.d/aero-rs
 
@@ -245,10 +245,14 @@ else
 	echo "==> Keeping existing /etc/default/aero-rs"
 fi
 
-# Stop Chromium kiosk if present so aero-rs owns DISPLAY=:0 cleanly
+# Stop legacy Chromium kiosk & legacy Balena wifi-portal if present so only Xorg + aero-rs run
 if systemctl is-active --quiet aero-kiosk 2>/dev/null; then
 	echo "==> Stopping legacy Chromium aero-kiosk service..."
 	sudo systemctl disable --now aero-kiosk || true
+fi
+if systemctl is-enabled --quiet aero-wifi-portal.service 2>/dev/null || systemctl is-active --quiet aero-wifi-portal.service 2>/dev/null; then
+	echo "==> Disabling legacy aero-wifi-portal.service (superseded by built-in aero-rs WiFi Assist)..."
+	sudo systemctl disable --now aero-wifi-portal.service || true
 fi
 
 if [[ "$HARDEN" -eq 1 ]]; then

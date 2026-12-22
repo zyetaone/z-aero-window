@@ -358,6 +358,23 @@ fn update_offset(offset_ms: &AtomicI64, lead_sec: f64) {
     offset_ms.store(next, Ordering::Relaxed);
 }
 
+/// GET an arbitrary small JSON/text route on `{origin}{path}` over plain HTTP/1.1.
+fn get_path(origin: &str, path: &str) -> Option<String> {
+    let host = origin.strip_prefix("http://")?.trim_end_matches('/');
+    let addr = if host.contains(':') { host.to_string() } else { format!("{host}:80") };
+    let mut s = TcpStream::connect_timeout(&addr.to_socket_addrs().ok()?.next()?, TIMEOUT).ok()?;
+    s.set_read_timeout(Some(TIMEOUT)).ok()?;
+    s.set_write_timeout(Some(TIMEOUT)).ok()?;
+    write!(s, "GET {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n").ok()?;
+    let mut buf = String::new();
+    s.take(16 * 1024).read_to_string(&mut buf).ok()?;
+    let (head, body) = buf.split_once("\r\n\r\n")?;
+    if head.split(' ').nth(1) != Some("200") || head.to_ascii_lowercase().contains("chunked") {
+        return None;
+    }
+    Some(body.to_string())
+}
+
 /// POST a short text body to a local server's route (the kiosk's /api/fps and /api/error). Best effort.
 pub fn post(origin: &str, path: &str, body: &str) -> Option<()> {
     let host = origin.strip_prefix("http://")?.trim_end_matches('/');
@@ -435,6 +452,8 @@ pub fn follow(initial_origin: Option<String>, auto_discover: bool, mut seen: f64
     std::thread::spawn(move || {
         let mut current = initial_origin;
         let mut fails: u32 = 0;
+        let mut wifi_tick: u32 = 0;
+        let mut seen_wifi_seq: u64 = 0;
         loop {
             std::thread::sleep(POLL);
             if current.is_none() && auto_discover {
@@ -450,6 +469,23 @@ pub fn follow(initial_origin: Option<String>, auto_discover: bool, mut seen: f64
                 }
             }
             let Some(ref o) = current else { continue };
+            // 3-Pi WiFi Assist Handover: on Linux follower Pis (`--wall auto`), poll `/api/wifi/pending`
+            // every 2 s so Left & Right switch networks right before Center hops!
+            wifi_tick = wifi_tick.wrapping_add(1);
+            if cfg!(target_os = "linux") && auto_discover && wifi_tick.is_multiple_of(2)
+                && let Some(raw) = get_path(o, "/api/wifi/pending")
+                && let Ok(v) = serde_json::from_str::<Value>(&raw)
+                && let Some(seq) = v.get("seq").and_then(Value::as_u64).filter(|&s| s > seen_wifi_seq)
+                && let Some(ssid) = v.get("ssid").and_then(Value::as_str).map(str::to_owned)
+            {
+                seen_wifi_seq = seq;
+                let psk = v.get("psk").and_then(Value::as_str).map(str::to_owned);
+                eprintln!("aero-rs: follower received WiFi handover #{seq} -> '{ssid}'");
+                std::thread::spawn(move || {
+                    crate::wifi::ensure_follower_mesh_fallback();
+                    let _ = crate::wifi::connect_venue_wifi(&ssid, psk.as_deref(), false);
+                });
+            }
             match get_with_time(o) {
                 Some((body, lead_sec)) => {
                     fails = 0;

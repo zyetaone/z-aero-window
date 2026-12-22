@@ -33,14 +33,23 @@ mkdir -p "$MEDIA_DEST"
 
 # 1. Optional WiFi credential recovery (when client changes office router/password after handover!)
 if [[ -f "${UPD}/wifi.json" ]] && command -v nmcli >/dev/null 2>&1; then
-	SSID="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("ssid",""))' "${UPD}/wifi.json" 2>/dev/null || true)"
-	PSK="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("psk",""))' "${UPD}/wifi.json" 2>/dev/null || true)"
-	if [[ -n "$SSID" ]]; then
-		echo "[aero-rs-usb] configuring WiFi SSID '${SSID}' via NetworkManager..."
-		if [[ -n "$PSK" ]]; then
-			nmcli dev wifi connect "$SSID" password "$PSK" || true
-		else
-			nmcli dev wifi connect "$SSID" || true
+	if grep -Eq '"hotspot"[[:space:]]*:[[:space:]]*true' "${UPD}/wifi.json" 2>/dev/null; then
+		echo "[aero-rs-usb] activating own cabin WiFi network 'Aero-Window' (10.42.0.1)..."
+		nmcli connection delete aero-cabin-hotspot 2>/dev/null || true
+		nmcli dev wifi hotspot ifname wlan0 con-name aero-cabin-hotspot ssid Aero-Window password aerowindow || true
+		nmcli connection modify aero-cabin-hotspot ipv4.addresses 10.42.0.1/24 2>/dev/null || true
+		nmcli connection up aero-cabin-hotspot || true
+	else
+		SSID="$(sed -nE 's/.*"ssid"[[:space:]]*:[[:space:]]*"([^"]+)".*/\1/p' "${UPD}/wifi.json" | head -n1)"
+		PSK="$(sed -nE 's/.*"psk"[[:space:]]*:[[:space:]]*"([^"]*)".*/\1/p' "${UPD}/wifi.json" | head -n1)"
+		if [[ -n "$SSID" ]]; then
+			echo "[aero-rs-usb] configuring WiFi SSID '${SSID}' via NetworkManager..."
+			nmcli connection down aero-cabin-hotspot 2>/dev/null || true
+			if [[ -n "$PSK" ]]; then
+				nmcli --wait 20 dev wifi connect "$SSID" password "$PSK" ifname wlan0 || true
+			else
+				nmcli --wait 20 dev wifi connect "$SSID" ifname wlan0 || true
+			fi
 		fi
 	fi
 fi

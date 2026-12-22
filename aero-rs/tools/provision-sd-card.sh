@@ -205,6 +205,7 @@ apt-get install -y --no-install-recommends \
 	mpv \
 	ffmpeg \
 	avahi-daemon \
+	network-manager \
 	rsync \
 	curl \
 	ca-certificates
@@ -232,7 +233,7 @@ chown -R "${PI_USER}:${PI_USER}" /var/lib/aero-rs /opt/aero-window
 cp "$SRC/VERSION" /var/lib/aero-rs/version || true
 
 cat > /etc/sudoers.d/aero-rs <<SUDO
-${PI_USER} ALL=(root) NOPASSWD: /usr/local/bin/aero-rs-updater.sh, /bin/systemctl restart aero-rs.service, /bin/systemctl reboot, /bin/date -u -s *
+${PI_USER} ALL=(root) NOPASSWD: /usr/local/bin/aero-rs-updater.sh, /usr/bin/nmcli, /bin/systemctl restart aero-rs.service, /bin/systemctl reboot, /bin/date -u -s *
 SUDO
 chmod 0440 /etc/sudoers.d/aero-rs
 
@@ -244,6 +245,7 @@ sed \
 
 systemctl daemon-reload
 systemctl disable getty@tty1.service || true
+systemctl disable --now aero-wifi-portal.service 2>/dev/null || true
 systemctl enable --now avahi-daemon.service aero-xserver.service aero-rs-updater.timer
 # Start aero-rs immediately if scene data pack is already present; otherwise enable for start right after data sync!
 systemctl enable aero-rs.service

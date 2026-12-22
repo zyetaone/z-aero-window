@@ -31,6 +31,7 @@ mod buildings;
 mod clouds;
 mod wall;
 mod weather;
+mod wifi;
 mod wing;
 
 use glam::{DQuat, DVec3, Mat4, Vec3, Vec4};
@@ -2646,6 +2647,8 @@ struct App {
     ///Pre-encoded 29×29 `/admin` QR matrix (slot [7][1] toggled when shown), hide deadline, and local browser URL.
     qr_bits: Option<[[u32; 4]; 8]>,
     qr_until: Option<Instant>,
+    qr_lead_port: Option<u16>,
+    qr_refresh_at: Instant,
     local_admin_url: String,
     server_handle: Option<server::ServerHandle>,
     local_pushed_ver: f64,
@@ -2769,6 +2772,7 @@ impl App {
     }
 
     fn toggle_qr(&mut self, secs: u64) {
+        self.refresh_qr_payload(true);
         if self.qr_bits.is_none() {
             return;
         }
@@ -2776,6 +2780,25 @@ impl App {
             self.qr_until = None;
         } else {
             self.qr_until = Some(Instant::now() + std::time::Duration::from_secs(secs));
+        }
+    }
+
+    /// Refresh the on-glass 29×29 QR payload when WiFi Assist transitions between Venue LAN,
+    /// `Aero-Window` Hotspot Auto-Join QR (`WIFI:T:WPA;S:Aero-Window;P:aerowindow;;`), and `http://10.42.0.1:3000`.
+    fn refresh_qr_payload(&mut self, force: bool) {
+        if !force && (!self.qr_visible() || self.qr_refresh_at.elapsed().as_secs_f64() < 2.0) {
+            return;
+        }
+        self.qr_refresh_at = Instant::now();
+        let target = if let Some(port) = self.qr_lead_port {
+            wifi::smart_qr_target(port, self.start.elapsed().as_secs())
+        } else if let Some(origin) = self.wall.as_ref().and_then(wall::WallSync::current_origin) {
+            origin
+        } else {
+            return;
+        };
+        if let Some(bits) = qr::encode_uniform(&target, true) {
+            self.qr_bits = Some(bits);
         }
     }
 
@@ -3971,6 +3994,7 @@ impl ApplicationHandler for App {
 
                 self.changeover();
                 self.poll_prewarm();
+                self.refresh_qr_payload(false);
                 let ui = self.cabin();
                 let (Some(surface), Some(r), Some(scene), Some(cfg), Some(window)) = (&self.surface, &self.renderer, self.scene.as_mut(), &self.config, &self.window) else { return };
                 let frame = match surface.get_current_texture() {
@@ -4301,6 +4325,11 @@ fn main() {
     if let Some(secs) = a.watch {
         return meter::watch(secs, a.csv.as_deref());
     }
+    // Non-blocking native WiFi Assist:
+    // - Center / Solo Pi: waits 25 s for saved Venue WiFi/Ethernet, else launches `Aero-Window` (10.42.0.1) hotspot.
+    // - Left / Right Follower Pis: seeds `Aero-Window` as low-priority (-10) fallback mesh profile.
+    let is_lead_role = !matches!(a.role.as_deref(), Some("left" | "right"));
+    wifi::spawn_boot_assist(is_lead_role);
     // Built-in WiFi `/admin` & Audio/Video Player HTTP server (auto-started on standalone & center Pi).
     let mut bound_port = None;
     let mut server_handle = None;
@@ -4369,7 +4398,12 @@ fn main() {
         format!(" (or http://{h}:{p})")
     });
     eprintln!("aero-rs: Settings -> {local_admin_url} | LAN QR -> {admin_url}{mdns_note} | press S/O (open Settings), X (randomise), F (filter), Q (toggle QR)");
-    let qr_bits = qr::encode_uniform(&admin_url, true);
+    let qr_target = if let Some(port) = bound_port {
+        wifi::smart_qr_target(port, 0)
+    } else {
+        admin_url.clone()
+    };
+    let qr_bits = qr::encode_uniform(&qr_target, true);
     // Show QR for 25s on launch so a phone (or click) can open `/admin` right away; triple-click or press Q anytime.
     let qr_until = (!a.wall_locked && qr_bits.is_some()).then(|| Instant::now() + std::time::Duration::from_secs(25));
 
@@ -4420,6 +4454,8 @@ fn main() {
         thermal: meter::ThermalGuard::new(),
         qr_bits,
         qr_until,
+        qr_lead_port: bound_port,
+        qr_refresh_at: Instant::now(),
         local_admin_url,
         server_handle,
         local_pushed_ver: 0.0,
