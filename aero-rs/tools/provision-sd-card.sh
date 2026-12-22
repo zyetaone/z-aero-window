@@ -143,6 +143,13 @@ cp dist/aero-rs \
 	tools/harden-pi5.sh \
 	"$BUNDLE/"
 
+for pub in "$HOME/.ssh/id_ed25519.pub" "$HOME/.ssh/id_rsa.pub"; do
+	if [[ -f "$pub" ]]; then
+		cp "$pub" "$BUNDLE/host_ssh.pub"
+		break
+	fi
+done
+
 if [[ "$INCLUDE_DATA" -eq 1 && -f dist/offline-data.tar.gz ]]; then
 	AVAIL_MB="$(df -Pm "$BOOTFS" | awk 'NR==2 {print $4}')"
 	DATA_MB="$(du -m dist/offline-data.tar.gz | awk '{print $1}')"
@@ -249,6 +256,14 @@ install -m 0644 "$SRC/aero-rs-updater.timer" /etc/systemd/system/aero-rs-updater
 
 chown -R "${PI_USER}:${PI_USER}" /var/lib/aero-rs /opt/aero-window
 cp "$SRC/VERSION" /var/lib/aero-rs/version || true
+if [[ -f "$SRC/host_ssh.pub" && -d "/home/${PI_USER}" ]]; then
+	mkdir -p "/home/${PI_USER}/.ssh"
+	chmod 700 "/home/${PI_USER}/.ssh"
+	PUB_KEY="$(cat "$SRC/host_ssh.pub")"
+	grep -qxF "$PUB_KEY" "/home/${PI_USER}/.ssh/authorized_keys" 2>/dev/null || echo "$PUB_KEY" >> "/home/${PI_USER}/.ssh/authorized_keys"
+	chmod 600 "/home/${PI_USER}/.ssh/authorized_keys"
+	chown -R "${PI_USER}:${PI_USER}" "/home/${PI_USER}/.ssh"
+fi
 
 cat > /etc/sudoers.d/aero-rs <<SUDO
 ${PI_USER} ALL=(root) NOPASSWD: /usr/local/bin/aero-rs-updater.sh, /usr/bin/nmcli, /bin/systemctl restart aero-rs.service, /bin/systemctl reboot, /bin/date -u -s *
