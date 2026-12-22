@@ -1,25 +1,34 @@
-# Systemd unit for running aero-rs directly on a Raspberry Pi 5 kiosk (Vulkan/V3D).
+# Systemd unit for running aero-rs directly on a Raspberry Pi 5 kiosk (Broadcom V3D Vulkan + zero-copy Wayland DRM).
 # Installed by tools/pi-deploy.sh to /etc/systemd/system/aero-rs.service.
+# Uses `cage` single-app Wayland DRM kiosk when installed (zero X11 framebuffer copy, native libinput touch),
+# falling back cleanly to bare X11 `:0` if `cage` is absent.
 # Override flags and paths in /etc/default/aero-rs.
 
 [Unit]
 Description=Aero Window Native Renderer (aero-rs)
-After=graphical.target aero-xserver.service avahi-daemon.service
+After=systemd-user-sessions.service avahi-daemon.service
+Wants=avahi-daemon.service
+Conflicts=getty@tty1.service aero-xserver.service lightdm.service
 StartLimitIntervalSec=300
 StartLimitBurst=10
 
 [Service]
 Type=notify
 WatchdogSec=45
-NotifyAccess=main
+NotifyAccess=all
 User=pi
 Group=pi
+PAMName=login
+TTYPath=/dev/tty1
+TTYReset=yes
+TTYVHangup=yes
+StandardInput=tty
 WorkingDirectory=/opt/aero-window/aero-3
-Environment=DISPLAY=:0
-Environment=XAUTHORITY=/home/pi/.Xauthority
+Environment=XDG_RUNTIME_DIR=/run/user/1000
+Environment=WLR_LIBINPUT_NO_DEVICES=1
 Environment=RUST_BACKTRACE=1
 EnvironmentFile=-/etc/default/aero-rs
-ExecStart=/bin/sh -lc 'exec /usr/local/bin/aero-rs ${AERO_ARGS:---place hyderabad --clock live}'
+ExecStart=/bin/sh -lc 'if command -v cage >/dev/null 2>&1; then exec cage -d -s -- /usr/local/bin/aero-rs ${AERO_ARGS:---place hyderabad --clock live}; else export DISPLAY=${DISPLAY:-:0} XAUTHORITY=/home/pi/.Xauthority; exec /usr/local/bin/aero-rs ${AERO_ARGS:---place hyderabad --clock live}; fi'
 Restart=always
 RestartSec=3
 Nice=-5

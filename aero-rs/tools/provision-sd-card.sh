@@ -293,13 +293,10 @@ done
 
 export DEBIAN_FRONTEND=noninteractive
 PKGS=(
-	xserver-xorg
-	xserver-xorg-legacy
-	x11-xserver-utils
-	xinit
+	cage
 	mesa-vulkan-drivers
 	libvulkan1
-	libxkbcommon-x11-0
+	libxkbcommon0
 	mpv
 	ffmpeg
 	avahi-daemon
@@ -317,11 +314,15 @@ for attempt in 1 2; do
 	sleep 5
 done
 
-#re-apply group membership in case xserver/audio packages created new groups
+#re-apply group membership & PipeWire user linger
 usermod -aG sudo,adm,video,render,input,tty,audio,netdev "$PI_USER" 2>/dev/null || true
+loginctl enable-linger "$PI_USER" 2>/dev/null || true
 
 systemctl enable --now avahi-daemon.service aero-rs-updater.timer || true
-if command -v xinit >/dev/null 2>&1; then
+if command -v cage >/dev/null 2>&1; then
+	systemctl disable --now aero-xserver.service 2>/dev/null || true
+	systemctl restart aero-rs.service || true
+elif command -v xinit >/dev/null 2>&1; then
 	systemctl restart aero-xserver.service || true
 	if [[ -d /opt/aero-window/data/tiles/sentinel2 ]]; then
 		systemctl restart aero-rs.service || true

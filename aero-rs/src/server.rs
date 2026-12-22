@@ -1254,6 +1254,7 @@ fn handle(mut s: TcpStream, state: &Arc<Mutex<State>>) {
                         "tempC": vitals.temp_c,
                         "fanRpm": vitals.fan_rpm,
                         "powerW": vitals.power_w,
+                        "gpuPct": vitals.gpu_pct.map(|x| (x * 10.0).round() / 10.0),
                         "throttled": vitals.throttled,
                         "undervoltNow": vitals.undervolt_now,
                         "throttledNow": vitals.throttled_now,
@@ -2035,6 +2036,9 @@ const ADMIN_HTML: &str = r##"<!doctype html>
       <button class="sm" onclick="setBlind(true)" id="blind-down">🔒 Hold Closed</button>
     </div>
   </div>
+  <div class="hero-strip" style="margin-top:8px">
+    <div class="strip-group" id="radios-quick"></div>
+  </div>
 </div>
 
 <nav class="tabs">
@@ -2284,6 +2288,7 @@ const ADMIN_HTML: &str = r##"<!doctype html>
     <h2>Live Raspberry Pi 5 Hardware Vitals &amp; Fleet Health <button onclick="loadSystem()" style="padding:4px 9px;font-size:11.5px">↻ Refresh</button></h2>
     <div class="kv-grid">
       <div class="kv"><small>Firmware Version</small><strong id="sys-ver">—</strong></div>
+      <div class="kv"><small>Broadcom V3D GPU</small><strong id="sys-gpu">—</strong></div>
       <div class="kv"><small>SoC Temperature</small><strong id="sys-temp">—</strong></div>
       <div class="kv"><small>Cooler Fan &amp; Power</small><strong id="sys-fan">—</strong></div>
       <div class="kv"><small>PSU / Power Rail</small><strong id="sys-psu">—</strong></div>
@@ -2362,11 +2367,13 @@ const ADMIN_HTML: &str = r##"<!doctype html>
 
 <script>
 const RADIOS = [
-  [null, "✈ Cabin Engine Synth"],
-  ["https://ice1.somafm.com/dronezone-128-mp3", "SomaFM · Drone Zone"],
-  ["https://ice1.somafm.com/groovesalad-128-mp3", "SomaFM · Groove Salad"],
-  ["https://ice1.somafm.com/deepspaceone-128-mp3", "SomaFM · Deep Space"],
-  ["https://stream.nightride.fm/chillsynth.mp3", "Nightride · ChillSynth"]
+  [null, "✈ Cabin Engine"],
+  ["https://ice1.somafm.com/groovesalad-128-mp3", "📻 Groove Salad FM"],
+  ["https://ice1.somafm.com/lush-128-mp3", "📻 Lush Lounge FM"],
+  ["https://ice1.somafm.com/secretagent-128-mp3", "📻 Secret Agent Jazz FM"],
+  ["https://ice1.somafm.com/dronezone-128-mp3", "📻 Drone Zone FM"],
+  ["https://ice1.somafm.com/deepspaceone-128-mp3", "📻 Deep Space FM"],
+  ["https://stream.nightride.fm/chillsynth.mp3", "📻 ChillSynth FM"]
 ];
 const PRESETS = [
   { name: "City Lights", sub: "Hyderabad · 21:30 · 2.3 km", p: { place:"hyderabad", weather:"scattered", clock:21.5, alt:2300, mode:null } },
@@ -2597,6 +2604,12 @@ function renderUI() {
   document.getElementById("radios").innerHTML = RADIOS.map(([url,label]) =>
     `<button class="${curAudio===url?'active':''}" onclick="setAudio(${url===null?'null':`'${url}'`})">${label}</button>`
   ).join("");
+  const rq = document.getElementById("radios-quick");
+  if (rq) {
+    rq.innerHTML = `<span class="strip-lbl">📻 FM / Sound:</span>` + RADIOS.slice(0, 5).map(([url,label]) =>
+      `<button class="sm ${curAudio===url?'active':''}" onclick="setAudio(${url===null?'null':`'${url}'`})">${label}</button>`
+    ).join("");
+  }
   const hasVid = !!state.media.video;
   document.getElementById("btn-stop-vid").style.display = hasVid ? "inline-block" : "none";
   const heroVid = document.getElementById("hero-vid-banner");
@@ -3008,6 +3021,10 @@ async function loadSystem() {
     const fwExtra = s.firmwareSizeMb ? ` (${s.firmwareSizeMb} MB)` : "";
     document.getElementById("sys-ver").textContent = (s.version || "—") + fwExtra;
     const v = s.vitals || {};
+    const gpuEl = document.getElementById("sys-gpu");
+    if (gpuEl) {
+      gpuEl.textContent = v.gpuPct != null ? `Vulkan · ${v.gpuPct.toFixed(0)}% load` : (s.arch === "aarch64" ? "V3D Vulkan" : "Metal / Host GPU");
+    }
     document.getElementById("sys-temp").textContent = v.tempC != null ? `${v.tempC.toFixed(1)} °C` : `${s.os}/${s.arch}`;
     document.getElementById("sys-fan").textContent = (v.fanRpm != null ? `${Math.round(v.fanRpm)} RPM` : "Passive/Host") + (v.powerW != null ? ` · ${v.powerW.toFixed(1)} W` : "");
     document.getElementById("sys-psu").textContent = v.undervoltNow ? "⚠️ Undervoltage (Check 5A PSU!)" : (v.throttledNow ? "⚠️ Thermal Cap" : "✅ Healthy 5V Rail");

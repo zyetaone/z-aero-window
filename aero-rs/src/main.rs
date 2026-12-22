@@ -347,6 +347,9 @@ fn args() -> Args {
     let flyby = get("--flyby")
         .filter(|s| matches!(s.as_str(), "auto" | "jet" | "birds" | "meteors" | "balloons" | "off"))
         .unwrap_or_else(|| "auto".into());
+    let is_live_clock = num("--clock").is_none()
+        && !random_boot
+        && (on_wall_mode || get("--clock").as_deref() == Some("live") || standalone_live);
     let flyby_seq = u32::from(v.iter().any(|a| a == "--flyby-now"));
     Args {
         place: get("--place")
@@ -403,8 +406,8 @@ fn args() -> Args {
         ambience: None,
         seat: get("--seat").filter(|s| ["behind", "over", "ahead"].contains(&s.as_str())),
         follow_place: on_wall_mode && get("--place").is_none() && !random_boot,
-        live_clock: num("--clock").is_none() && !random_boot && (on_wall_mode || get("--clock").as_deref() == Some("live") || standalone_live),
-        live: !random_boot && (get("--clock").as_deref() == Some("live") || standalone_live),
+        live_clock: is_live_clock,
+        live: is_live_clock,
         // --status, else the wall's own server when that is this machine.
         status: get("--status").or_else(|| wall_arg.clone().filter(|w| w.contains("//localhost") || w.contains("//127.0.0.1"))),
         beacon: v.iter().any(|a| a == "--beacon")
@@ -413,7 +416,7 @@ fn args() -> Args {
                 && wall_arg.as_ref().is_some_and(|w| w.contains("//localhost") || w.contains("//127.0.0.1"))),
         wall_locked: on_wall_mode,
         scale: num("--scale")
-            .unwrap_or(if get("--look").as_deref() == Some("aero3") || !cfg!(all(target_os = "linux", target_arch = "aarch64")) { 1.0 } else { 1.25 })
+            .unwrap_or(if get("--look").as_deref() == Some("aero3") || !cfg!(all(target_os = "linux", target_arch = "aarch64")) { 1.0 } else { 1.5 })
             .clamp(1.0, 3.0),
         speed: num("--speed").unwrap_or(DEFAULT_SPEED).clamp(0.2, 4.0),
         dir: get("--dir").filter(|s| matches!(s.as_str(), "left" | "right")),
@@ -1088,10 +1091,18 @@ impl Scene {
         } else {
             let right = Vec3::new(frame.right[0], frame.right[1], frame.right[2]);
             let up = Vec3::new(frame.up[0], frame.up[1], frame.up[2]);
-            let fwd = right.cross(up).normalize_or_zero();
-            // Wide cone (-0.18 -> ~100° half-angle) for 3-window triptych/wall, tight safe cone (0.35 -> ~69° half-angle) for single window.
-            let min_cos = if self.triptych || self.on_wall_role { -0.18 } else { 0.35 };
-            (fwd.length_squared() > 0.5).then_some(([fwd.x as f64, fwd.y as f64, fwd.z as f64], min_cos))
+            let base_fwd = right.cross(up).normalize_or_zero();
+            if self.triptych {
+                // 3-pane side-by-side preview renders all 3 windows from one shared cloud deck.
+                (base_fwd.length_squared() > 0.5).then_some(([base_fwd.x as f64, base_fwd.y as f64, base_fwd.z as f64], -0.18))
+            } else {
+                // Single physical display (including `--role left|center|right` on each Pi 5!):
+                // steer the culling cone along THIS window's off-axis frustum center ray (`0.46` -> ~62° half-angle)
+                // so each Pi culls ~75% of off-screen cloud puffs!
+                let slice_shift = if self.on_wall_role { (self.role_sign as f32) * 0.72 } else { 0.0 };
+                let pane_ray = (base_fwd + right * slice_shift).normalize_or_zero();
+                (pane_ray.length_squared() > 0.5).then_some(([pane_ray.x as f64, pane_ray.y as f64, pane_ray.z as f64], 0.46))
+            }
         };
         let light = clouds::Light {
             sec: fsec,
@@ -1234,11 +1245,19 @@ impl Scene {
         // and making the 737 wing + horizon + clouds flow in ONE unbroken line across both mullions!
         // `seat_spread` (default 1.0 -> row z = +1.1 m) slides the 3-window suite fore/aft along the fuselage.
         let wall_idx: Option<i32> = triptych_pane.or_else(|| (self.on_wall_role && !self.aero3_look).then_some(self.role_sign));
+        // On tall portrait cabin displays (`aspect < 1.0`, e.g. 1080×1920), pull the default passenger seat
+        // ~1.15 m aft so the entire swept 737 wing, flaps, and upturned winglet + strobe sit in natural
+        // architectural proportion instead of cropping into the wing root!
+        let portrait_aft = if !self.aero3_look && aspect < 0.98 {
+            -1.35 * (((1.0 - aspect as f64) * 1.95).clamp(0.0, 1.0))
+        } else {
+            0.0
+        };
         let (pane_yaw, extra_seat_m) = if wall_idx.is_some() {
-            let row_z = 1.1 + (self.seat_spread - 1.0) * 4.0;
+            let row_z = 1.1 + portrait_aft + (self.seat_spread - 1.0) * 4.0;
             (0.0, row_z - self.baked_seat_z)
         } else {
-            (self.yaw, 0.0)
+            (self.yaw, portrait_aft)
         };
         let q = aircraft * DQuat::from_rotation_y(p.look + pane_yaw) * DQuat::from_rotation_x(gaze_pitch);
         let (fwd, up) = ((q * DVec3::Z).as_vec3(), (q * DVec3::Y).as_vec3());
@@ -1248,15 +1267,27 @@ impl Scene {
         let right = up.cross(fwd).normalize();
         let cam_up = fwd.cross(right);
         let proj = if let Some(idx) = wall_idx {
-            // Scale vertical wall FOV by pane aspect so total 3-window panorama spans ~104° at default yaw_deg=20.
+            // Scale wall FOV cleanly for both landscape monitors and tall 1080×1920 portrait cabin windows:
+            // on portrait windows (`aspect < 1.0`), preserve a natural ~45° horizontal window aperture (`u_half`)
+            // and open vertical floor-to-sky FOV (`v_half = u_half / aspect`) instead of 2.3× telephoto-zooming!
             let base_fov_deg = (20.0 + self.yaw_deg).clamp(24.0, 58.0) as f32;
-            let aspect_norm = (1.35 / aspect).clamp(0.72, 1.15);
-            let v_half = ((base_fov_deg * aspect_norm * 0.5).to_radians()).tan();
-            let u_half = v_half * aspect;
+            let (u_half, v_half) = if aspect < 0.98 {
+                let u_h = ((base_fov_deg * 0.56).to_radians()).tan();
+                let v_h = (u_h / aspect.max(0.45)).min(0.84);
+                (v_h * aspect, v_h)
+            } else {
+                let aspect_norm = (1.35 / aspect).clamp(0.72, 1.15);
+                let v_h = ((base_fov_deg * aspect_norm * 0.5).to_radians()).tan();
+                (v_h * aspect, v_h)
+            };
             let mullion_gap = if triptych_pane.is_some() { 0.026 } else { 0.035 };
             let step_u = 2.0 * u_half * (1.0 + mullion_gap);
             let center_u = (idx as f32) * step_u;
             proj_slice_reverse_lh(center_u - u_half, center_u + u_half, v_half, 10.0)
+        } else if !self.aero3_look && aspect < 0.98 {
+            // Hor+ FOV scaling for standalone portrait cabin windows (keeps horizontal FOV natural instead of zooming in).
+            let fov_y_portrait = 2.0 * ((FOV_Y * 0.5).tan() / aspect.max(0.54)).atan();
+            proj_reverse_lh(fov_y_portrait, aspect, 10.0)
         } else {
             proj_reverse_lh(FOV_Y, aspect, 10.0)
         };
@@ -1278,7 +1309,14 @@ impl Scene {
             sun: [self.sun.x, self.sun.y, self.sun.z, self.night],
             // z: the night ground's and windows' emissive, lighting.ts emissive/carpet: it follows
             // dark (the sun's elevation, -8..2 deg) as aero-3's does, not the sky's night.
-            look: [1.6, 60_000.0, 0.45 * self.dark() as f32, if self.aero3_look { 0.0 } else { 1.0 }],
+            // x: calibrated natural daylight exposure (1.16 by day -> 1.52 at night) so 500-nit cabin panels
+            // show rich architectural contrast without white-hot glare (`--look aero3` keeps 1.6 untouched).
+            look: [
+                if self.aero3_look { 1.6 } else { 1.16 + 0.36 * self.night },
+                60_000.0,
+                0.45 * self.dark() as f32,
+                if self.aero3_look { 0.0 } else { 1.0 },
+            ],
             right: right.extend((self.glow / GLOW) as f32).to_array(),
             up: cam_up.extend(moon_share as f32).to_array(),
             screen: [w as f32, h as f32, sec.rem_euclid(86_400.0) as f32, self.lamp_gain()],
@@ -1651,7 +1689,9 @@ struct Post {
     blur_h: wgpu::RenderPipeline,
     blur_v: wgpu::RenderPipeline,
     compose: wgpu::RenderPipeline,
+    compose_cabin: wgpu::RenderPipeline,
     blit: wgpu::RenderPipeline,
+    blit_cabin: wgpu::RenderPipeline,
     cabin: wgpu::RenderPipeline,
     t: PostTargets,
 }
@@ -1833,7 +1873,13 @@ impl Renderer {
         // the adapter lacks ANISOTROPIC_FILTERING; the RUN line says which.
         // 16x anisotropic filtering in `aero-rs` scenic look (4x in `--look aero3` benchmark parity)
         // keeps oblique aerial streets, coastlines, and urban blocks razor-sharp out to the horizon!
-        let aniso_level = if scene.aero3_look || cfg!(all(target_os = "linux", target_arch = "aarch64")) { 4 } else { 16 };
+        let aniso_level = if scene.aero3_look {
+            4
+        } else if cfg!(all(target_os = "linux", target_arch = "aarch64")) {
+            2
+        } else {
+            16
+        };
         let aniso = device.create_sampler(&wgpu::SamplerDescriptor {
             mag_filter: wgpu::FilterMode::Linear,
             min_filter: wgpu::FilterMode::Linear,
@@ -1994,7 +2040,9 @@ impl Renderer {
             blur_h: fs_pipe(&ground_layout, "blur_h_fs", None),
             blur_v: fs_pipe(&ground_layout, "blur_v_fs", None),
             compose: fs_pipe(&ground_layout, "compose_fs", None),
+            compose_cabin: fs_pipe(&ground_layout, "compose_cabin_fs", None),
             blit: fs_pipe(&ground_layout, "blit_fs", None),
+            blit_cabin: fs_pipe(&ground_layout, "blit_cabin_fs", None),
             cabin: fs_pipe(&sky_layout, "cabin_fs", Some(wgpu::BlendState::ALPHA_BLENDING)),
             t: post_targets(&device, format, &patch_layout, &sampler, rw, rh),
             layout: patch_layout.clone(),
@@ -2498,7 +2546,7 @@ impl Renderer {
             }
         }
         if let Some(p) = post {
-            let mut full = |to: &wgpu::TextureView, pipe: &wgpu::RenderPipeline, from: usize, cabin: bool| {
+            let mut full = |to: &wgpu::TextureView, pipe: &wgpu::RenderPipeline, from: usize| {
                 let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
                     label: None,
                     color_attachments: &[Some(wgpu::RenderPassColorAttachment { view: to, depth_slice: None, resolve_target: None, ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store } })],
@@ -2508,18 +2556,14 @@ impl Renderer {
                 pass.set_bind_group(1, &p.t.binds[from], &[]);
                 pass.set_pipeline(pipe);
                 pass.draw(0..3, 0..1);
-                if cabin {
-                    pass.set_pipeline(&p.cabin);
-                    pass.draw(0..3, 0..1);
-                }
             };
             if bloom_on {
-                full(&p.t.a, &p.bright, 0, false);
-                full(&p.t.b, &p.blur_h, 1, false);
-                full(&p.t.a, &p.blur_v, 2, false);
-                full(out, &p.compose, 3, cabin_on);
+                full(&p.t.a, &p.bright, 0);
+                full(&p.t.b, &p.blur_h, 1);
+                full(&p.t.a, &p.blur_v, 2);
+                full(out, if cabin_on { &p.compose_cabin } else { &p.compose }, 3);
             } else {
-                full(out, &p.blit, 0, cabin_on);
+                full(out, if cabin_on { &p.blit_cabin } else { &p.blit }, 0);
             }
         }
         self.queue.submit([enc.finish()]);
@@ -2998,6 +3042,8 @@ impl App {
                 "aero-rs: 3-Pi wall random experience -> {} ({}, {:.1}h, {:.0}m AGL, filter={})",
                 r.place, r.weather, r.clock, r.alt, r.filter
             );
+            self.wall_covering = true;
+            self.touch.target = 1.0;
             let _ = self.broadcast_if_wall_lead();
             return;
         }
@@ -3214,6 +3260,8 @@ impl App {
             self.args.blank = false;
             self.args.video = None;
             eprintln!("aero-rs: 3-Pi blind down, broadcasting coordinated departure for {place}");
+            self.wall_covering = true;
+            self.touch.target = 1.0;
             let _ = self.broadcast_if_wall_lead();
             return;
         }
@@ -3314,6 +3362,7 @@ impl App {
     /// Once a frame: ease the blind, run the day under a held finger. Returns the uniform's ui.
     fn cabin(&mut self) -> [f32; 3] {
         let now = Instant::now();
+        let is_follower = self.is_follower_only();
         let dt = self.touch.last.replace(now).map_or(0.0, |t| (now - t).as_secs_f32());
         let t = &mut self.touch;
         if !t.dragging {
@@ -3327,7 +3376,9 @@ impl App {
         } else {
             t.blind_closed_at = None;
         }
-        // On a wall-locked pane, holding the glass for 4 s summons the `/admin` QR remote without splitting the wall.
+        // On a wall-locked pane, holding the glass for 4 s summons the `/admin` QR remote without splitting the wall;
+        // single-tapping the Center Lead Pi (`!is_follower`) toggles the solar `HH:MM` clock on glass!
+        let show_tap_clock = !is_follower && t.clock_on;
         if self.args.wall_locked {
             let cur_blind = t.blind;
             let held_4s = t.press.is_some_and(|(t0, _)| t0.elapsed().as_secs_f64() >= 4.0);
@@ -3336,7 +3387,7 @@ impl App {
                 self.toggle_qr(45);
             }
             let Some(scene) = self.scene.as_ref() else { return [0.0; 3] };
-            return [cur_blind, scene.clock as f32, 0.0];
+            return [cur_blind, scene.clock as f32, if show_tap_clock { 1.0 } else { 0.0 }];
         }
         // A finger held still for 0.6 s runs the sun at two hours a second, with the clock up.
         let held = t.press.is_some_and(|(t0, _)| !t.dragging && (0.6..HOLD_MAX_SEC).contains(&t0.elapsed().as_secs_f64()));
@@ -3582,8 +3633,11 @@ impl App {
             self.depart_random();
         }
         // Lower the blind smoothly on ALL panes (standalone and wall-locked!) when a wall scene changeover is due!
+        let lead_depart_pending = self.args.wall_locked
+            && self.server_handle.is_some()
+            && self.touch.departed.is_some_and(|t| t.elapsed().as_secs_f64() < 4.2);
         let (covering, ready) = change_step(now, self.next.as_ref().map(|(due, h)| (*due, h.is_finished())), self.wall.is_some(), self.touch.departing, self.touch.blind);
-        if covering {
+        if covering || lead_depart_pending {
             self.wall_covering = true;
             self.touch.target = 1.0;
         } else if self.wall_covering {
@@ -3591,7 +3645,7 @@ impl App {
             if !self.touch.departing {
                 self.touch.target = if self.args.blind_mode { 1.0 } else { 0.0 };
             }
-        } else if self.args.wall_locked {
+        } else if self.args.wall_locked && !self.touch.dragging {
             self.touch.target = if self.args.blind_mode { 1.0 } else { 0.0 };
         }
         let (Some(r), Some(cfg)) = (self.renderer.as_ref(), self.config.as_ref()) else { return };
@@ -3683,7 +3737,13 @@ impl ApplicationHandler for App {
         surface.configure(&device, &config);
         let info = adapter.get_info();
         let aniso = if adapter.get_downlevel_capabilities().flags.contains(wgpu::DownlevelFlags::ANISOTROPIC_FILTERING) {
-            if self.args.aero3_look || cfg!(all(target_os = "linux", target_arch = "aarch64")) { 4 } else { 16 }
+            if self.args.aero3_look {
+                4
+            } else if cfg!(all(target_os = "linux", target_arch = "aarch64")) {
+                2
+            } else {
+                16
+            }
         } else {
             1
         };
@@ -4447,6 +4507,21 @@ fn main() {
         watchdog_and_heartbeat(a.status.clone(), frames.clone(), blank_flag.clone(), occluded_flag.clone());
     }
     let slot_now = wall.as_ref().map_or_else(unix_now, wall::WallSync::wall_now);
+    // On Linux X11 cold boot, wait up to 3 s for `/tmp/.X11-unix/X0` if DISPLAY is set without WAYLAND_DISPLAY
+    // so `aero-rs` never logs a first-start `XOpenDisplayFailed` race against `Xorg`.
+    #[cfg(target_os = "linux")]
+    if std::env::var_os("WAYLAND_DISPLAY").is_none()
+        && let Ok(disp) = std::env::var("DISPLAY")
+        && let Some(num_s) = disp.strip_prefix(':').and_then(|s| s.split('.').next())
+    {
+        let sock = format!("/tmp/.X11-unix/X{num_s}");
+        for _ in 0..30 {
+            if std::path::Path::new(&sock).exists() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+    }
     let el = EventLoop::new().expect("event loop");
     let is_audio_pane = a.audio && a.role.as_deref().is_none_or(|r| r == "center");
     let cabin_ctrl = audio::CabinControl::new(if is_audio_pane && video.is_none() { a.volume as f32 } else { 0.0 });

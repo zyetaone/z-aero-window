@@ -18,6 +18,7 @@ pub struct SystemVitals {
     pub temp_c: Option<f64>,
     pub fan_rpm: Option<f64>,
     pub power_w: Option<f64>,
+    pub gpu_pct: Option<f64>,
     pub throttled: String,
     pub undervolt_now: bool,
     pub throttled_now: bool,
@@ -37,6 +38,7 @@ pub fn vitals_snapshot() -> SystemVitals {
         temp_c: t.temp_c,
         fan_rpm: t.fan_rpm,
         power_w: t.power_w,
+        gpu_pct: t.gpu_pct,
         throttled: throttle_flags(&raw),
         undervolt_now: (bits & 0x1) != 0,
         throttled_now: (bits & 0xe) != 0,
@@ -51,6 +53,7 @@ struct BoardTelemetry {
     temp_c: Option<f64>,
     fan_rpm: Option<f64>,
     power_w: Option<f64>,
+    gpu_pct: Option<f64>,
     /// True when `health-check.sh` wrote `{"action":"shed"}` to `/run/aero/thermal.json` (e.g. under-voltage).
     external_shed: bool,
 }
@@ -67,17 +70,56 @@ fn external_thermal_shed() -> bool {
     std::fs::read_to_string(path).map(|s| parse_thermal_json(&s)).unwrap_or(false)
 }
 
+/// Read cumulative Broadcom V3D GPU active nanoseconds (`max(render, bin)`) from `/proc/self/fdinfo/*` on Linux.
+fn v3d_gpu_ns() -> Option<u64> {
+    let rd = std::fs::read_dir("/proc/self/fdinfo").ok()?;
+    let mut best_ns: u64 = 0;
+    let mut saw_v3d = false;
+    for entry in rd.flatten() {
+        let Ok(txt) = std::fs::read_to_string(entry.path()) else { continue };
+        if !txt.contains("drm-driver:\tv3d") && !txt.contains("drm-driver: v3d") {
+            continue;
+        }
+        saw_v3d = true;
+        let mut render_ns: u64 = 0;
+        let mut bin_ns: u64 = 0;
+        for line in txt.lines() {
+            if let Some(rest) = line.strip_prefix("drm-engine-render:") {
+                render_ns = rest.split_whitespace().next().and_then(|s| s.parse().ok()).unwrap_or(0);
+            } else if let Some(rest) = line.strip_prefix("drm-engine-bin:") {
+                bin_ns = rest.split_whitespace().next().and_then(|s| s.parse().ok()).unwrap_or(0);
+            }
+        }
+        // V3D overlaps tile binning and rendering across frames; max(render, bin) + 0.25*min tracks active core load cleanly.
+        let active = render_ns.max(bin_ns).saturating_add(render_ns.min(bin_ns) / 4);
+        best_ns = best_ns.max(active);
+    }
+    saw_v3d.then_some(best_ns)
+}
+
 fn telemetry() -> BoardTelemetry {
     static CELL: OnceLock<Arc<Mutex<BoardTelemetry>>> = OnceLock::new();
     let shared = CELL.get_or_init(|| {
-        let initial = BoardTelemetry { temp_c: temp_c(), fan_rpm: fan_rpm(), power_w: power_w(), external_shed: external_thermal_shed() };
+        let initial = BoardTelemetry { temp_c: temp_c(), fan_rpm: fan_rpm(), power_w: power_w(), gpu_pct: None, external_shed: external_thermal_shed() };
         let state = Arc::new(Mutex::new(initial));
         let bg = Arc::clone(&state);
-        std::thread::spawn(move || loop {
-            std::thread::sleep(Duration::from_secs(1));
-            let sample = BoardTelemetry { temp_c: temp_c(), fan_rpm: fan_rpm(), power_w: power_w(), external_shed: external_thermal_shed() };
-            if let Ok(mut guard) = bg.lock() {
-                *guard = sample;
+        std::thread::spawn(move || {
+            let mut prev_gpu = v3d_gpu_ns().map(|ns| (Instant::now(), ns));
+            loop {
+                std::thread::sleep(Duration::from_secs(1));
+                let gpu_pct = v3d_gpu_ns().and_then(|ns| {
+                    let now = Instant::now();
+                    let pct = prev_gpu.and_then(|(t0, ns0)| {
+                        let dt_ns = now.duration_since(t0).as_nanos() as f64;
+                        (dt_ns > 1e6 && ns >= ns0).then(|| (((ns - ns0) as f64 / dt_ns) * 100.0).clamp(0.0, 100.0))
+                    });
+                    prev_gpu = Some((now, ns));
+                    pct
+                });
+                let sample = BoardTelemetry { temp_c: temp_c(), fan_rpm: fan_rpm(), power_w: power_w(), gpu_pct, external_shed: external_thermal_shed() };
+                if let Ok(mut guard) = bg.lock() {
+                    *guard = sample;
+                }
             }
         });
         state

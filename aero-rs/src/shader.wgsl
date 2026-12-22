@@ -383,20 +383,16 @@ fn ground_fs(in: GroundOut) -> @location(0) vec4<f32> {
     // read crisp from cabin altitude instead of slightly soft satellite texels.
     let grain_uv = in.world.xz * (8.0 / 350.0);
     let grain_px = max(fwidth(grain_uv).x, fwidth(grain_uv).y);
-    if grain_px < 0.5 {
+    if grain_px < 0.5 && dk < 0.65 {
         var grain = (vnoise(grain_uv) - 0.5) * (1.0 - smoothstep(0.25, 0.5, grain_px));
-        if grain_px < 0.25 {
+        if f.look.w < 0.5 && grain_px < 0.25 {
             grain += (vnoise(grain_uv * 2.0 + 7.0) - 0.5) * 0.5 * (1.0 - smoothstep(0.125, 0.25, grain_px));
+        } else if f.look.w > 0.5 && ck < 0.35 && grain_px < 0.16 {
+            grain += (vnoise(grain_uv * 3.2 + 19.0) - 0.5) * 0.32 * (1.0 - smoothstep(0.08, 0.16, grain_px));
         }
-        if f.look.w > 0.5 && grain_px < 0.11 && dk < 0.85 {
-            grain += (vnoise(grain_uv * 4.5 + 19.0) - 0.5) * 0.38 * (1.0 - smoothstep(0.055, 0.11, grain_px));
-            if grain_px < 0.055 {
-                grain += (vnoise(grain_uv * 9.5 + 31.0) - 0.5) * 0.24 * (1.0 - smoothstep(0.025, 0.055, grain_px));
-            }
-        }
-        // Attenuate synthetic procedural grain inside native z15 (3.7 m/px) NAIP orthoimagery so real
+        // Attenuate synthetic procedural grain inside high-res z14/z15 orthoimagery so real
         // rooftops, baseball diamonds, highway lanes, and courtyard gardens stay razor-sharp!
-        albedo = albedo * (1.0 + grain * mix(0.13, 0.045, dk));
+        albedo = albedo * (1.0 + grain * mix(0.13, 0.04, max(ck * 0.7, dk)));
     }
     var wet = textureSample(water, samp, in.uv).b;
     if f.look.w > 0.5 {
@@ -431,15 +427,15 @@ fn ground_fs(in: GroundOut) -> @location(0) vec4<f32> {
         nat_albedo = mix(vec3(clean_luma), nat_albedo, 1.06 + 0.14 * max(green_mask, wet));
         // Natural emerald-sage foliage clarity on parks, hills, and tree canopies:
         nat_albedo = mix(nat_albedo, nat_albedo * vec3(0.88, 1.10, 0.92), green_mask * 0.70);
-        // Subtle midtone micro-contrast & afternoon grazing-angle exposure compensation:
-        nat_albedo = max(nat_albedo, vec3(0.0)) * (1.03 + 0.14 * aft);
+        // Subtle midtone micro-contrast & calibrated daylight gain (no white-hot glare on 500-nit cabin panels):
+        nat_albedo = max(nat_albedo, vec3(0.0)) * (0.96 + 0.10 * aft);
 
         let wrap_ndl = ndl * 0.86 + max((dot(n, sun) + 0.26) / 1.26, 0.0) * 0.20 * smoothstep(0.03, 0.24, sy);
-        let sky_hemi = mix(vec3(0.32, 0.46, 0.68), vec3(0.35, 0.48, 0.66), aft);
-        let ground_bounce = vec3(0.21, 0.22, 0.23) * (0.18 + 0.18 * aft);
-        let amb = (sky_hemi * 0.52 + ground_bounce * 0.18) * mix(0.78, 1.04, f.air.x);
+        let sky_hemi = mix(vec3(0.30, 0.44, 0.66), vec3(0.34, 0.47, 0.65), aft);
+        let ground_bounce = vec3(0.20, 0.21, 0.22) * (0.16 + 0.16 * aft);
+        let amb = (sky_hemi * 0.48 + ground_bounce * 0.16) * mix(0.78, 1.02, f.air.x);
         let land_sun = mix(sun_col, vec3(1.0, 0.99, 0.97), 0.42 * aft);
-        c = nat_albedo * (wrap_ndl * land_sun * (1.58 + 0.18 * aft) * f.air.x + amb) * (1.0 - night);
+        c = nat_albedo * (wrap_ndl * land_sun * (1.28 + 0.14 * aft) * f.air.x + amb) * (1.0 - night);
     } else {
         // weather.ts sun: an overcast day's sunlight is 0.6 of a clear one's, and its shade greyer.
         c = albedo * (ndl * sun_col * 1.5 * f.air.x + vec3(0.32, 0.38, 0.48) * 0.5 * mix(0.8, 1.0, f.air.x)) * (1.0 - night);
@@ -447,16 +443,19 @@ fn ground_fs(in: GroundOut) -> @location(0) vec4<f32> {
     if wet > 0.008 {
         var n_wat = n;
         var wave_sparkle = 1.0;
-        if f.look.w > 0.5 && dist < 48000.0 {
-            let w_fade = (1.0 - smoothstep(6000.0, 48000.0, dist)) * wet;
+        if f.look.w > 0.5 && dist < 24000.0 {
+            let w_fade = (1.0 - smoothstep(5000.0, 24000.0, dist)) * wet;
             let w_uv1 = in.world.xz * 0.018 + vec2(f.extra.y * 0.075, f.extra.y * 0.028);
-            let w_uv2 = in.world.xz * 0.052 - vec2(f.extra.y * 0.11, f.extra.y * 0.048);
             let n1 = vnoise(w_uv1);
-            let n2 = vnoise(w_uv2);
-            let wx = (n1 - 0.5) * 0.075 + (n2 - 0.5) * 0.048;
-            let wz = (vnoise(w_uv1 + vec2(5.3, 2.7)) - 0.5) * 0.075 + (vnoise(w_uv2 + vec2(1.9, 8.1)) - 0.5) * 0.048;
+            var wx = (n1 - 0.5) * 0.085;
+            var wz = (vnoise(w_uv1 + vec2(5.3, 2.7)) - 0.5) * 0.085;
+            if dist < 9500.0 {
+                let w_uv2 = in.world.xz * 0.052 - vec2(f.extra.y * 0.11, f.extra.y * 0.048);
+                wx += (vnoise(w_uv2) - 0.5) * 0.045;
+                wz += (vnoise(w_uv2 + vec2(1.9, 8.1)) - 0.5) * 0.045;
+            }
             n_wat = normalize(n + vec3(wx, 0.0, wz) * w_fade);
-            wave_sparkle = mix(1.0, 0.35 + 1.15 * smoothstep(0.36, 0.80, 0.55 * n1 + 0.45 * n2), w_fade);
+            wave_sparkle = mix(1.0, 0.38 + 1.10 * smoothstep(0.35, 0.78, n1), w_fade);
         }
         let refl_sun = max(dot(reflect(-sun, n_wat), v), 0.0);
         c += sun_col * pow(refl_sun, 120.0) * wet * 2.0 * (1.0 - night);
@@ -551,7 +550,7 @@ fn cloud_fs(in: CloudOut) -> @location(0) vec4<f32> {
     // Fast sRGB->linear (`x * x * (0.76 + 0.24 * x)`) on smooth greyscale sprite texels avoids 3x per-pixel `pow()`!
     let t_lin = t.rgb * t.rgb * (0.76 + 0.24 * t.rgb);
     var c = in.color.rgb * t_lin;
-    let body = mix(vec3(0.72, 0.76, 0.86), vec3(1.14), smoothstep(0.14, 0.84, in.up));
+    let body = mix(vec3(0.70, 0.75, 0.85), vec3(1.03), smoothstep(0.14, 0.84, in.up));
     c *= mix(vec3(1.0), body, t.a * f.look.w);
     c = mix(c, in.air.rgb, in.air.a);
     return vec4(c, a);
@@ -574,6 +573,7 @@ struct BuildingOut {
     @location(3) uv2: vec2<f32>,
     @location(4) color: vec4<f32>,
     @location(5) @interpolate(flat) tint: vec3<f32>,
+    @location(6) fog_col: vec3<f32>,
 };
 
 // Past aero-3: a colour for each building's walls and another for its roof, picked from the grey
@@ -604,7 +604,11 @@ fn building_vs(@location(0) pos: vec3<f32>, @location(1) normal: vec3<f32>, @loc
                @location(3) uv2: vec2<f32>, @location(4) color: vec4<f32>) -> BuildingOut {
     var tint = vec3(1.0);
     if f.eye.w > 0.5 { tint = facade_tint(color.rgb, normal.y > 0.5); }
-    return BuildingOut(f.view_proj * vec4(pos, 1.0), pos, normal, uv, uv2, color, tint);
+    let to_eye = f.eye.xyz - pos;
+    let dist = max(length(to_eye), 1.0);
+    let b_ray = select(-to_eye / dist, normalize(vec3(-to_eye.x, max(-to_eye.y, dist * 0.045), -to_eye.z)), f.look.w > 0.5);
+    let fog_col = sky(b_ray);
+    return BuildingOut(f.view_proj * vec4(pos, 1.0), pos, normal, uv, uv2, color, tint, fog_col);
 }
 
 @fragment
@@ -612,13 +616,17 @@ fn building_fs(in: BuildingOut) -> @location(0) vec4<f32> {
     let sun = f.sun.xyz;
     let night = f.sun.w;
     let n0 = normalize(in.normal);
-    // The relief's tangent frame: along the wall and up it; a roof takes x and z.
-    let t = select(normalize(cross(vec3(0.0, 1.0, 0.0), n0)), vec3(1.0, 0.0, 0.0), abs(n0.y) > 0.9);
-    let m = textureSample(relief, wrap_samp, in.uv).xyz * 2.0 - 1.0;
-    let n = normalize(mix(n0, normalize(t * m.x + cross(n0, t) * m.y + n0 * m.z), 0.8));
-    let occl = textureSample(ao_ramp, clamp_samp, in.uv2).r;
     let to_eye = f.eye.xyz - in.world;
     let dist = length(to_eye);
+    // Beyond 5.8 km in scenic mode, 3 m window mullions are < 0.3 px: skip tangent relief texture fetch!
+    var n = n0;
+    if f.look.w < 0.5 || dist < 5800.0 {
+        let t = select(normalize(cross(vec3(0.0, 1.0, 0.0), n0)), vec3(1.0, 0.0, 0.0), abs(n0.y) > 0.9);
+        let m = textureSample(relief, wrap_samp, in.uv).xyz * 2.0 - 1.0;
+        let r_mix = select(0.8, 0.8 * (1.0 - smoothstep(3600.0, 5800.0, dist)), f.look.w > 0.5);
+        n = normalize(mix(n0, normalize(t * m.x + cross(n0, t) * m.y + n0 * m.z), r_mix));
+    }
+    let occl = textureSample(ao_ramp, clamp_samp, in.uv2).r;
     var albedo = 0.8 * in.color.rgb * in.tint;
     // Inside the sharper imagery's square a building wears the satellite's colour for its own
     // plot: the roof takes it as is, the walls take it half mixed with their own colour.
@@ -659,24 +667,28 @@ fn building_fs(in: BuildingOut) -> @location(0) vec4<f32> {
         let frame_mod = 1.0 - (0.16 * spandrel + 0.09 * mullion) * band_fade;
         albedo = mix(albedo, glass_col * frame_mod, glass_tower * 0.72);
     }
-    let sun_gain = select(1.5, 1.65, f.look.w > 0.5);
-    let amb_gain = select(0.5, 0.42, f.look.w > 0.5);
+    let sun_gain = select(1.5, 1.30, f.look.w > 0.5);
+    let amb_gain = select(0.5, 0.38, f.look.w > 0.5);
     var c = albedo * (max(dot(n, sun), 0.0) * sun_color(sun) * sun_gain * f.air.x + vec3(0.32, 0.38, 0.48) * amb_gain * mix(0.8, 1.0, f.air.x)) * occl * (1.0 - night);
     if glass_tower > 0.01 && is_wall {
         let v_dir = to_eye / max(dist, 1.0);
-        let fres_g = (0.08 + 0.52 * pow(1.0 - max(dot(n, v_dir), 0.0), 3.0)) * glass_tower;
+        let fres_g = (0.08 + 0.48 * pow(1.0 - max(dot(n, v_dir), 0.0), 3.0)) * glass_tower;
         let refl_dir = reflect(-v_dir, n);
         let sky_refl = sky(normalize(vec3(refl_dir.x, max(refl_dir.y, 0.06), refl_dir.z)));
-        let sun_spec = sun_color(sun) * pow(max(dot(reflect(-sun, n), v_dir), 0.0), 36.0) * 0.65 * f.air.x;
-        c += (sky_refl * 0.42 + sun_spec) * fres_g * (1.0 - night * 0.75);
+        let sun_spec = sun_color(sun) * pow(max(dot(reflect(-sun, n), v_dir), 0.0), 36.0) * 0.55 * f.air.x;
+        c += (sky_refl * 0.38 + sun_spec) * fres_g * (1.0 - night * 0.75);
         // Illuminated architectural skyline crown band on iconic towers (>= 82 m) at dusk & night:
-        let crown_band = smoothstep(82.0, 130.0, h_m) * smoothstep(0.91, 0.985, in.uv2.y);
-        if crown_band > 0.01 {
-            let crown_tint = select(vec3(1.0, 0.84, 0.56), vec3(0.72, 0.88, 1.0), fract(in.color.r * 43.0) > 0.55);
-            c += crown_tint * crown_band * f.look.z * 1.65;
+        if f.look.z > 0.001 {
+            let crown_band = smoothstep(82.0, 130.0, h_m) * smoothstep(0.91, 0.985, in.uv2.y);
+            if crown_band > 0.01 {
+                let crown_tint = select(vec3(1.0, 0.84, 0.56), vec3(0.72, 0.88, 1.0), fract(in.color.r * 43.0) > 0.55);
+                c += crown_tint * crown_band * f.look.z * 1.65;
+            }
         }
     }
-    c += textureSample(rooms, wrap_samp, in.uv).rgb * f.look.z * mix(1.0, 2.5, f.look.w);
+    if f.look.z > 0.001 {
+        c += textureSample(rooms, wrap_samp, in.uv).rgb * f.look.z * mix(1.0, 2.5, f.look.w);
+    }
     // Moonlight, the ground's share (up.w): aero-3's moon is one light on every mesh. The brighter
     // city (look.w 1) keeps unlit ground and walls darker, as aero-1's dark void.
     c += albedo * vec3(0.05, 0.06, 0.09) * f.up.w * night * mix(1.0, 0.35, f.look.w);
@@ -684,8 +696,7 @@ fn building_fs(in: BuildingOut) -> @location(0) vec4<f32> {
     let b_clar = select(1.0, clamp(f.fx.y, 0.35, 2.0) * b_pol, f.look.w > 0.5);
     let fog = 1.0 - exp(-dist / (f.look.y * mix(1.0, 1.75 * b_clar, f.look.w)));
     let b_near = select(1.0, mix(0.35, 1.0, smoothstep(7000.0, 32000.0, dist)), f.look.w > 0.5);
-    let b_ray = select(-to_eye / dist, normalize(vec3(-to_eye.x, max(-to_eye.y, dist * 0.045), -to_eye.z)), f.look.w > 0.5);
-    c = mix(c, sky(b_ray), fog * 0.9 * b_near);
+    c = mix(c, in.fog_col, fog * 0.9 * b_near);
     return vec4(tone(c), 1.0);
 }
 
@@ -973,9 +984,11 @@ fn qr_bit(row: i32, col: i32) -> bool {
     return ((word >> u32(col)) & 1u) != 0u;
 }
 
-@fragment
-fn cabin_fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
-    // Scannable /admin QR card in the bottom-right corner (press Q or hold glass 4s; shown 12s at boot).
+// Evaluate cabin overlay (QR card, sliding window blind, rain beads, curved window bezel, solar HH:MM clock)
+// without `discard` so V3D TBDR hidden-surface removal stays fast and `blit_cabin_fs` / `compose_cabin_fs`
+// can fuse upscale + cabin glass into ONE single opaque full-screen pass!
+fn cabin_overlay(pos: vec2<f32>) -> vec4<f32> {
+    // Scannable /admin QR card in the bottom-right corner (press Q or hold glass 4s; shown 45s at boot).
     if f.qr[7].y != 0u {
         let side = clamp(f.screen.y * 0.23, 168.0, 276.0);
         let margin = f.screen.y * 0.065;
@@ -1004,10 +1017,6 @@ fn cabin_fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
         let valance_shade = 1.0 - (1.0 - smoothstep(0.0, 28.0, pos.y)) * 0.16 * f.look.w;
         let cabin_light = mix(vec3(1.0), vec3(0.46, 0.48, 0.55), f.sun.w * 0.85 * f.look.w);
         var c = vec3(0.9, 0.9, 0.9) * rib * (1.0 - 0.2 * lip) * (1.0 - 0.3 * grip) * track_shade * valance_shade * cabin_light;
-        // Where the wall is going, and the hour there, pressed into the blind once it is most of the way down.
-        // One column on the pane's centre line, its middle at the blind's middle: the heart, the
-        // origin (small, faint), a chevron, the destination (the largest thing), the hour.
-        // Each name is centred on its own letters (label_mid), so an odd count sits true.
         let cx = f.screen.x * 0.5;
         let H = f.screen.y;
         let max_label_w = f.screen.x * 0.68;
@@ -1019,7 +1028,6 @@ fn cabin_fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
         let hh = i32(floor(f.ui.y)) % 24;
         let mm = i32(floor(fract(f.ui.y) * 60.0));
         var ink = label_ink(q, false);
-        // Leaving one city for the next: the origin above, fainter, and a chevron down to the destination.
         let leaving = f.origin[0] + f.origin[1] + f.origin[2] + f.origin[3];
         if leaving.x + leaving.y + leaving.z + leaving.w > 0.0 {
             let obox = label_box(true);
@@ -1034,11 +1042,8 @@ fn cabin_fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
         }
         let shown = smoothstep(0.6, 0.9, f.ui.x);
         c *= 1.0 - 0.45 * min(ink, 1.0) * shown;
-        // The airline's heart over the names: blue, red and yellow bands in a silver rim.
-        // ponytail: drawn from a formula, an approximation; swap in the official artwork as a texture if the brand team minds.
         let hp = (pos.xy - vec2(f.screen.x * 0.5, edge - f.screen.y * 0.72)) / (f.screen.y * 0.05) * vec2(0.85, -1.0);
         if heart_in(hp) {
-            // Inside a silver rim: blue, red and yellow bands, leaning.
             let band = hp.x * 0.95 - hp.y * 0.4;
             var hc = vec3(0.84, 0.08, 0.18);
             if band < -0.28 { hc = vec3(0.19, 0.29, 0.69); }
@@ -1048,12 +1053,8 @@ fn cabin_fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
         }
         return vec4(pow(c, vec3(2.2)), 1.0);
     }
-    // Rain on the glass (weather.ts rain: 0.4 a shower, 1 overcast or storm): beads driven aft along
-    // thin lanes by the airflow, each a bright head with a fading tail. aero-3 draws DOM beads.
     var rain = 0.0;
     if f.air.y > 0.0 {
-        // Starboard window (`wing_light.g > wing_light.r`): nose is left, so airflow sweeps beads left -> right!
-        // Port window (or `--look aero3`): nose is right, so airflow sweeps beads right -> left.
         let starboard_flow = f.look.w > 0.5 && f.wing_light.g > f.wing_light.r;
         let qx = select(pos.x, f.screen.x - pos.x, starboard_flow) / f.screen.y;
         let q = vec2(qx, pos.y / f.screen.y);
@@ -1062,18 +1063,12 @@ fn cabin_fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
         let h = hash2(vec2(lane, 3.0));
         let t = q.x * (6.0 + 5.0 * h) + f.screen.z * (1.2 + 2.0 * h) + h * 31.0;
         let k = hash2(vec2(lane, floor(t)));
-        // Gusts: the rain comes in patches that sweep across the glass, heavy here and bare there.
         let gust = smoothstep(0.3, 0.75, vnoise(q * 1.7 + vec2(f.screen.z * 0.35, f.screen.z * 0.08)));
         let live = step(k, f.air.y * 0.09 * gust);
-        // Each bead its own length: a short bright head, the tail thinning behind it.
         let along = (fract(t) - (1.0 - 0.25 - 0.6 * fract(k * 57.0))) / 0.25;
         let across = abs(fract(y) - 0.5);
         rain = live * (1.0 - smoothstep(0.1, 0.35, across)) * smoothstep(0.0, 1.0, along) * step(along, 1.0) * (0.15 + 0.45 * fract(k * 131.0));
     }
-    // Past aero-3: Aero-1 sculpted aircraft window recess, night-reactive rim darkening,
-    // subtle curved acrylic sheen, and soft blind cast shadow (gated on f.look.w so --look aero3 is untouched).
-    // In Projection Surface mode (`f.qr[7].z != 0u`), strip the cabin bezel & acrylic sheen for borderless
-    // architectural wall/ceiling projection with a soft 4.5% optical edge-blend feather.
     let proj_mode = f.qr[7].z != 0u;
     var vig = 0.0;
     var blind_shadow = 0.0;
@@ -1081,7 +1076,7 @@ fn cabin_fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     if proj_mode {
         let edge_d = max(abs(e.x), abs(e.y));
         vig = smoothstep(0.955, 1.0, edge_d) * 0.42 * f.look.w;
-    } else {
+    } else if f.look.w > 0.5 {
         let aspect = f.screen.x / max(f.screen.y, 1.0);
         let p_win = vec2(e.x * aspect, e.y);
         let b_win = vec2(max(aspect - 0.24, 0.1), 0.76);
@@ -1092,17 +1087,19 @@ fn cabin_fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
         let bezel = smoothstep(0.0, 0.055, r_sd) * 0.52;
         let corner = smoothstep(0.78, 1.48, length(e)) * (0.26 + 0.14 * f.sun.w);
         let vig_gain = clamp(f.fx.z, 0.0, 1.5);
-        vig = clamp((1.0 - (1.0 - rim) * (1.0 - bezel) * (1.0 - corner)) * vig_gain, 0.0, 0.95) * f.look.w;
-        blind_shadow = (1.0 - smoothstep(edge, edge + 28.0, pos.y)) * smoothstep(0.0, 12.0, edge) * 0.48 * f.look.w;
+        vig = clamp((1.0 - (1.0 - rim) * (1.0 - bezel) * (1.0 - corner)) * vig_gain, 0.0, 0.95);
+        if edge > 0.5 {
+            blind_shadow = (1.0 - smoothstep(edge, edge + 28.0, pos.y)) * smoothstep(0.0, 12.0, edge) * 0.48;
+        }
         let glass_in = 1.0 - smoothstep(-0.02, 0.03, r_sd);
-        let sheen_band = max(exp(-pow((e.x * 0.65 + e.y * 0.85 + 0.58) * 2.4, 2.0)) - 0.015, 0.0);
-        sheen = sheen_band * glass_in * (0.0045 + 0.0035 * f.sun.w) * f.look.w;
+        let band_arg = (e.x * 0.65 + e.y * 0.85 + 0.58) * 2.4;
+        let sheen_band = max(exp(-(band_arg * band_arg)) - 0.015, 0.0);
+        sheen = sheen_band * glass_in * (0.0045 + 0.0035 * f.sun.w);
     }
 
     var clock_a = 0.0;
     if f.ui.z >= 0.5 {
-        // HH:MM, solar, low on the glass.
-        let unit = f.screen.y * 0.03;
+        let unit = min(f.screen.y * 0.03, f.screen.x * 0.085);
         let p = (pos.xy - vec2(f.screen.x * 0.5 - 2.9 * unit, f.screen.y * 0.86)) / unit;
         if p.x >= -0.2 && p.x <= 6.0 && p.y >= -0.2 && p.y <= 2.2 {
             let hh = i32(floor(f.ui.y)) % 24;
@@ -1116,12 +1113,17 @@ fn cabin_fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
 
     let dark = 1.0 - (1.0 - vig) * (1.0 - blind_shadow);
     let a = 1.0 - (1.0 - rain) * (1.0 - sheen) * (1.0 - dark) * (1.0 - clock_a);
-    if a < 0.00004 { discard; }
+    if a < 0.00004 { return vec4(0.0); }
     let rain_col = vec3(0.75, 0.8, 0.86) * (1.0 - 0.8 * f.sun.w) * rain;
     let sheen_col = vec3(0.82, 0.88, 0.96) * sheen;
     let clock_col = vec3(1.0) * clock_a;
     let rgb = rain_col + sheen_col * (1.0 - clock_a) + clock_col;
     return vec4(rgb / a, a);
+}
+
+@fragment
+fn cabin_fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+    return cabin_overlay(pos.xy);
 }
 
 // The post pass (night only; main.rs Post): the scene's bright parts shrunk to a quarter, blurred
@@ -1168,6 +1170,14 @@ fn blit_fs(in: SkyOut) -> @location(0) vec4<f32> {
     return textureSampleLevel(imagery, samp, post_uv(in.ndc), 0.0);
 }
 
+// Single-pass fused upscale + native-resolution cabin window overlay (eliminates a second 1080×1920 alpha pass on V3D!).
+@fragment
+fn blit_cabin_fs(in: SkyOut) -> @location(0) vec4<f32> {
+    let base = textureSampleLevel(imagery, samp, post_uv(in.ndc), 0.0).rgb;
+    let ov = cabin_overlay(in.pos.xy);
+    return vec4(mix(base, ov.rgb, ov.a), 1.0);
+}
+
 // In-glass & 3-window panoramic 16:9 video frame shader (`imagery` holds the live 1280×720 video frame).
 // `(f.qr[7].w >> 1u)`: 0 = solo window, 1 = Left pane, 2 = Center pane, 3 = Right pane (with mullion gaps).
 @fragment
@@ -1198,16 +1208,27 @@ fn video_fs(in: SkyOut) -> @location(0) vec4<f32> {
     return textureSampleLevel(imagery, samp, clamp(uv, vec2(0.0), vec2(1.0)), 0.0);
 }
 
-@fragment
-fn compose_fs(in: SkyOut) -> @location(0) vec4<f32> {
-    let uv = post_uv(in.ndc);
+fn compose_rgb(ndc: vec2<f32>) -> vec3<f32> {
+    let uv = post_uv(ndc);
     // Both fade in with the night, so nothing pops when the pass switches on at dusk.
     let k = smoothstep(0.02, 0.4, f.sun.w);
     var c = textureSampleLevel(imagery, samp, uv, 0.0).rgb + textureSampleLevel(lights, samp, uv, 0.0).rgb * 0.9 * k * f.right.w;
     // The night's grade: the dark goes a little blue, the lights a little warm.
     let l = dot(c, vec3(0.2126, 0.7152, 0.0722));
     c *= mix(vec3(1.0), mix(vec3(0.85, 0.96, 1.15), vec3(1.06, 1.0, 0.92), smoothstep(0.0, 0.4, l)), 0.6 * k);
-    return vec4(c, 1.0);
+    return c;
+}
+
+@fragment
+fn compose_fs(in: SkyOut) -> @location(0) vec4<f32> {
+    return vec4(compose_rgb(in.ndc), 1.0);
+}
+
+@fragment
+fn compose_cabin_fs(in: SkyOut) -> @location(0) vec4<f32> {
+    let base = compose_rgb(in.ndc);
+    let ov = cabin_overlay(in.pos.xy);
+    return vec4(mix(base, ov.rgb, ov.a), 1.0);
 }
 
 // ---- Pushable 3D Sky Traffic & Flying Elements (flyby.rs) ----

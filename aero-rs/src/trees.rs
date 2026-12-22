@@ -11,8 +11,8 @@ use image::RgbaImage;
 const STEP_M: f64 = 28.0;
 /// Reach around the orbit pin so green canopy extends across the full low-cruise horizon.
 const RADIUS_M: f64 = 13_000.0;
-/// Instanced billboard trees (~2.3 MB VRAM, 1 instanced draw call).
-const MAX_TREES: usize = 65_000;
+/// Instanced billboard trees (~2.3 MB VRAM on desktop, 18k on Pi 5 V3D to save vertex shading, 1 draw call).
+const MAX_TREES: usize = if cfg!(all(target_os = "linux", target_arch = "aarch64")) { 18_000 } else { 65_000 };
 
 /// One tree instance: position and colour.
 #[repr(C)]

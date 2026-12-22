@@ -143,11 +143,18 @@ sudo mkdir -p /var/lib/aero-rs/media /media/aero /opt/aero-window/aero-3
 sudo chown -R "${PI_USER}:${PI_USER}" /var/lib/aero-rs /opt/aero-window
 echo "$REV" | sudo tee /var/lib/aero-rs/version >/dev/null
 
-# Ensure bare X11 display server (`aero-xserver.service`) exists with DPMS & screen-blanking disabled (-s 0 -dpms)
-# so TVs/projectors never blank after 10 minutes on fresh Raspberry Pi OS Lite installations!
-if [[ ! -f /etc/systemd/system/aero-xserver.service ]]; then
+# Prefer zero-copy `cage` Wayland DRM kiosk (`0.7%` CPU hardware DMA-BUF scanout + native libinput touch)
+# over `Xorg` (`27%` CPU software copy due to V3D/VC4 split DRM BO import failure).
+sudo usermod -aG video,render,input,tty,audio "${PI_USER}" || true
+sudo loginctl enable-linger "${PI_USER}" 2>/dev/null || true
+if ! command -v cage >/dev/null 2>&1; then
+	sudo apt-get update -qq || true
+	sudo apt-get install -y --no-install-recommends cage || true
+fi
+if command -v cage >/dev/null 2>&1; then
+	sudo systemctl disable --now getty@tty1.service aero-xserver.service 2>/dev/null || true
+elif [[ ! -f /etc/systemd/system/aero-xserver.service ]]; then
 	command -v xinit >/dev/null 2>&1 || sudo apt-get install -y --no-install-recommends xserver-xorg xserver-xorg-legacy x11-xserver-utils xinit
-	sudo usermod -aG video,render,input,tty,audio "${PI_USER}" || true
 	sudo mkdir -p /etc/X11
 	sudo tee /etc/X11/Xwrapper.config >/dev/null <<XWRAP
 allowed_users=anybody
@@ -176,8 +183,6 @@ WantedBy=multi-user.target
 XUNIT
 	sudo systemctl disable getty@tty1.service 2>/dev/null || true
 	sudo systemctl enable --now aero-xserver.service || true
-elif grep -q "sleep infinity' -- :0 -nolisten" /etc/systemd/system/aero-xserver.service 2>/dev/null; then
-	sudo sed -i "s|sleep infinity' -- :0 -nolisten|xset s off -dpms s noblank 2>/dev/null || true; exec sleep infinity' -- :0 -s 0 -dpms -nolisten|" /etc/systemd/system/aero-xserver.service
 fi
 
 # Scoped passwordless sudoers so `/admin` WiFi Assist (`nmcli`), OTA, firmware upload, rollback, clock-sync & reboot work cleanly

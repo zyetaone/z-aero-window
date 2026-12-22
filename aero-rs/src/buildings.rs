@@ -78,6 +78,29 @@ pub fn build(features: &[Footprint], project: impl Fn(f64, f64) -> (f64, f64), g
 /// - Adds a sleek recessed rooftop architectural penthouse / setback crown + summit aviation beacons on
 ///   major skyscrapers (`h >= 68 m`) so US downtown towers have realistic multi-tier silhouettes!
 pub fn build_detailed(features: &[Footprint], project: impl Fn(f64, f64) -> (f64, f64), ground_at: impl Fn(f64, f64) -> f64) -> Buildings {
+    // On Raspberry Pi 5 (`linux` + `aarch64`) in scenic mode, prioritize the 16,000 most prominent
+    // buildings (100% of skyscrapers, mid-rises, and orbit-core blocks) so V3D's tile binner isn't
+    // flooded with 32,000 sub-pixel 3 m distant suburban sheds (`--look aero3` uses `build()` uncapped).
+    const PI_MAX_DETAILED: usize = 16_000;
+    if cfg!(all(target_os = "linux", target_arch = "aarch64")) && features.len() > PI_MAX_DETAILED {
+        let mut ranked: Vec<(usize, f64)> = features
+            .iter()
+            .enumerate()
+            .map(|(idx, (coords, h))| {
+                let (px, pz) = coords.first().map_or((0.0, 0.0), |c| project(c[0], c[1]));
+                let dist = px.hypot(pz);
+                // Keep every tall/mid-rise building anywhere + dense low-rise fabric near the flight track.
+                let score = *h * 22.0 - dist * 0.012;
+                (idx, score)
+            })
+            .collect();
+        ranked.select_nth_unstable_by(PI_MAX_DETAILED, |a, b| b.1.total_cmp(&a.1));
+        ranked.truncate(PI_MAX_DETAILED);
+        // Preserve original GeoJSON order so seeded RNG shading/windows remain stable.
+        ranked.sort_unstable_by_key(|&(idx, _)| idx);
+        let trimmed: Vec<Footprint> = ranked.into_iter().map(|(idx, _)| features[idx].clone()).collect();
+        return build_inner(&trimmed, project, ground_at, true);
+    }
     build_inner(features, project, ground_at, true)
 }
 

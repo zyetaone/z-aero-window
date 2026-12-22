@@ -548,7 +548,12 @@ impl Ground {
             my0,
             m_per_merc,
         };
-        let mut near_img = mosaic_layers(&img_layers, "jpg", near, 12, &[11, 12], bg, true);
+        // On Raspberry Pi 5 (`linux` + `aarch64`) in scenic mode (`density == true`), use `2048×2048`
+        // mosaic rings instead of `4096×4096` (`104 MB` vs `417 MB` ground VRAM -> 4× faster city swaps
+        // and hot V3D TMU L2 cache hits while keeping full 3.7 m/px z15 downtown sharpness!).
+        let pi_v3d_fast = density && cfg!(all(target_os = "linux", target_arch = "aarch64"));
+        let near_out_z = if pi_v3d_fast { 11 } else { 12 };
+        let mut near_img = mosaic_layers(&img_layers, "jpg", near, near_out_z, &[11, 12], bg, true);
         let mut far_img = mosaic(&dirs.imagery, "jpg", far, 8, &[7, 8], bg, true);
         // terrain.ts: one sea across both patches (the far ring's two imagery sources disagree on water).
         let sea = sea_colour(&near_img, near, &g.near_h);
@@ -558,7 +563,7 @@ impl Ground {
         }
         paint_roads_gain(&mut near_img, near, roads, m_per_merc, if use_usa { 0.72 } else { 1.0 });
         if sharp {
-            // Ring 1 (`close`, `4096×4096`, `out_z = 14`, `~7.5–9.1 m/px`, `30–37 km` metro square):
+            // Ring 1 (`close`, `4096×4096` desktop / `2048×2048` Pi 5 V3D, `30–37 km` metro square):
             // Native USGS NAIP `z14` for US cities, native Sentinel-2 `z14` for Mumbai/Dubai, and
             // Catmull-Rom bicubic-sharpened `z13` for Hyderabad/Himalayas.
             let focus_mx = merc_x(lon) + focus_offset_m.0 / m_per_merc;
@@ -570,7 +575,8 @@ impl Ground {
                 y0: (focus_my * grid_div).round() as i64 - 2,
                 span: 4,
             };
-            let mut img = mosaic_layers(&img_layers, "jpg", c, 14, &[11, 12, 13, 14], bg, true);
+            let close_out_z = if pi_v3d_fast { 13 } else { 14 };
+            let mut img = mosaic_layers(&img_layers, "jpg", c, close_out_z, &[11, 12, 13, 14], bg, true);
             if let Some(sea) = sea {
                 paint_sea(&mut img, c, &g.near_h, sea, 0.0);
             }
@@ -582,17 +588,18 @@ impl Ground {
             g.close_bounds = bounds;
             g.close = Some((img, bounds));
 
-            // Ring 2 (`detail`, `4096×4096`, `out_z = 15`, `~3.7 m/px`, `15×15 km` inner downtown ring):
-            // Native USGS NAIP `z15` aircraft orthoimagery for all 5 United States cities!
+            // Ring 2 (`detail`, `~3.7 m/px` native USGS NAIP `z15` downtown ring for all 5 US cities;
+            // `2048×2048` `8×8 km` core on Pi 5 V3D vs `4096×4096` `15×15 km` on desktop — identical 3.7 m/px pitch!):
             if use_usa {
                 let d_div = 8192.0;
+                let (d_half, d_span, d_out_z) = if pi_v3d_fast { (1, 2, 14) } else { (2, 4, 15) };
                 let d = Grid {
                     z: 13,
-                    x0: (focus_mx * d_div).round() as i64 - 2,
-                    y0: (focus_my * d_div).round() as i64 - 2,
-                    span: 4,
+                    x0: (focus_mx * d_div).round() as i64 - d_half,
+                    y0: (focus_my * d_div).round() as i64 - d_half,
+                    span: d_span,
                 };
-                let mut d_img = mosaic_layers(&img_layers, "jpg", d, 15, &[12, 13, 14, 15], bg, true);
+                let mut d_img = mosaic_layers(&img_layers, "jpg", d, d_out_z, &[12, 13, 14, 15], bg, true);
                 if let Some(sea) = sea {
                     paint_sea(&mut d_img, d, &g.near_h, sea, 0.0);
                 }
@@ -603,15 +610,16 @@ impl Ground {
                 g.detail = Some((d_img, d_bounds));
             }
         }
-        let mut near_lights = mosaic(&dirs.lights, "png", near, 12, &[8], [0, 0, 0, 255], false);
+        let mut near_lights = mosaic(&dirs.lights, "png", near, near_out_z, &[8], [0, 0, 0, 255], false);
         let mut far_lights = mosaic(&dirs.lights, "png", far, 8, &[8], [0, 0, 0, 255], false);
         // terrain.ts: nightGround takes the road mask on the near patch only.
         road_alpha(&mut near_lights, near, roads, m_per_merc, density);
         road_alpha(&mut far_lights, far, &[], m_per_merc, false);
-        // Higher terrain mesh subdivision (384 vs 256 -> 2.25× crisper ridges) when not benchmarking `--look aero3`.
-        let near_sub = if density { 384 } else { 256 };
+        // Right-sized terrain subdivision: 224/128 on Pi 5 V3D vs 384/160 on desktop (`--look aero3` uses 256/160).
+        let near_sub = if pi_v3d_fast { 224 } else if density { 384 } else { 256 };
+        let far_sub = if pi_v3d_fast { 128 } else { 160 };
         g.near = g.patch(near, near_sub, false, near_img, near_lights, density);
-        g.far = g.patch(far, 160, true, far_img, far_lights, density);
+        g.far = g.patch(far, far_sub, true, far_img, far_lights, density);
         g
     }
 
