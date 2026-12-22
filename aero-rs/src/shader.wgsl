@@ -54,6 +54,15 @@ fn sky(dir: vec3<f32>) -> vec3<f32> {
         c += mix(vec3(0.5, 0.3, 0.38), vec3(1.0, 0.5, 0.16), toward) * band * tw * (0.25 + 0.75 * toward) * 0.55;
     }
     c += vec3(1.0, 0.95, 0.85) * smoothstep(0.99955, 0.9998, s) * 30.0 * (1.0 - night) * (1.0 - over);
+    // Past aero-3: richer solar corona, aureole, and slightly larger sun disc so when the orbit or a bank
+    // sweeps past the morning/afternoon sun (or when the sun sits just above the top window frame), warm
+    // sunlight and the blazing disc read unmistakably across the glass.
+    if f.look.w > 0.5 {
+        let scol = sun_color(sun);
+        let vis = (1.0 - night) * (1.0 - 0.85 * over);
+        c += scol * (pow(s, 14.0) * 0.16 + pow(s, 48.0) * 0.42 + pow(s, 220.0) * 1.5) * vis;
+        c += vec3(1.0, 0.97, 0.9) * smoothstep(0.9990, 0.99955, s) * 24.0 * vis;
+    }
     // Lightning: the lid lights up, brightest low down where the cloud is thick.
     c += vec3(0.5, 0.55, 0.7) * f.air.w * (0.04 + 0.28 * t) * over;
     return c;
@@ -131,9 +140,13 @@ fn sky_fs(in: SkyOut) -> @location(0) vec4<f32> {
     let dir = normalize(far.xyz / far.w - f.eye.xyz);
     var c = sky(dir);
     // The moon (moon.ts): a sphere facing the eye, lit where it faces the sun, earthshine on the
-    // rest; 3.5x its true size so it reads across a room. The ground, drawn after, hides it when set.
+    // rest; 3.5x its true size (4.3x in aero-rs look) so it reads across a room, plus a soft lunar halo.
     let md = dot(dir, f.moon.xyz);
-    let edge_cos = 0.99987; // cos(0.26 deg * 3.5)
+    let edge_cos = mix(0.99987, 0.99978, f.look.w);
+    if f.moon.w > 0.01 && f.look.w > 0.5 {
+        let halo_vis = f.moon.w * (0.2 + 0.8 * f.sun.w) * (1.0 - 0.85 * f.air.z);
+        c += vec3(0.60, 0.70, 0.95) * (pow(max(md, 0.0), 380.0) * 0.18 + pow(max(md, 0.0), 2200.0) * 0.55) * halo_vis;
+    }
     if f.moon.w > 0.01 && md > edge_cos {
         let fwd = -f.moon.xyz;
         // At the zenith the up axis is parallel to the moon: take another, or normalize has nothing.
@@ -143,10 +156,14 @@ fn sky_fs(in: SkyOut) -> @location(0) vec4<f32> {
         let uv = vec2(dot(dir, rt), dot(dir, upv)) / rad;
         let r2 = min(dot(uv, uv), 1.0);
         let n = normalize(uv.x * rt + uv.y * upv + sqrt(1.0 - r2) * fwd);
-        let lit = smoothstep(-0.04, 0.06, dot(n, f.sun.xyz));
-        let maria = 0.8 + 0.2 * sin(uv.x * 7.0 + 1.3) * sin(uv.y * 6.0 - 0.7);
+        let lit = smoothstep(-0.05, 0.07, dot(n, f.sun.xyz));
+        let maria_base = 0.8 + 0.2 * sin(uv.x * 7.0 + 1.3) * sin(uv.y * 6.0 - 0.7);
+        let maria_detail = 0.74 + 0.26 * vnoise(uv * 3.4 + vec2(4.2, 1.7)) - 0.08 * vnoise(uv * 8.5 + 2.1);
+        let maria = mix(maria_base, maria_detail, f.look.w);
         let limb = 0.75 + 0.25 * sqrt(1.0 - r2);
-        c += vec3(1.0, 0.97, 0.9) * (lit * maria * limb + 0.03) * (1.0 - smoothstep(0.9, 1.0, r2)) * f.moon.w * 1.4 * (1.0 - 0.9 * f.air.z * f.look.w);
+        let earthshine = mix(0.03, 0.045 * (1.0 - lit * 0.7), f.look.w);
+        let gain = mix(1.4, 2.35, f.look.w);
+        c += vec3(1.0, 0.97, 0.91) * (lit * maria * limb + earthshine) * (1.0 - smoothstep(0.88, 1.0, r2)) * f.moon.w * gain * (1.0 - 0.9 * f.air.z * f.look.w);
     }
     let hc = high_cloud(dir) * f.look.w;
     if hc > 0.0 {
@@ -438,6 +455,7 @@ fn tree_fs(in: TreeOut) -> @location(0) vec4<f32> {
 struct StarOut {
     @builtin(position) pos: vec4<f32>,
     @location(0) color: vec3<f32>,
+    @location(1) uv: vec2<f32>,
 };
 
 @vertex
@@ -450,13 +468,28 @@ fn star_vs(@builtin(vertex_index) i: u32, @location(0) ra_dec: vec2<f32>, @locat
     let up = sin(d) * sin(lat) + cos(d) * cos(h) * cos(lat);
     let clip = f.view_proj * vec4(f.eye.xyz + vec3(east, up, north) * 800000.0, 1.0);
     let corner = vec2(f32(i & 1u), f32(i >> 1u)) * 2.0 - 1.0;
-    return StarOut(vec4(clip.xy + corner * 2.0 / f.screen.xy * clip.w, clip.zw), color * f.sky.z); // 2 px, as pointSize 2
+    let lum = max(color.r, max(color.g, color.b));
+    let px = mix(2.0, 2.5 + 3.4 * clamp(lum, 0.0, 1.0), f.look.w);
+    // Gentle atmospheric twinkle (stronger near the horizon, attenuated under heavy overcast).
+    let seed = fract(sin(ra_dec.x * 127.1 + ra_dec.y * 311.7) * 43758.5453);
+    let horizon_fade = mix(1.0, smoothstep(0.005, 0.10, up) * (1.0 - 0.85 * f.air.z), f.look.w);
+    let tw_amp = (0.10 + 0.22 * (1.0 - clamp(up, 0.0, 1.0))) * f.look.w;
+    let twinkle = 1.0 - tw_amp * 0.5 + tw_amp * sin(f.screen.z * (1.4 + 2.6 * seed) + seed * 6.2832);
+    return StarOut(vec4(clip.xy + corner * px / f.screen.xy * clip.w, clip.zw), color * f.sky.z * horizon_fade * twinkle, corner);
 }
 
 @fragment
 fn star_fs(in: StarOut) -> @location(0) vec4<f32> {
-    // Babylon adds display values; linearised, so over the dark sky they land as aero-3's.
-    return vec4(pow(in.color, vec3(2.2)), 1.0);
+    if f.look.w < 0.5 {
+        // Babylon adds display values; linearised, so over the dark sky they land as aero-3's.
+        return vec4(pow(in.color, vec3(2.2)), 1.0);
+    }
+    // Crisp bright starlight core + soft airy halo so constellations and the 9,000 Milky Way
+    // stardust grains sparkle clearly across a dark cabin sky without looking oversized.
+    let r = length(in.uv);
+    if r > 1.0 { discard; }
+    let shape = exp(-r * r * 4.2) * 1.15 + 0.32 * (1.0 - r);
+    return vec4(pow(max(in.color, vec3(0.0)), vec3(1.08)) * 5.2 * shape, 1.0);
 }
 
 // ---- City haze: haze.ts, an emissive texture at its level, added (ALPHA_ONEONE) ----

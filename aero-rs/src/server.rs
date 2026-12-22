@@ -315,7 +315,9 @@ const PRESETS = [
   { name: "Monsoon Storm", sub: "Mumbai · Lightning & Rain", p: { place:"mumbai", weather:"storm", clock:15.5, alt:2200, mode:null } },
   { name: "Alpine Dawn", sub: "Himalayas · 06:25 · 5.2 km", p: { place:"himalayas", weather:"clear", clock:6.4, alt:5200, mode:null } },
   { name: "Neon Midnight", sub: "Las Vegas · 23:00 · 1.7 km", p: { place:"las_vegas", weather:"clear", clock:23.0, alt:1700, mode:null } },
-  { name: "Lakefront Clouds", sub: "Chicago · Towering · 1.9 km", p: { place:"chicago_midway", weather:"towering", clock:16.5, alt:1900, mode:null } }
+  { name: "Lakefront Clouds", sub: "Chicago · Towering · 1.9 km", p: { place:"chicago_midway", weather:"towering", clock:16.5, alt:1900, mode:null } },
+  { name: "Starry Moonrise", sub: "Himalayas · Stars & Moon", p: { place:"himalayas", weather:"clear", clock:22.5, alt:5400, mode:null } },
+  { name: "Coastal Sunrise", sub: "Mumbai · Low Sun & Wing", p: { place:"mumbai", weather:"fair", clock:6.45, alt:1700, mode:null } }
 ];
 const PLACES = [[null,"Auto Rotate"],["hyderabad","Hyderabad"],["dubai","Dubai"],["mumbai","Mumbai"],["chicago_midway","Chicago"],["las_vegas","Las Vegas"],["dallas","Dallas"],["phoenix","Phoenix"],["denver","Denver"],["himalayas","Himalayas"]];
 const WEATHERS = [[null,"Live Weather"],["clear","Clear"],["fair","Fair"],["scattered","Scattered"],["towering","Towering"],["cirrus","Cirrus"],["hazy","Hazy"],["overcast","Overcast"],["storm","Storm ⚡"]];

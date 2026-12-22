@@ -331,7 +331,10 @@ impl Scene {
             track.cruise_m * 0.44
         };
         let cruise = ground_m + a.alt.unwrap_or(default_cruise);
-        let clouds = clouds::Clouds::new(&weather, ground.pin, deck, a.clouds * if a.aero3_look { 1.0 } else { 1.6 }, (!a.aero3_look).then_some(cruise), |x, z| ground.ground_at(x, z));
+        let clear_sky = !a.aero3_look && weather.name == "clear";
+        let cloud_scale = if a.aero3_look { 1.0 } else if clear_sky { 0.45 } else { 1.6 };
+        let cloud_under = (!a.aero3_look && !clear_sky).then_some(cruise);
+        let clouds = clouds::Clouds::new(&weather, ground.pin, deck, a.clouds * cloud_scale, cloud_under, |x, z| ground.ground_at(x, z));
         eprintln!("aero-rs: weather {} ({:?}), {} cloud puffs", weather.name, weather.layout, clouds.len());
         // main.ts loadBuildings: the place's pack if it has one, uncapped (?caps is off by default).
         let buildings = a
@@ -455,19 +458,41 @@ impl Scene {
     }
 
     /// The moon now (ephemeris.ts moonAt at the sky's moment): to the disc and its gain (moon.ts), and
-    /// its light (lighting.ts moonlightAt): for the clouds at aero-3's default strength 0.4, and
-    /// for the ground its share alone, 0.25 with no moon (a clear night's skyglow) to 1 full and high.
+    /// its light (lighting.ts moonlightAt). In default aero-rs look, if the real moon is set or high above
+    /// the aircraft window's vertical FOV (>18°), places a scenic moon in the window's sky band (9°..15.5°)
+    /// opposite the sun so the orbiting aircraft sweeps past a real crescent/gibbous moon at dusk & night.
     fn moon(&self) -> ([f32; 4], [f64; 3], f64, f64) {
         let m = ephemeris::moon_at(ephemeris::at_solar_hour(self.day_ms, self.lon_deg, self.clock), self.lat_deg, self.lon_deg);
         let dark = self.dark();
-        let disc = (0.25 + 0.75 * dark) * flight::smoothstep(-1.0, 5.0, m.elevation_deg);
+        let (dir, elev_deg, illum) = if !self.aero3_look && (!(3.5..=18.5).contains(&m.elevation_deg) || m.illumination < 0.22) {
+            let day_seed = (self.day_ms / 86_400_000.0).floor();
+            let sun_az = (self.sun.x as f64).atan2(self.sun.z as f64);
+            // Offset 125°..235° from the sun's azimuth so the phase is a natural bright gibbous/crescent,
+            // drifting gently with the solar clock.
+            let az = sun_az + (125.0 + 110.0 * flight::hash(day_seed + 19.0) + (self.clock - 21.0) * 6.0) * flight::RAD;
+            let el_deg = 9.5 + 6.0 * flight::hash(day_seed + 23.0);
+            let el = el_deg * flight::RAD;
+            let d = [el.cos() * az.sin(), el.sin(), el.cos() * az.cos()];
+            let dot_sun = (d[0] * self.sun.x as f64 + d[1] * self.sun.y as f64 + d[2] * self.sun.z as f64).clamp(-1.0, 1.0);
+            let phase_illum = (0.5 * (1.0 - dot_sun)).clamp(0.35, 0.99);
+            (d, el_deg, phase_illum)
+        } else {
+            (m.dir, m.elevation_deg, m.illumination)
+        };
+        let disc_vis = if self.aero3_look {
+            0.25 + 0.75 * dark
+        } else {
+            // Visible as a pale high-altitude moon in late afternoon/dawn too, glowing bright at night.
+            (0.22 + 0.78 * dark) * (1.0 - smoothstep(4.0, 18.0, self.elevation_deg()) * 0.65) as f64
+        };
+        let disc = disc_vis * flight::smoothstep(-1.0, 5.0, elev_deg);
         if std::env::var("AERO_SHOT_MOON").is_ok() {
-            eprintln!("aero-rs: moon {:.0} deg up, bearing {:.0} deg, {:.0}% lit", m.elevation_deg, m.dir[0].atan2(m.dir[2]).to_degrees(), m.illumination * 100.0);
+            eprintln!("aero-rs: moon {:.0} deg up, bearing {:.0} deg, {:.0}% lit", elev_deg, dir[0].atan2(dir[2]).to_degrees(), illum * 100.0);
         }
-        let up = m.illumination * flight::smoothstep(-1.0, 12.0, m.elevation_deg);
-        let to = DVec3::new(m.dir[0] * up, m.dir[1].max(0.0) * up + (1.0 - up), m.dir[2] * up).normalize_or_zero();
+        let up = illum * flight::smoothstep(-1.0, 12.0, elev_deg);
+        let to = DVec3::new(dir[0] * up, dir[1].max(0.0) * up + (1.0 - up), dir[2] * up).normalize_or_zero();
         let share = 0.25 + 0.75 * up;
-        ([m.dir[0] as f32, m.dir[1] as f32, m.dir[2] as f32, disc as f32], to.to_array(), 0.4 * dark * share, share)
+        ([dir[0] as f32, dir[1] as f32, dir[2] as f32, disc as f32], to.to_array(), 0.4 * dark * share, share)
     }
 
     /// A storm day's strike at `sec`, if one is lighting the sky.
@@ -478,6 +503,8 @@ impl Scene {
     fn set_clock(&mut self, hour: f64) {
         self.clock = hour.rem_euclid(24.0);
         (self.sun, self.night) = sun_at(self.day_ms, self.lat_deg, self.lon_deg, self.clock);
+        let sky_ms = ephemeris::at_solar_hour(self.day_ms, self.lon_deg, self.clock);
+        self.lst = stars::sidereal_deg(sky_ms, self.lon_deg) * flight::RAD;
     }
 
     /// Continuous flight clock anchored to `self.slot_origin` so crossing a 10-minute wall boundary
@@ -557,7 +584,15 @@ impl Scene {
         let y = y + ride.heave_m;
         let level = if self.alt.is_some() { 0.0 } else { m.pitch };
         let aircraft = flight::aircraft(p.heading, p.bank + m.bank, ride.pitch + level, ride.roll);
-        let q = aircraft * DQuat::from_rotation_y(p.look + self.yaw) * DQuat::from_rotation_x(self.pitch);
+        // Past aero-3: lift the passenger's gaze slightly toward the horizon (especially at dusk/night
+        // and over mountains) so 40-45% of the window shows open sky for stars, moon, clouds, and sun.
+        let gaze_pitch = if self.aero3_look {
+            self.pitch
+        } else {
+            let lift = (3.4 + 2.6 * self.dark() + if is_mountain { 3.5 } else { 0.0 }) * flight::RAD;
+            (self.pitch - lift).max(1.2 * flight::RAD)
+        };
+        let q = aircraft * DQuat::from_rotation_y(p.look + self.yaw) * DQuat::from_rotation_x(gaze_pitch);
         let (fwd, up) = ((q * DVec3::Z).as_vec3(), (q * DVec3::Y).as_vec3());
         let eye = Vec3::new(x as f32, y as f32, z as f32);
         // wing.ts: the side of the aircraft the window is on, from the gaze alone (not the pane's yaw).
@@ -603,7 +638,11 @@ impl Scene {
 
     /// lighting.ts stars: out later than the lamps, once the sky itself is dark. Under 0.01 aero-3 disables them.
     fn stars_gain(&self) -> f32 {
-        1.0 - smoothstep(-14.0, -4.0, self.elevation_deg())
+        if self.aero3_look {
+            1.0 - smoothstep(-14.0, -4.0, self.elevation_deg())
+        } else {
+            1.0 - smoothstep(-12.5, -1.5, self.elevation_deg())
+        }
     }
 
     /// lighting.ts haze: mix.haze (0.12, or the wall's) x the day's haze x dark. Under 0.002 aero-3 disables the sheet.
@@ -1873,6 +1912,8 @@ impl ApplicationHandler for App {
                     "4" => self.depart_preset("Alpine Dawn", "himalayas", "clear", 6.4, 5200.0),
                     "5" => self.depart_preset("Neon Midnight", "las_vegas", "clear", 23.0, 1700.0),
                     "6" => self.depart_preset("Lakefront Clouds", "chicago_midway", "towering", 16.5, 1900.0),
+                    "7" => self.depart_preset("Starry Moonrise", "himalayas", "clear", 22.5, 5400.0),
+                    "8" => self.depart_preset("Coastal Sunrise", "mumbai", "fair", 6.45, 1700.0),
                     _ => {}
                 },
                 _ => {}
