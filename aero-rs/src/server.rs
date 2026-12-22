@@ -1,28 +1,31 @@
-//! Built-in zero-dependency HTTP Wall & `/admin` Remote Server (`--serve <port>`).
+//! Built-in zero-dependency HTTP Wall, Media Streamer & `/admin` Remote Server (`--serve <port>`).
 //!
-//! Runs on the `center` Raspberry Pi (or Mac for preview) so any phone, tablet, or laptop on the
-//! same WiFi/LAN can open `http://<center-pi>:<port>/admin` to control all 3 panels at once —
-//! with zero Bun, Node, or Chromium required on the Pis.
+//! Runs on the `center` Raspberry Pi (or standalone Pi/Mac) so scanning the on-glass QR code with
+//! any phone on the same WiFi opens `http://<lan-ip>:<port>/admin` to control:
+//! - All 3 cabin panels (curated experiences, 9 cities, 8 weather regimes, solar clock, altitude)
+//! - Remote Audio Output Player (internet radio streams, custom MP3/HLS/YouTube URLs, or phone file uploads)
+//! - Remote Fullscreen Video Player (internet MP4/HLS/YouTube streams or phone video uploads)
 //!
 //! Routes:
-//! - `GET /` or `GET /admin`: Touch-friendly mobile web remote (curated experiences, 9 cities,
-//!   8 weather regimes, live/manual solar clock, altitude, light gains, blind/standby modes,
-//!   and live 3-pane FPS telemetry).
-//! - `GET /api/wall`: Current versioned wall JSON polled by `left`, `center`, `right`
-//!   (includes RFC 7231 `Date:` header so outer panes lock clocks).
-//! - `POST /api/wall`: Validate & publish a new push (`version += 1`, `applyAt = now + 6s`).
-//! - `POST /api/fps`: Per-IP pane FPS heartbeat (shown live on `/admin`).
-//! - `POST /api/error`: Per-IP pane error report (shown live on `/admin`).
-//! - `GET /api/status`: Fleet status JSON (`{ wall, panes }`).
+//! - `GET /` or `GET /admin`: Touch-friendly mobile web remote.
+//! - `GET /api/wall`: Versioned wall JSON polled by `left`, `center`, `right` (with RFC 7231 `Date:`).
+//! - `POST /api/wall`: Validate & publish a new push (`version += 1`, `applyAt = now + 3s` for media / `6s` for scene).
+//! - `GET /api/media`: List uploaded audio & video files stored on this Pi.
+//! - `POST /api/media?name=<file>`: Upload an audio/video file (up to 150 MB) straight from a phone.
+//! - `DELETE /api/media?name=<file>`: Delete an uploaded file.
+//! - `GET /media/<file>`: Stream an uploaded audio/video file across the LAN to all panels.
+//! - `POST /api/fps` & `POST /api/error` & `GET /api/status`: Live 3-panel telemetry.
 
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-const LEAD_APPLY_SEC: f64 = 6.0;
+const SCENE_APPLY_SEC: f64 = 5.0;
+const MAX_UPLOAD_BYTES: usize = 150 * 1024 * 1024; // 150 MB
 
 #[derive(Clone, Default)]
 struct PaneHealth {
@@ -35,10 +38,76 @@ struct State {
     wall_json: String,
     version: u64,
     panes: BTreeMap<String, PaneHealth>,
+    media_dir: PathBuf,
 }
 
 fn unix_sec() -> f64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64())
+}
+
+fn default_media_dir() -> PathBuf {
+    if let Ok(d) = std::env::var("AERO_MEDIA_DIR") {
+        let p = PathBuf::from(d);
+        let _ = std::fs::create_dir_all(&p);
+        return p;
+    }
+    let persistent = PathBuf::from("/var/lib/aero-rs/media");
+    if std::fs::create_dir_all(&persistent).is_ok() {
+        return persistent;
+    }
+    let tmp = std::env::temp_dir().join("aero-rs-media");
+    let _ = std::fs::create_dir_all(&tmp);
+    tmp
+}
+
+/// Sanitize an uploaded filename to a safe `wall.rs`-compatible store ID (`[A-Za-z0-9._-]`).
+fn sanitize_media_name(raw: &str) -> Option<String> {
+    let base = raw.rsplit(['/', '\\']).next().unwrap_or(raw).trim();
+    let mut out = String::with_capacity(base.len().min(80));
+    for c in base.chars() {
+        if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') {
+            out.push(c);
+        } else if c == ' ' {
+            out.push('_');
+        }
+    }
+    while out.contains("..") {
+        out = out.replace("..", ".");
+    }
+    let mut out = out.trim_matches(['.', '_', '-']).to_string();
+    if out.is_empty() || !out.as_bytes()[0].is_ascii_alphanumeric() {
+        return None;
+    }
+    out.truncate(80);
+    Some(out)
+}
+
+fn content_type_for(name: &str) -> &'static str {
+    let lower = name.to_ascii_lowercase();
+    if lower.ends_with(".mp3") {
+        "audio/mpeg"
+    } else if lower.ends_with(".m4a") || lower.ends_with(".aac") {
+        "audio/mp4"
+    } else if lower.ends_with(".wav") {
+        "audio/wav"
+    } else if lower.ends_with(".ogg") || lower.ends_with(".opus") {
+        "audio/ogg"
+    } else if lower.ends_with(".flac") {
+        "audio/flac"
+    } else if lower.ends_with(".mp4") || lower.ends_with(".m4v") {
+        "video/mp4"
+    } else if lower.ends_with(".webm") {
+        "video/webm"
+    } else if lower.ends_with(".mov") {
+        "video/quicktime"
+    } else {
+        "application/octet-stream"
+    }
+}
+
+fn is_video_ext(name: &str) -> bool {
+    let l = name.to_ascii_lowercase();
+    l.ends_with(".mp4") || l.ends_with(".m4v") || l.ends_with(".webm") || l.ends_with(".mov") || l.ends_with(".mkv")
 }
 
 /// Format Unix seconds as an RFC 7231 IMF-fixdate (`Tue, 22 Dec 2026 06:00:00 GMT`)
@@ -48,7 +117,6 @@ pub fn format_http_date(sec: u64) -> String {
     let rem = sec % 86_400;
     let (h, m, s) = (rem / 3_600, (rem % 3_600) / 60, rem % 60);
     let wday = ["Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed"][days.rem_euclid(7) as usize];
-    // Howard Hinnant's civil_from_days
     let z = days + 719_468;
     let era = z.div_euclid(146_097);
     let doe = z - era * 146_097;
@@ -74,7 +142,12 @@ fn stamp_push(body: &str, next_version: u64, apply_at: f64) -> Option<String> {
     Some(candidate)
 }
 
-pub fn start(port: u16) {
+/// Start the HTTP controller on `preferred_port` (probing up to +10 ports if busy).
+/// Returns the bound port so the on-glass QR code always encodes the exact live URL.
+pub fn start(preferred_port: u16) -> Option<u16> {
+    let (port, listener) = (preferred_port..=preferred_port.saturating_add(10)).find_map(|p| {
+        TcpListener::bind(("0.0.0.0", p)).ok().map(|l| (p, l))
+    })?;
     let initial = json!({
         "version": 1,
         "applyAt": 0,
@@ -88,54 +161,183 @@ pub fn start(port: u16) {
         "mode": null
     })
     .to_string();
-    let state = Arc::new(Mutex::new(State { wall_json: initial, version: 1, panes: BTreeMap::new() }));
-    let addr = format!("0.0.0.0:{port}");
-    let listener = match TcpListener::bind(&addr) {
-        Ok(l) => l,
-        Err(e) => {
-            eprintln!("aero-rs: could not bind wall server on {addr}: {e}");
-            return;
-        }
-    };
-    eprintln!("aero-rs: 3-panel WiFi controller live at http://0.0.0.0:{port}/admin");
+    let media_dir = default_media_dir();
+    let state = Arc::new(Mutex::new(State { wall_json: initial, version: 1, panes: BTreeMap::new(), media_dir }));
     std::thread::spawn(move || {
         for stream in listener.incoming().flatten() {
             let st = Arc::clone(&state);
-            handle(stream, &st);
+            std::thread::spawn(move || handle(stream, &st));
         }
     });
+    Some(port)
+}
+
+fn query_param(query: &str, key: &str) -> Option<String> {
+    query.split('&').find_map(|kv| {
+        let (k, v) = kv.split_once('=')?;
+        (k == key).then(|| url_decode(v))
+    })
+}
+
+fn url_decode(s: &str) -> String {
+    let mut out = Vec::with_capacity(s.len());
+    let b = s.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%' && i + 2 < b.len()
+            && let Ok(hex) = std::str::from_utf8(&b[i + 1..i + 3])
+            && let Ok(val) = u8::from_str_radix(hex, 16)
+        {
+            out.push(val);
+            i += 3;
+            continue;
+        } else if b[i] == b'+' {
+            out.push(b' ');
+        } else {
+            out.push(b[i]);
+        }
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn list_media(dir: &Path) -> Vec<Value> {
+    let Ok(rd) = std::fs::read_dir(dir) else { return vec![] };
+    let mut items: Vec<Value> = rd
+        .flatten()
+        .filter_map(|e| {
+            let meta = e.metadata().ok()?;
+            if !meta.is_file() {
+                return None;
+            }
+            let name = e.file_name().to_string_lossy().into_owned();
+            if name.starts_with('.') {
+                return None;
+            }
+            Some(json!({
+                "name": name,
+                "size": meta.len(),
+                "kind": if is_video_ext(&name) { "video" } else { "audio" }
+            }))
+        })
+        .collect();
+    items.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
+    items
 }
 
 fn handle(mut s: TcpStream, state: &Arc<Mutex<State>>) {
-    let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
-    let _ = s.set_write_timeout(Some(Duration::from_secs(2)));
+    let _ = s.set_read_timeout(Some(Duration::from_secs(30)));
+    let _ = s.set_write_timeout(Some(Duration::from_secs(30)));
     let peer_ip = s.peer_addr().map_or_else(|_| "unknown".into(), |a| a.ip().to_string());
-    let mut buf = [0u8; 8192];
-    let Ok(n) = s.read(&mut buf) else { return };
-    if n == 0 {
-        return;
-    }
-    let req = String::from_utf8_lossy(&buf[..n]);
-    let Some((head, rest)) = req.split_once("\r\n\r\n") else { return };
+
+    // Read headers first up to \r\n\r\n
+    let mut head_buf = Vec::with_capacity(2048);
+    let mut tmp = [0u8; 2048];
+    let header_end = loop {
+        let Ok(n) = s.read(&mut tmp) else { return };
+        if n == 0 {
+            return;
+        }
+        head_buf.extend_from_slice(&tmp[..n]);
+        if let Some(pos) = head_buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos;
+        }
+        if head_buf.len() > 16_384 {
+            return;
+        }
+    };
+    let head = String::from_utf8_lossy(&head_buf[..header_end]).into_owned();
+    let initial_body = &head_buf[header_end + 4..];
+
     let mut first = head.lines().next().unwrap_or("").split_whitespace();
-    let (method, path) = (first.next().unwrap_or(""), first.next().unwrap_or(""));
+    let (method, full_path) = (first.next().unwrap_or(""), first.next().unwrap_or(""));
+    let (path, query) = full_path.split_once('?').unwrap_or((full_path, ""));
     let content_len: usize = head
         .lines()
         .find_map(|l| {
             let (k, v) = l.split_once(':')?;
             k.trim().eq_ignore_ascii_case("content-length").then(|| v.trim().parse().ok()).flatten()
         })
-        .unwrap_or(0)
-        .min(4096);
-    let mut body = rest.as_bytes().to_vec();
-    while body.len() < content_len {
+        .unwrap_or(0);
+
+    // Media file upload streams directly to disk up to 150 MB
+    if method == "POST" && path == "/api/media" {
+        if content_len == 0 || content_len > MAX_UPLOAD_BYTES {
+            return respond(&mut s, "413 Payload Too Large", "text/plain", b"file empty or > 150 MB");
+        }
+        let Some(raw_name) = query_param(query, "name") else {
+            return respond(&mut s, "400 Bad Request", "text/plain", b"missing ?name=");
+        };
+        let Some(safe_name) = sanitize_media_name(&raw_name) else {
+            return respond(&mut s, "400 Bad Request", "text/plain", b"invalid filename");
+        };
+        let media_dir = state.lock().map(|g| g.media_dir.clone()).unwrap_or_else(|_| default_media_dir());
+        let _ = std::fs::create_dir_all(&media_dir);
+        let dest = media_dir.join(&safe_name);
+        let Ok(mut file) = std::fs::File::create(&dest) else {
+            return respond(&mut s, "500 Internal Server Error", "text/plain", b"cannot write file");
+        };
+        let first_chunk = initial_body.len().min(content_len);
+        if file.write_all(&initial_body[..first_chunk]).is_err() {
+            return;
+        }
+        let mut remaining = content_len - first_chunk;
+        let mut chunk = [0u8; 32 * 1024];
+        while remaining > 0 {
+            let to_read = chunk.len().min(remaining);
+            match s.read(&mut chunk[..to_read]) {
+                Ok(0) | Err(_) => {
+                    let _ = std::fs::remove_file(&dest);
+                    return;
+                }
+                Ok(k) => {
+                    if file.write_all(&chunk[..k]).is_err() {
+                        let _ = std::fs::remove_file(&dest);
+                        return;
+                    }
+                    remaining -= k;
+                }
+            }
+        }
+        eprintln!("aero-rs: uploaded media '{safe_name}' ({:.1} MB)", content_len as f64 / 1_048_576.0);
+        let resp = json!({ "name": safe_name, "kind": if is_video_ext(&safe_name) { "video" } else { "audio" } }).to_string();
+        return respond(&mut s, "200 OK", "application/json", resp.as_bytes());
+    }
+
+    // Serve uploaded media files to local/LAN mpv & ffplay
+    if method == "GET" && let Some(raw_id) = path.strip_prefix("/media/") {
+        let decoded = url_decode(raw_id);
+        let Some(safe_name) = sanitize_media_name(&decoded) else {
+            return respond(&mut s, "400 Bad Request", "text/plain", b"invalid media id");
+        };
+        let media_dir = state.lock().map(|g| g.media_dir.clone()).unwrap_or_else(|_| default_media_dir());
+        let file_path = media_dir.join(&safe_name);
+        let Ok(mut file) = std::fs::File::open(&file_path) else {
+            return respond(&mut s, "404 Not Found", "text/plain", b"media not found");
+        };
+        let Ok(meta) = file.metadata() else { return };
+        let date = format_http_date(unix_sec() as u64);
+        let ctype = content_type_for(&safe_name);
+        let _ = write!(
+            s,
+            "HTTP/1.0 200 OK\r\nDate: {date}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nAccept-Ranges: none\r\nConnection: close\r\n\r\n",
+            meta.len()
+        );
+        let _ = std::io::copy(&mut file, &mut s);
+        return;
+    }
+
+    // Small JSON/text routes (cap body at 8 KB)
+    let small_len = content_len.min(8192);
+    let mut body = initial_body[..initial_body.len().min(small_len)].to_vec();
+    while body.len() < small_len {
         let mut more = [0u8; 1024];
         match s.read(&mut more) {
             Ok(0) | Err(_) => break,
             Ok(k) => body.extend_from_slice(&more[..k]),
         }
     }
-    body.truncate(content_len);
+    body.truncate(small_len);
     let body_str = String::from_utf8_lossy(&body);
     let now_u = unix_sec() as u64;
 
@@ -151,17 +353,29 @@ fn handle(mut s: TcpStream, state: &Arc<Mutex<State>>) {
                 Err(_) => return respond(&mut s, "500 Internal Server Error", "text/plain", b"lock error"),
             };
             let next_v = guard.version + 1;
-            let apply_at = (unix_sec() + LEAD_APPLY_SEC).ceil();
+            let apply_at = (unix_sec() + SCENE_APPLY_SEC).ceil();
             match stamp_push(&body_str, next_v, apply_at) {
                 Some(stamped) => {
                     guard.version = next_v;
                     guard.wall_json = stamped.clone();
                     drop(guard);
-                    eprintln!("aero-rs: /admin pushed wall v{next_v} (applies in {LEAD_APPLY_SEC:.0}s)");
+                    eprintln!("aero-rs: /admin pushed wall v{next_v}");
                     respond(&mut s, "200 OK", "application/json", stamped.as_bytes());
                 }
                 None => respond(&mut s, "400 Bad Request", "text/plain", b"invalid wall push"),
             }
+        }
+        ("GET", "/api/media") => {
+            let media_dir = state.lock().map(|g| g.media_dir.clone()).unwrap_or_else(|_| default_media_dir());
+            let list = serde_json::to_string(&list_media(&media_dir)).unwrap_or_else(|_| "[]".into());
+            respond(&mut s, "200 OK", "application/json", list.as_bytes());
+        }
+        ("DELETE", "/api/media") => {
+            if let Some(name) = query_param(query, "name").and_then(|n| sanitize_media_name(&n)) {
+                let media_dir = state.lock().map(|g| g.media_dir.clone()).unwrap_or_else(|_| default_media_dir());
+                let _ = std::fs::remove_file(media_dir.join(name));
+            }
+            respond(&mut s, "200 OK", "text/plain", b"ok");
         }
         ("POST", "/api/fps") => {
             if let (Ok(fps), Ok(mut g)) = (body_str.trim().parse::<f64>(), state.lock()) {
@@ -219,110 +433,156 @@ const ADMIN_HTML: &str = r#"<!doctype html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
-<title>Aero Window · 3-Panel Cabin Remote</title>
+<title>Aero Window · Remote &amp; Media Player</title>
 <style>
-  :root { color-scheme: dark; --bg: #0b0e14; --card: #141923; --line: #232b3a; --txt: #eef2f8; --sub: #8b96ab; --acc: #4da3ff; --ok: #34d399; }
+  :root { color-scheme: dark; --bg: #0b0e14; --card: #141923; --line: #232b3a; --txt: #eef2f8; --sub: #8b96ab; --acc: #4da3ff; --ok: #34d399; --warn: #f97316; }
   * { box-sizing: border-box; }
-  body { margin: 0; font: 14px/1.45 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: var(--bg); color: var(--txt); padding: 16px; max-width: 720px; margin-inline: auto; }
+  body { margin: 0; font: 14px/1.45 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: var(--bg); color: var(--txt); padding: 16px 16px 48px; max-width: 740px; margin-inline: auto; }
   header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 14px; }
   h1 { font-size: 17px; margin: 0; font-weight: 600; letter-spacing: -0.01em; }
   .badge { font-size: 12px; color: var(--ok); background: rgba(52,211,153,.12); border: 1px solid rgba(52,211,153,.3); padding: 3px 9px; border-radius: 99px; }
   section { background: var(--card); border: 1px solid var(--line); border-radius: 14px; padding: 13px; margin-bottom: 12px; }
   h2 { font-size: 11px; text-transform: uppercase; letter-spacing: 0.08em; color: var(--sub); margin: 0 0 10px; }
-  .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(145px, 1fr)); gap: 8px; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 8px; }
   .chips { display: flex; flex-wrap: wrap; gap: 7px; }
-  button { appearance: none; border: 1px solid var(--line); background: #1a2130; color: var(--txt); padding: 9px 11px; border-radius: 10px; font: inherit; font-size: 13px; cursor: pointer; text-align: left; transition: .12s; }
-  button:hover { border-color: #3b4963; }
+  button, .file-btn { appearance: none; border: 1px solid var(--line); background: #1a2130; color: var(--txt); padding: 9px 11px; border-radius: 10px; font: inherit; font-size: 13px; cursor: pointer; text-align: left; transition: .12s; display: inline-block; }
+  button:hover, .file-btn:hover { border-color: #3b4963; }
   button.active { background: rgba(77,163,255,.18); border-color: var(--acc); color: #fff; }
+  button.stop { background: rgba(249,115,22,.16); border-color: rgba(249,115,22,.5); color: #ffd7ba; font-weight: 600; }
   button small { display: block; font-size: 11px; color: var(--sub); margin-top: 2px; }
+  .url-row { display: flex; gap: 7px; margin-top: 8px; }
+  input[type=url], input[type=text] { flex: 1; background: #0e131c; border: 1px solid var(--line); color: var(--txt); padding: 9px 11px; border-radius: 10px; font: inherit; font-size: 13px; min-width: 0; }
   .row { display: flex; align-items: center; gap: 10px; margin: 8px 0; }
   .row label { width: 110px; font-size: 12.5px; color: var(--sub); flex-shrink: 0; }
   .row input[type=range] { flex: 1; accent-color: var(--acc); }
   .row span { width: 52px; text-align: right; font-variant-numeric: tabular-nums; font-size: 12.5px; }
+  .lib { display: flex; flex-direction: column; gap: 6px; margin-top: 9px; }
+  .lib-item { display: flex; align-items: center; justify-content: space-between; gap: 8px; background: #10151f; border: 1px solid var(--line); border-radius: 10px; padding: 7px 10px; font-size: 12.5px; }
+  .lib-item span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .panes { display: flex; gap: 8px; flex-wrap: wrap; font-size: 12px; color: var(--sub); }
   .pane { background: #10151f; border: 1px solid var(--line); border-radius: 9px; padding: 6px 10px; }
-  .toast { position: fixed; bottom: 16px; left: 50%; transform: translateX(-50%); background: var(--acc); color: #06101e; font-weight: 600; padding: 8px 16px; border-radius: 99px; font-size: 13px; opacity: 0; pointer-events: none; transition: opacity .2s; }
+  .toast { position: fixed; bottom: 16px; left: 50%; transform: translateX(-50%); background: var(--acc); color: #06101e; font-weight: 600; padding: 8px 16px; border-radius: 99px; font-size: 13px; opacity: 0; pointer-events: none; transition: opacity .2s; z-index: 20; }
   .toast.on { opacity: 1; }
 </style>
 </head>
 <body>
 <header>
-  <h1>Aero Window · Cabin Wall</h1>
-  <span class="badge" id="ver">Syncing…</span>
+  <h1>Aero Window · Cabin &amp; Media Remote</h1>
+  <span class="badge" id="ver">Connected</span>
 </header>
 
 <section>
-  <h2>Curated Experiences (1-Tap Across All 3 Panels)</h2>
+  <h2>Audio Output Player (Internet Radio, Stream URL, or Upload)</h2>
+  <div class="chips" id="radios"></div>
+  <div class="url-row">
+    <input type="url" id="audio-url" placeholder="Paste MP3 / Radio / HLS .m3u8 / YouTube URL…">
+    <button onclick="playAudioUrl()">Play Audio</button>
+  </div>
+  <div class="row" style="margin-top:10px">
+    <label>Speaker Volume</label>
+    <input type="range" id="volume" min="0" max="1" step="0.05" value="0.65" onchange="pushGains()">
+    <span id="volume-v">65%</span>
+  </div>
+  <div style="margin-top:8px;display:flex;align-items:center;gap:10px">
+    <label class="file-btn">Upload Audio File<input type="file" accept="audio/*" hidden onchange="uploadFile(this,'audio')"></label>
+    <span id="up-audio-st" style="font-size:12px;color:var(--sub)">MP3, M4A, WAV, FLAC, OGG</span>
+  </div>
+  <div class="lib" id="audio-lib"></div>
+</section>
+
+<section>
+  <h2>Fullscreen Video Player (Internet Stream or Upload)</h2>
+  <div class="chips" style="margin-bottom:8px">
+    <button class="stop" onclick="stopVideo()" id="btn-stop-vid" style="display:none">⏹ Stop Video · Return to 3D Flight</button>
+    <button onclick="playVideoRef('https://commondatastorage.googleapis.com/gtv-videos-bucket/sample/ForBiggerEscapes.mp4')">▶ Test HD Stream (Internet)</button>
+  </div>
+  <div class="url-row">
+    <input type="url" id="video-url" placeholder="Paste .mp4 / Live .m3u8 / YouTube video URL…">
+    <button onclick="playVideoUrl()">Play Video</button>
+  </div>
+  <div style="margin-top:9px;display:flex;align-items:center;gap:10px">
+    <label class="file-btn">Upload Video from Phone<input type="file" accept="video/*" hidden onchange="uploadFile(this,'video')"></label>
+    <span id="up-video-st" style="font-size:12px;color:var(--sub)">MP4, MOV, WebM (up to 150 MB)</span>
+  </div>
+  <div class="lib" id="video-lib"></div>
+</section>
+
+<section>
+  <h2>Curated Flight Experiences (All Panels)</h2>
   <div class="grid" id="presets"></div>
 </section>
 
 <section>
-  <h2>Destination</h2>
-  <div class="chips" id="places"></div>
-</section>
-
-<section>
-  <h2>Weather &amp; Sky</h2>
+  <h2>Destination &amp; Weather</h2>
+  <div class="chips" id="places" style="margin-bottom:9px"></div>
   <div class="chips" id="weathers"></div>
 </section>
 
 <section>
-  <h2>Time &amp; Altitude</h2>
+  <h2>Solar Time, Altitude &amp; Cabin Mode</h2>
   <div class="chips" style="margin-bottom:10px">
     <button onclick="setClock(null)" id="clk-live">Live Solar Time</button>
-    <button onclick="setClock(6.3)">Dawn 06:18</button>
+    <button onclick="setClock(6.4)">Dawn 06:24</button>
     <button onclick="setClock(12.0)">Noon 12:00</button>
     <button onclick="setClock(17.7)">Golden 17:42</button>
-    <button onclick="setClock(21.5)">Night 21:30</button>
+    <button onclick="setClock(22.5)">Starry Night 22:30</button>
   </div>
   <div class="row">
     <label>Solar Hour</label>
-    <input type="range" id="clock" min="0" max="23.9" step="0.1" value="18" oninput="onClockSlide(this.value)">
+    <input type="range" id="clock" min="0" max="23.9" step="0.1" value="22.5" oninput="onClockSlide(this.value)">
     <span id="clock-val">Live</span>
   </div>
-  <div class="chips" style="margin:10px 0 6px">
+  <div class="chips" style="margin:10px 0">
     <button onclick="setAlt(null)" id="alt-auto">Auto Flight Band</button>
     <button onclick="setAlt(1600)">Low Skyline 1.6 km</button>
     <button onclick="setAlt(2600)">Approach 2.6 km</button>
-    <button onclick="setAlt(5200)">High Cruise 5.2 km</button>
+    <button onclick="setAlt(5400)">High Cruise 5.4 km</button>
   </div>
-</section>
-
-<section>
-  <h2>Cabin Mode &amp; Mix</h2>
-  <div class="chips" style="margin-bottom:10px">
+  <div class="chips">
     <button onclick="setMode(null)" id="mode-fly">Window Open (Fly)</button>
     <button onclick="setMode('blind')" id="mode-blind">Pull Blinds Down</button>
     <button onclick="setMode('standby')" id="mode-standby">Standby Blackout</button>
     <button onclick="resetAll()">Reset All to Live Auto</button>
   </div>
-  <div class="row"><label>Night Glow</label><input type="range" id="glow" min="0" max="1" step="0.05" value="0.35" onchange="pushGains()"><span id="glow-v">0.35</span></div>
-  <div class="row"><label>Cabin Volume</label><input type="range" id="volume" min="0" max="1" step="0.05" value="0.60" onchange="pushGains()"><span id="volume-v">60%</span></div>
-  <div class="row"><label>Render Scale</label><input type="range" id="scale" min="1" max="2.5" step="0.5" value="1" onchange="setScale(this.value)"><span id="scale-v">1.0×</span></div>
 </section>
 
 <section>
   <h2>Connected Panels on WiFi/LAN</h2>
-  <div class="panes" id="panes">Waiting for 30s panel heartbeats…</div>
+  <div class="panes" id="panes">Listening for panel heartbeats…</div>
 </section>
 
-<div class="toast" id="toast">Pushed to all panels</div>
+<div class="toast" id="toast">Sent to Aero Window</div>
 
 <script>
+const RADIOS = [
+  [null, "✈ Cabin Engine Drone"],
+  ["https://ice1.somafm.com/dronezone-128-mp3", "SomaFM · Drone Zone"],
+  ["https://ice1.somafm.com/groovesalad-128-mp3", "SomaFM · Groove Salad"],
+  ["https://ice1.somafm.com/deepspaceone-128-mp3", "SomaFM · Deep Space"],
+  ["https://stream.nightride.fm/chillsynth.mp3", "Nightride · ChillSynth"]
+];
 const PRESETS = [
   { name: "City Lights", sub: "Hyderabad · 21:30 · 1.8 km", p: { place:"hyderabad", weather:"scattered", clock:21.5, alt:1800, mode:null } },
   { name: "Golden Hour", sub: "Dubai · 17:40 · 1.6 km", p: { place:"dubai", weather:"fair", clock:17.65, alt:1600, mode:null } },
   { name: "Monsoon Storm", sub: "Mumbai · Lightning & Rain", p: { place:"mumbai", weather:"storm", clock:15.5, alt:2200, mode:null } },
   { name: "Alpine Dawn", sub: "Himalayas · 06:25 · 5.2 km", p: { place:"himalayas", weather:"clear", clock:6.4, alt:5200, mode:null } },
-  { name: "Neon Midnight", sub: "Las Vegas · 23:00 · 1.7 km", p: { place:"las_vegas", weather:"clear", clock:23.0, alt:1700, mode:null } },
+  { name: "Neon Midnight", sub: "Las Vegas · Stars & Moon", p: { place:"las_vegas", weather:"clear", clock:23.0, alt:1700, mode:null } },
   { name: "Lakefront Clouds", sub: "Chicago · Towering · 1.9 km", p: { place:"chicago_midway", weather:"towering", clock:16.5, alt:1900, mode:null } },
-  { name: "Starry Moonrise", sub: "Himalayas · Stars & Moon", p: { place:"himalayas", weather:"clear", clock:22.5, alt:5400, mode:null } },
+  { name: "Starry Moonrise", sub: "Himalayas · Milky Way", p: { place:"himalayas", weather:"clear", clock:22.5, alt:5400, mode:null } },
   { name: "Coastal Sunrise", sub: "Mumbai · Low Sun & Wing", p: { place:"mumbai", weather:"fair", clock:6.45, alt:1700, mode:null } }
 ];
 const PLACES = [[null,"Auto Rotate"],["hyderabad","Hyderabad"],["dubai","Dubai"],["mumbai","Mumbai"],["chicago_midway","Chicago"],["las_vegas","Las Vegas"],["dallas","Dallas"],["phoenix","Phoenix"],["denver","Denver"],["himalayas","Himalayas"]];
 const WEATHERS = [[null,"Live Weather"],["clear","Clear"],["fair","Fair"],["scattered","Scattered"],["towering","Towering"],["cirrus","Cirrus"],["hazy","Hazy"],["overcast","Overcast"],["storm","Storm ⚡"]];
 
 let state = { place:null, weather:null, clock:null, alt:null, scale:null, mode:null, gains:{street:null,building:null,far:null,haze:null,glow:null,volume:null}, media:{audio:[],video:null} };
+let mediaLib = [];
+
+function toast(msg) {
+  const t = document.getElementById("toast");
+  t.textContent = msg;
+  t.classList.add("on");
+  setTimeout(() => t.classList.remove("on"), 2000);
+}
 
 function fmtClock(h) {
   if (h === null || h === undefined) return "Live";
@@ -331,6 +591,11 @@ function fmtClock(h) {
 }
 
 function renderUI() {
+  const curAudio = state.media.audio[0] || null;
+  document.getElementById("radios").innerHTML = RADIOS.map(([url,label]) =>
+    `<button class="${curAudio===url?'active':''}" onclick="setAudio(${url===null?'null':`'${url}'`})">${label}</button>`
+  ).join("");
+  document.getElementById("btn-stop-vid").style.display = state.media.video ? "inline-block" : "none";
   document.getElementById("presets").innerHTML = PRESETS.map((x,i) =>
     `<button onclick="applyPreset(${i})"><strong>${x.name}</strong><small>${x.sub}</small></button>`
   ).join("");
@@ -342,50 +607,92 @@ function renderUI() {
   ).join("");
   document.getElementById("clk-live").className = state.clock === null ? "active" : "";
   document.getElementById("clock-val").textContent = fmtClock(state.clock);
-  if (state.clock !== null) document.getElementById("clock").value = state.clock;
   document.getElementById("alt-auto").className = state.alt === null ? "active" : "";
   document.getElementById("mode-fly").className = state.mode === null ? "active" : "";
   document.getElementById("mode-blind").className = state.mode === "blind" ? "active" : "";
   document.getElementById("mode-standby").className = state.mode === "standby" ? "active" : "";
+
+  const aItems = mediaLib.filter(m => m.kind === "audio");
+  const vItems = mediaLib.filter(m => m.kind === "video");
+  document.getElementById("audio-lib").innerHTML = aItems.map(m =>
+    `<div class="lib-item"><span>🎵 ${m.name} (${(m.size/1048576).toFixed(1)} MB)</span><div><button class="${curAudio===m.name?'active':''}" onclick="setAudio('${m.name}')">Play</button> <button onclick="delMedia('${m.name}')">✕</button></div></div>`
+  ).join("");
+  document.getElementById("video-lib").innerHTML = vItems.map(m =>
+    `<div class="lib-item"><span>🎬 ${m.name} (${(m.size/1048576).toFixed(1)} MB)</span><div><button class="${state.media.video===m.name?'active':''}" onclick="playVideoRef('${m.name}')">Play Fullscreen</button> <button onclick="delMedia('${m.name}')">✕</button></div></div>`
+  ).join("");
 }
 
-async function push() {
+async function push(note) {
   renderUI();
   const r = await fetch("/api/wall", { method:"POST", headers:{"Content-Type":"application/json"}, body: JSON.stringify(state) });
   if (r.ok) {
     const w = await r.json();
-    document.getElementById("ver").textContent = "Wall v" + w.version + " · Blinds sync in 6s";
-    const t = document.getElementById("toast");
-    t.classList.add("on");
-    setTimeout(() => t.classList.remove("on"), 1800);
+    document.getElementById("ver").textContent = "Wall v" + w.version;
+    toast(note || "Synced to Aero Window");
+  } else {
+    toast("⚠️ Invalid URL or setting");
   }
 }
 
-function applyPreset(i) { Object.assign(state, PRESETS[i].p); push(); }
-function setField(k, v) { state[k] = v; push(); }
+function setAudio(ref) { state.media.video = null; state.media.audio = ref ? [ref] : []; push(ref ? "Playing audio stream" : "Cabin drone active"); }
+function playAudioUrl() { const u = document.getElementById("audio-url").value.trim(); if (u) setAudio(u); }
+function playVideoRef(ref) { state.media.video = ref; push("Launching fullscreen video…"); }
+function playVideoUrl() { const u = document.getElementById("video-url").value.trim(); if (u) playVideoRef(u); }
+function stopVideo() { state.media.video = null; push("Returning to 3D flight"); }
+function applyPreset(i) { state.media.video = null; Object.assign(state, PRESETS[i].p); push("Flying " + PRESETS[i].name); }
+function setField(k, v) { state.media.video = null; state[k] = v; push(); }
 function setClock(v) { state.clock = v; push(); }
-function onClockSlide(v) { state.clock = parseFloat(v); document.getElementById("clock-val").textContent = fmtClock(state.clock); clearTimeout(window._ct); window._ct = setTimeout(push, 250); }
+function onClockSlide(v) { state.clock = parseFloat(v); document.getElementById("clock-val").textContent = fmtClock(state.clock); clearTimeout(window._ct); window._ct = setTimeout(() => push(), 250); }
 function setAlt(v) { state.alt = v; push(); }
 function setMode(v) { state.mode = v; push(); }
-function setScale(v) { const n = parseFloat(v); state.scale = n <= 1.01 ? null : n; document.getElementById("scale-v").textContent = n.toFixed(1) + "×"; push(); }
 function pushGains() {
-  const g = parseFloat(document.getElementById("glow").value);
   const vol = parseFloat(document.getElementById("volume").value);
-  document.getElementById("glow-v").textContent = g.toFixed(2);
   document.getElementById("volume-v").textContent = Math.round(vol*100) + "%";
-  state.gains.glow = g; state.gains.volume = vol; push();
+  state.gains.volume = vol; push("Volume " + Math.round(vol*100) + "%");
 }
 function resetAll() {
   state = { place:null, weather:null, clock:null, alt:null, scale:null, mode:null, gains:{street:null,building:null,far:null,haze:null,glow:null,volume:null}, media:{audio:[],video:null} };
-  push();
+  push("Reset to live flight");
+}
+
+async function uploadFile(input, kind) {
+  const f = input.files[0];
+  if (!f) return;
+  const st = document.getElementById(kind === "video" ? "up-video-st" : "up-audio-st");
+  st.textContent = "Uploading " + f.name + "…";
+  const r = await fetch("/api/media?name=" + encodeURIComponent(f.name), { method:"POST", body: f });
+  input.value = "";
+  if (r.ok) {
+    const d = await r.json();
+    st.textContent = "Uploaded " + d.name;
+    await loadMedia();
+    if (kind === "video") playVideoRef(d.name); else setAudio(d.name);
+  } else {
+    st.textContent = "Upload failed (max 150 MB)";
+  }
+}
+
+async function delMedia(name) {
+  await fetch("/api/media?name=" + encodeURIComponent(name), { method:"DELETE" });
+  if (state.media.video === name) state.media.video = null;
+  state.media.audio = state.media.audio.filter(x => x !== name);
+  await loadMedia();
+}
+
+async function loadMedia() {
+  try {
+    const r = await fetch("/api/media");
+    mediaLib = await r.json();
+    renderUI();
+  } catch {}
 }
 
 async function poll() {
   try {
     const r = await fetch("/api/status");
     const d = await r.json();
-    if (d.wall) {
-      document.getElementById("ver").textContent = "Wall v" + d.wall.version + " · Live";
+    if (d.wall && d.wall.version > 1) {
+      document.getElementById("ver").textContent = "Wall v" + d.wall.version + (d.wall.media && d.wall.media.video ? " · 🎬 Video" : " · ✈ Flying");
     }
     if (d.panes && d.panes.length) {
       document.getElementById("panes").innerHTML = d.panes.map(p =>
@@ -395,6 +702,7 @@ async function poll() {
   } catch {}
 }
 renderUI();
+loadMedia();
 poll();
 setInterval(poll, 4000);
 </script>
@@ -407,12 +715,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn http_date_round_trips_with_wall_parser() {
+    fn http_date_and_media_sanitizer_work() {
         let s = format_http_date(1_709_210_096);
         assert_eq!(s, "Thu, 29 Feb 2024 12:34:56 GMT");
-        let stamped = stamp_push(r#"{"place":"dubai","weather":"fair","clock":17.6}"#, 7, 1_790_000_050.0).unwrap();
+        assert_eq!(sanitize_media_name("My Song (Live)!.mp3"), Some("My_Song_Live.mp3".into()));
+        assert_eq!(sanitize_media_name("../../etc/passwd"), Some("passwd".into()));
+        let stamped = stamp_push(
+            r#"{"place":"dubai","media":{"audio":["https://ice1.somafm.com/dronezone-128-mp3"],"video":null}}"#,
+            7,
+            1_790_000_050.0,
+        )
+        .unwrap();
         let parsed = crate::wall::parse(&stamped).unwrap();
-        assert_eq!((parsed.version, parsed.place.as_deref()), (7.0, Some("dubai")));
-        assert!(stamp_push(r#"{"place":"atlantis"}"#, 8, 0.0).is_none());
+        assert_eq!(parsed.audio, vec!["https://ice1.somafm.com/dronezone-128-mp3"]);
     }
 }

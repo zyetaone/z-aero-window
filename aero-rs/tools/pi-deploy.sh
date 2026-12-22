@@ -102,11 +102,12 @@ AERO_ARGS="$2"
 UPDATE_URL="$3"
 REV="$4"
 
-# Check required Vulkan & X11 runtime libs
+# Check required Vulkan, X11, and Audio/Video player runtime packages
 MISSING=()
 /sbin/ldconfig -p | grep -q 'libxkbcommon-x11.so.0' || MISSING+=(libxkbcommon-x11-0)
 /sbin/ldconfig -p | grep -q 'libvulkan.so.1' || MISSING+=(libvulkan1)
 [[ -f /usr/share/vulkan/icd.d/broadcom_icd.aarch64.json ]] || MISSING+=(mesa-vulkan-drivers)
+command -v mpv >/dev/null 2>&1 || MISSING+=(mpv)
 if [[ ${#MISSING[@]} -gt 0 ]]; then
 	echo "==> Installing missing Pi 5 runtime packages: ${MISSING[*]}"
 	sudo apt-get update -qq

@@ -21,6 +21,7 @@ mod flight;
 mod haze;
 mod lamps;
 mod meter;
+mod qr;
 mod server;
 mod stars;
 mod terrain;
@@ -101,6 +102,8 @@ struct Args {
     status: Option<String>,
     /// Broadcast a UDP LAN beacon so outer panes (`--wall auto`) find this lead Pi without fixed IPs.
     beacon: bool,
+    /// True when locked to a multi-pane wall (`--wall` or `--role`), disabling local keyboard/blind-drag splits.
+    wall_locked: bool,
     /// Render resolution divisor (1.0 native .. 3.0 third-res upscaled), from --scale or wall push.
     scale: f64,
     /// Flight & cloud drift speed multiplier (default 1.45 in aero-rs look, 1.0 under --look aero3).
@@ -115,11 +118,11 @@ fn args() -> Args {
     let v: Vec<String> = std::env::args().collect();
     let get = |k: &str| v.iter().position(|a| a == k).and_then(|i| v.get(i + 1)).cloned();
     let num = |k: &str| get(k).and_then(|s| s.parse::<f64>().ok());
-    let serve = num("--serve").map(|p| p as u16).or_else(|| {
-        (get("--role").as_deref() == Some("center") && get("--wall").is_none()).then_some(3000)
-    });
+    let auto_serve = get("--wall").is_none() && get("--shot").is_none() && num("--watch").is_none() && num("--seconds").is_none();
+    let serve = num("--serve").map(|p| p as u16).or_else(|| auto_serve.then_some(3000));
+    let on_wall_mode = get("--wall").is_some() || get("--role").is_some() || num("--serve").is_some();
     let wall_arg = get("--wall").or_else(|| serve.map(|p| format!("http://127.0.0.1:{p}")));
-    let standalone_live = wall_arg.is_none() && get("--clock").is_none() && get("--shot").is_none() && num("--seconds").is_none();
+    let standalone_live = !on_wall_mode && get("--clock").is_none() && get("--shot").is_none() && num("--seconds").is_none();
     Args {
         place: get("--place").unwrap_or_else(|| "hyderabad".into()),
         clock: num("--clock").unwrap_or(12.0),
@@ -161,15 +164,16 @@ fn args() -> Args {
         tracks: vec![],
         volume: 0.6,
         seat: get("--seat").filter(|s| ["behind", "over", "ahead"].contains(&s.as_str())),
-        follow_place: wall_arg.is_some() && get("--place").is_none(),
-        live_clock: num("--clock").is_none() && (wall_arg.is_some() || get("--clock").as_deref() == Some("live") || standalone_live),
+        follow_place: on_wall_mode && get("--place").is_none(),
+        live_clock: num("--clock").is_none() && (on_wall_mode || get("--clock").as_deref() == Some("live") || standalone_live),
         live: get("--clock").as_deref() == Some("live") || standalone_live,
         // --status, else the wall's own server when that is this machine.
         status: get("--status").or_else(|| wall_arg.clone().filter(|w| w.contains("//localhost") || w.contains("//127.0.0.1"))),
         beacon: v.iter().any(|a| a == "--beacon")
-            || serve.is_some()
+            || num("--serve").is_some()
             || (get("--role").as_deref() == Some("center")
                 && wall_arg.as_ref().is_some_and(|w| w.contains("//localhost") || w.contains("//127.0.0.1"))),
+        wall_locked: on_wall_mode,
         scale: num("--scale").unwrap_or(1.0).clamp(1.0, 3.0),
         speed: num("--speed").unwrap_or(1.45).clamp(0.4, 4.0),
         serve,
@@ -252,6 +256,8 @@ struct FrameUniform {
     origin: [[f32; 4]; 4],
     /// The sharper imagery's place on the ground (terrain.rs close); w 0 without it.
     close: [f32; 4],
+    /// Packed 29×29 ISO QR code for `/admin` (`qr[7][1] == 1` when shown on glass).
+    qr: [[u32; 4]; 8],
 }
 
 /// The scene this run renders: the place, its ground, its flight, its sun.
@@ -622,6 +628,7 @@ impl Scene {
             label: flight::label(&self.place),
             origin: [[0.0; 4]; 4],
             close: self.ground.close_bounds,
+            qr: [[0; 4]; 8],
             // w: the sky's own high cloud: whole part its cover in hundredths (the day's cirrus tier), fraction its kind.
             ui: [0.0, self.clock as f32, 0.0, (self.weather.cover[2] * 40.0).min(99.0).floor() as f32 + (flight::hash(self.weather.seed + 21.0) * 0.98) as f32],
         }
@@ -1236,7 +1243,7 @@ impl Renderer {
         let bloom_on = self.bloom && allow_bloom && frame.sun[3] > 0.02 && frame.groups[3] < 0.5;
         let scaled = self.scale > 1.01;
         let post = self.post.as_ref().filter(|_| (bloom_on || scaled) && frame.groups[3] < 0.5);
-        let cabin_on = frame.ui[0] > 0.001 || frame.ui[2] > 0.5 || frame.air[1] > 0.0 || frame.look[3] > 0.0;
+        let cabin_on = frame.ui[0] > 0.001 || frame.ui[2] > 0.5 || frame.air[1] > 0.0 || frame.look[3] > 0.0 || frame.qr[7][1] != 0;
         {
             let target = post.map_or(out, |p| &p.t.scene);
             let (view, resolve) = match &self.color {
@@ -1415,6 +1422,12 @@ fn shot(a: &Args, path: &str) {
     if let Ok(from) = std::env::var("AERO_SHOT_FROM") {
         f.origin = flight::label(&from);
     }
+    // AERO_SHOT_QR=<url>: render the on-glass QR card in a shot for verification.
+    if let Ok(url) = std::env::var("AERO_SHOT_QR")
+        && let Some(q) = qr::encode_uniform(&url, true)
+    {
+        f.qr = q;
+    }
     r.draw(&out.create_view(&Default::default()), &f, scene.cards(sec, f.eye), true);
     let buf = r.device.create_buffer(&wgpu::BufferDescriptor { label: None, size: (w * h * 4) as u64, usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ, mapped_at_creation: false });
     let mut enc = r.device.create_command_encoder(&Default::default());
@@ -1460,6 +1473,10 @@ struct App {
     sound: Option<audio::Sound>,
     video: Option<audio::Sound>,
     thermal: meter::ThermalGuard,
+    /// Pre-encoded 29×29 `/admin` QR matrix (slot [7][1] toggled when shown), and hide deadline.
+    qr_bits: Option<[[u32; 4]; 8]>,
+    qr_until: Option<Instant>,
+    wall_hold_triggered: bool,
 }
 
 /// A lone pane's gestures (cabin.ts loneGestures, and a hold): drag the blind down to depart for
@@ -1536,8 +1553,20 @@ const TRIPLE_TAP_WINDOW_SEC: f64 = 0.65;
 const AUTO_LIVE_RESET_SEC: f64 = 90.0;
 
 impl App {
+    fn toggle_qr(&mut self, secs: u64) {
+        if self.qr_bits.is_none() {
+            return;
+        }
+        if self.qr_until.is_some_and(|u| Instant::now() < u) {
+            self.qr_until = None;
+        } else {
+            self.qr_until = Some(Instant::now() + std::time::Duration::from_secs(secs));
+        }
+    }
+
     fn press(&mut self) {
-        if self.wall.is_none() && !self.touch.departing {
+        self.wall_hold_triggered = false;
+        if !self.touch.departing {
             self.touch.press = Some((Instant::now(), self.touch.at));
             self.touch.dragging = false;
         }
@@ -1545,6 +1574,9 @@ impl App {
 
     fn moved(&mut self, x: f64, y: f64) {
         self.touch.at = (x, y);
+        if self.args.wall_locked {
+            return;
+        }
         let (Some((_, (x0, y0))), Some(cfg)) = (self.touch.press, self.config.as_ref()) else { return };
         // cabin.ts: 12 px of travel makes it a drag, not a tap or a hold.
         if (x - x0).hypot(y - y0) > 12.0 {
@@ -1568,9 +1600,9 @@ impl App {
         }
     }
 
-    /// Launch a curated Experience preset (keys `1`..`6` in standalone preview) under the blind.
+    /// Launch a curated Experience preset (keys `1`..`8` in standalone preview) under the blind.
     fn depart_preset(&mut self, name: &str, place: &str, weather: &str, clock: f64, alt: f64) {
-        if self.wall.is_some() || self.touch.departing {
+        if self.args.wall_locked || self.touch.departing {
             return;
         }
         let mut a = self.args.clone();
@@ -1590,7 +1622,7 @@ impl App {
 
     /// Trigger a lone-pane departure to the next city in rotation (used by blind drag and `N` key).
     fn depart_next(&mut self) {
-        if self.wall.is_some() || self.touch.departing {
+        if self.args.wall_locked || self.touch.departing {
             return;
         }
         self.touch.departed = Some(Instant::now());
@@ -1618,6 +1650,9 @@ impl App {
 
     fn release(&mut self) {
         let Some((t0, (_, y0))) = self.touch.press.take() else { return };
+        if self.args.wall_locked {
+            return;
+        }
         let (dy, dt) = (self.touch.at.1 - y0, t0.elapsed().as_secs_f64());
         if self.touch.dragging {
             // cabin.ts BLIND_DEPART_PX: past 120 px down the finger has voted for a new city.
@@ -1663,6 +1698,18 @@ impl App {
             t.blind_closed_at.get_or_insert(now);
         } else {
             t.blind_closed_at = None;
+        }
+        // On a wall-locked pane, holding the glass for 4 s summons the `/admin` QR remote without splitting the wall.
+        if self.args.wall_locked {
+            let cur_blind = t.blind;
+            let held_4s = t.press.is_some_and(|(t0, _)| t0.elapsed().as_secs_f64() >= 4.0);
+            if !self.wall_hold_triggered && held_4s {
+                self.wall_hold_triggered = true;
+                self.toggle_qr(45);
+            }
+            let Some(scene) = self.scene.as_ref() else { return [0.0; 3] };
+            let b = if scene.blind_mode { 1.0 } else { cur_blind };
+            return [b, scene.clock as f32, 0.0];
         }
         // A finger held still for 0.6 s runs the sun at two hours a second, with the clock up.
         let held = t.press.is_some_and(|(t0, _)| !t.dragging && (0.6..HOLD_MAX_SEC).contains(&t0.elapsed().as_secs_f64()));
@@ -1744,9 +1791,8 @@ impl App {
         }
         // main.ts: a wall's change happens under the blind, which comes down just ahead of the second.
         let (covering, ready) = change_step(now, self.next.as_ref().map(|(due, h)| (*due, h.is_finished())), self.wall.is_some(), self.touch.departing, self.touch.blind);
-        // A wall pane takes no touch, so its blind follows the change alone: a push that moves the
-        // second, or a clock stepped back, lets it up again.
-        if self.wall.is_some() {
+        // A wall-locked pane takes no touch, so its blind follows the wall changeover alone.
+        if self.args.wall_locked {
             self.touch.target = if covering { 1.0 } else { 0.0 };
         }
         let (Some(r), Some(cfg)) = (self.renderer.as_ref(), self.config.as_ref()) else { return };
@@ -1854,8 +1900,11 @@ impl ApplicationHandler for App {
                 }
                 el.exit();
             }
+            WindowEvent::KeyboardInput { event: KeyEvent { logical_key: Key::Character(ref ch), state: ElementState::Pressed, .. }, .. } if ch.eq_ignore_ascii_case("q") => {
+                self.toggle_qr(45);
+            }
             // Standalone/windowed preview shortcuts (disabled on wall-synced kiosk panes).
-            WindowEvent::KeyboardInput { event: KeyEvent { logical_key, state: ElementState::Pressed, .. }, .. } if self.wall.is_none() => match logical_key {
+            WindowEvent::KeyboardInput { event: KeyEvent { logical_key, state: ElementState::Pressed, .. }, .. } if !self.args.wall_locked => match logical_key {
                 Key::Named(NamedKey::Space) if !self.touch.departing => {
                     self.touch.target = if self.touch.target > 0.5 { 0.0 } else { 1.0 };
                 }
@@ -1974,6 +2023,12 @@ impl ApplicationHandler for App {
                 }
                 let mut f = scene.frame(sec, cfg.width, cfg.height);
                 f.ui = [ui[0], ui[1], ui[2], f.ui[3]];
+                if let Some(mut q) = self.qr_bits
+                    && self.qr_until.is_some_and(|u| Instant::now() < u)
+                {
+                    q[7][1] = 1;
+                    f.qr = q;
+                }
                 if let Some(p) = self.next_place.as_ref().filter(|p| **p != scene.place) {
                     (f.origin, f.label) = (f.label, flight::label(p));
                 }
@@ -2033,15 +2088,17 @@ fn sound_for(a: &Args) -> Option<audio::Sound> {
     (a.audio && !a.blank && a.video.is_none() && a.role.as_deref().is_none_or(|r| r == "center")).then(|| audio::start(a.wall.as_deref(), &a.tracks, a.volume)).flatten()
 }
 
-/// Fullscreen video clip playback via `mpv` when the wall pushes `media.video`.
+/// Fullscreen video clip or internet stream playback via `mpv` / `ffplay` when the wall pushes `media.video`.
 /// Only the centre (or lone) pane outputs audio; outer panes play muted.
 fn video_for(a: &Args) -> Option<audio::Sound> {
-    let (Some(origin), Some(id)) = (a.wall.as_deref(), a.video.as_deref()) else { return None };
+    let id = a.video.as_deref()?;
     let muted = !a.audio || a.role.as_deref().is_some_and(|r| r != "center");
-    let v = audio::start_video(origin, id, a.volume, muted);
-    if v.is_none() {
+    let v = audio::start_video(a.wall.as_deref(), id, a.volume, muted);
+    if v.is_none()
+        && let Some(origin) = a.wall.as_deref()
+    {
         let o = origin.to_string();
-        let msg = format!("aero-rs: video '{id}' requires mpv");
+        let msg = format!("aero-rs: video '{id}' requires mpv or ffplay");
         std::thread::spawn(move || wall::post(&o, "/api/error", &msg));
     }
     v
@@ -2133,25 +2190,35 @@ fn watchdog_and_heartbeat(
 }
 
 fn main() {
-    let a = args();
+    let mut a = args();
     if let Some(path) = a.shot.clone() {
         return shot(&a, &path);
     }
     if let Some(secs) = a.watch {
         return meter::watch(secs, a.csv.as_deref());
     }
-    // Built-in 3-panel WiFi `/admin` & `/api/wall` server on the center Pi (or `--serve <port>`).
-    if let Some(port) = a.serve {
-        server::start(port);
+    // Built-in WiFi `/admin` & Audio/Video Player HTTP server (auto-started on standalone & center Pi).
+    let mut bound_port = None;
+    if let Some(pref_port) = a.serve
+        && let Some(port) = server::start(pref_port)
+    {
+        bound_port = Some(port);
+        let local = format!("http://127.0.0.1:{port}");
+        if a.wall.as_deref().is_some_and(|w| w.starts_with("http://127.0.0.1:")) {
+            a.wall = Some(local.clone());
+        }
+        if a.status.as_deref().is_some_and(|w| w.starts_with("http://127.0.0.1:")) {
+            a.status = Some(local);
+        }
     }
     // Lead Pi UDP LAN beacon so outer panes (`--wall auto`) find us automatically.
     if a.beacon {
-        let port = a.wall.as_deref().map_or(3000, wall::origin_port);
+        let port = bound_port.unwrap_or_else(|| a.wall.as_deref().map_or(3000, wall::origin_port));
         eprintln!("aero-rs: broadcasting LAN wall beacon on udp/{} (port {port})", wall::BEACON_PORT);
         wall::broadcast_beacon(port);
     }
     // main.ts: the wall as it stands at boot (three tries), then a poll every 5 s.
-    let (a, wall, last_wall) = match a.wall.clone() {
+    let (mut a, wall, last_wall) = match a.wall.clone() {
         Some(spec) => {
             let auto = spec.eq_ignore_ascii_case("auto");
             let (resolved, boot, offset_ms) = wall::connect_boot(&spec);
@@ -2165,7 +2232,12 @@ fn main() {
                 report_unmet(w, o);
             }
             let now = unix_now() + offset_ms as f64 / 1000.0;
-            let mut run = a.plan(boot.as_ref(), now);
+            // Only let boot wall v1 override explicit CLI flags (`--place`, `--clock`) when on a wall-locked pane.
+            let mut run = if a.wall_locked || boot.as_ref().is_some_and(|w| w.version > 1.0) {
+                a.plan(boot.as_ref(), now)
+            } else {
+                a.clone()
+            };
             if let Some(ref o) = resolved {
                 run.wall = Some(o.clone());
             }
@@ -2174,7 +2246,23 @@ fn main() {
         }
         None => (a, None, None),
     };
-    let mut a = a;
+    // Build the scannable LAN `/admin` QR code (pointing to this Pi/Mac or the discovered lead Pi).
+    let lan_ip = qr::local_lan_ip();
+    let admin_url = if let Some(port) = bound_port {
+        format!("http://{lan_ip}:{port}/admin")
+    } else if let Some(ref w) = a.wall {
+        let port = wall::origin_port(w);
+        let host = w.strip_prefix("http://").unwrap_or(w).split(':').next().unwrap_or(&lan_ip);
+        let real_host = if host == "127.0.0.1" || host == "localhost" { lan_ip.as_str() } else { host };
+        format!("http://{real_host}:{port}/admin")
+    } else {
+        format!("http://{lan_ip}:3000/admin")
+    };
+    eprintln!("aero-rs: scan QR on glass (press Q or hold 4s) -> {admin_url}");
+    let qr_bits = qr::encode_uniform(&admin_url, true);
+    // Show QR for 12s on standalone launch so a phone can scan immediately; press Q anytime to toggle.
+    let qr_until = (!a.wall_locked && qr_bits.is_some()).then(|| Instant::now() + std::time::Duration::from_secs(12));
+
     let video = video_for(&a);
     if video.is_some() {
         a.blank = true;
@@ -2209,6 +2297,9 @@ fn main() {
         sound,
         video,
         thermal: meter::ThermalGuard::new(),
+        qr_bits,
+        qr_until,
+        wall_hold_triggered: false,
     };
     el.run_app(&mut app).expect("run");
 }

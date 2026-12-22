@@ -20,6 +20,7 @@ struct Frame {
     label: array<vec4<f32>, 4>, // the place's name for the blind: 16 letter codes, 0 a space
     origin: array<vec4<f32>, 4>, // where the wall is leaving, while it changes; all 0 otherwise
     close: vec4<f32>,    // the sharper imagery's square: x west edge m, y north edge (-z) m, z 1 / side m, w 1 when present
+    qr: array<vec4<u32>, 8>, // 29x29 ISO QR code for /admin (rows 0..28 in [r/4][r%4]; [7].y = 1 when shown)
 };
 @group(0) @binding(0) var<uniform> f: Frame;
 
@@ -638,8 +639,36 @@ fn heart_in(p: vec2<f32>) -> bool {
     return k * k * k - p.x * p.x * y * y * y < 0.0;
 }
 
+fn qr_bit(row: i32, col: i32) -> bool {
+    if row < 0 || row >= 29 || col < 0 || col >= 29 { return false; }
+    let v = f.qr[row / 4];
+    let r = row % 4;
+    var word = v.x;
+    if r == 1 { word = v.y; }
+    if r == 2 { word = v.z; }
+    if r == 3 { word = v.w; }
+    return ((word >> u32(col)) & 1u) != 0u;
+}
+
 @fragment
 fn cabin_fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+    // Scannable /admin QR card in the bottom-right corner (press Q or hold glass 4s; shown 12s at boot).
+    if f.qr[7].y != 0u {
+        let side = clamp(f.screen.y * 0.23, 168.0, 276.0);
+        let margin = f.screen.y * 0.065;
+        let cmin = f.screen.xy - vec2(side + margin, side + margin);
+        let center = cmin + vec2(side * 0.5);
+        let d_box = abs(pos.xy - center) - vec2(side * 0.5 - 12.0);
+        let sd = length(max(d_box, vec2(0.0))) + min(max(d_box.x, d_box.y), 0.0) - 12.0;
+        if sd <= 1.5 {
+            let uv = (pos.xy - cmin) / side * 37.0; // 29 modules + 4-module quiet zone on each side
+            let gx = i32(floor(uv.x)) - 4;
+            let gy = i32(floor(uv.y)) - 4;
+            let ink = select(vec3(0.95, 0.96, 0.98), vec3(0.04, 0.05, 0.08), qr_bit(gy, gx));
+            let aa = 1.0 - smoothstep(-0.5, 1.2, sd);
+            return vec4(pow(ink, vec3(2.2)), aa * 0.96);
+        }
+    }
     let edge = f.ui.x * f.screen.y;
     let e = (pos.xy / f.screen.xy - 0.5) * 2.0;
     if pos.y < edge {

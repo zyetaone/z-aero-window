@@ -61,13 +61,26 @@ fn num(v: Option<&Value>, min: f64, max: f64) -> Result<Option<f64>, ()> {
     }
 }
 
-/// wall.ts MEDIA_ID: /^[A-Za-z0-9][A-Za-z0-9._%-]{0,63}$/, or null.
+/// A media reference in `media.audio` or `media.video`:
+/// - Either a safe bare store filename (`^[A-Za-z0-9][A-Za-z0-9._%-]{0,95}$`, never containing `..`),
+/// - Or a direct internet / LAN stream URL (`http://...` or `https://...`, up to 512 printable chars).
 fn media_id(v: Option<&Value>) -> Result<Option<String>, ()> {
     match v {
         None | Some(Value::Null) => Ok(None),
         Some(Value::String(s)) => {
+            if s.starts_with("http://") || s.starts_with("https://") {
+                let host_part = s.split("://").nth(1).unwrap_or("");
+                let ok = (10..=512).contains(&s.len())
+                    && !host_part.is_empty()
+                    && !host_part.starts_with('/')
+                    && s.bytes().all(|c| (0x21..=0x7e).contains(&c) && !b"\"<>\\".contains(&c));
+                return ok.then(|| Some(s.clone())).ok_or(());
+            }
             let b = s.as_bytes();
-            let ok = (1..=64).contains(&b.len()) && b[0].is_ascii_alphanumeric() && b.iter().all(|c| c.is_ascii_alphanumeric() || b"._%-".contains(c));
+            let ok = (1..=96).contains(&b.len())
+                && !s.contains("..")
+                && b[0].is_ascii_alphanumeric()
+                && b.iter().all(|c| c.is_ascii_alphanumeric() || b"._%-".contains(c));
             ok.then(|| Some(s.clone())).ok_or(())
         }
         _ => Err(()),
@@ -402,6 +415,9 @@ mod tests {
         assert_eq!((w.glow, w.scale, w.video.as_deref(), w.unmet()), (Some(0.5), Some(2.0), None, vec![]));
         let v = parse(r#"{"version":4,"applyAt":0,"scale":1,"media":{"audio":[],"video":"clip.mp4"}}"#).unwrap();
         assert_eq!((v.glow, v.video.as_deref(), v.unmet()), (None, Some("clip.mp4"), vec![]));
+        let stream = parse(r#"{"version":5,"applyAt":0,"media":{"audio":["https://ice1.somafm.com/dronezone-128-mp3"],"video":"https://example.com/live.m3u8"}}"#).unwrap();
+        assert_eq!(stream.audio, vec!["https://ice1.somafm.com/dronezone-128-mp3"]);
+        assert_eq!(stream.video.as_deref(), Some("https://example.com/live.m3u8"));
         assert!(parse(r#"{"version":1,"applyAt":0}"#).unwrap().unmet().is_empty());
         // A wall stored before gains and media existed still parses (main.ts's `?.`).
         assert_eq!(parse(r#"{"version":1,"applyAt":0}"#).unwrap().place, None);
